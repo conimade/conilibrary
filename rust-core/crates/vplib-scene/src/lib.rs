@@ -3,9 +3,14 @@
 //! Spatial scene topology, cameras and transition state machine.
 
 pub mod aabb;
+pub mod l1_camera;
 pub mod topology;
 
 pub use aabb::{Aabb, Ray};
+pub use l1_camera::{
+    L1Camera, DEFAULT_PITCH_DEGREES, DEFAULT_VIEW_DISTANCE, FOCUS_MARGIN, INERTIA_DAMPING,
+    MAX_VIEW_DISTANCE, MIN_VIEW_DISTANCE,
+};
 pub use topology::{
     category_spec, CategorySpec, HitTarget, Landmark, LandmarkKind, LayoutHit, LibraryTopology,
     PinnedRing, ShelfGroup, Zone, CATEGORIES, CATEGORY_COUNT, LANDMARK_ENTRANCE,
