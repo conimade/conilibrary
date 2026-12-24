@@ -119,7 +119,7 @@
   - **实现要求**：建表 `books`（含 `progress`, `chapter_index`, `char_offset`）、`bookmarks`、`notes`（含 `chapter_index`, `start_char_offset`, `end_char_offset`, `style_type`）、`devices`、`sync_log`；严格禁用 `fallbackToDestructiveMigration()`；所有删除操作强制走 `is_deleted = 1` 软删除与 `tombstone` 日志。
   - **验收标准（DoD）**：使用内存数据库编写单元测试，验证增删改操作均同步生成正确的 `MessagePack` 增量日志。
 
-- [ ] **T17：实现 21 大图书分类自动归类规则引擎**
+- [x] **T17：实现 21 大图书分类自动归类规则引擎**
   - **前置依赖**：T16
   - **目标路径**：`app/src/main/java/com/vplib/data/parser/CategoryClassifier.kt`、`app/src/main/assets/category_rules.json`
   - **实现要求**：内置全部 21 个标准分类及 A~E 分区色值映射；编写基于书名/作者/出版社/简介关键词权重与中图法前缀的自动分类器，未知书籍默认归入「文学与小说」或「生活与休闲」并支持手动调整。
