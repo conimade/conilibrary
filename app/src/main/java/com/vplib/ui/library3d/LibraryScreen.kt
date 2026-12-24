@@ -74,6 +74,19 @@ class VplibLibraryNavigator(
     }
 }
 
+/** Opens the L3 reader through Rust open_book_in_reader(book_id). */
+fun interface LibraryReaderOpener {
+    fun openBookInReader(bookId: ULong)
+}
+
+class VplibLibraryReaderOpener(
+    private val runtime: VplibRuntimeInterface,
+) : LibraryReaderOpener {
+    override fun openBookInReader(bookId: ULong) {
+        runtime.openBookInReader(bookId)
+    }
+}
+
 sealed interface LibraryUiEvent {
     data object LibraryChanged : LibraryUiEvent
     data class BookSelected(val bookId: ULong) : LibraryUiEvent
@@ -197,9 +210,13 @@ fun LibraryScreen(
     categories: List<CategoryRule> = emptyList(),
     pinnedBookIds: Set<ULong> = emptySet(),
     navigator: LibraryNavigator? = null,
+    readerOpener: LibraryReaderOpener? = null,
     eventBus: LibraryEventBus? = null,
     debounceMillis: Long = DEFAULT_SEARCH_DEBOUNCE_MS,
     onBookSelectedFromScene: ((ULong) -> Unit)? = null,
+    onBookPinnedChanged: ((LibraryBook, Boolean) -> Unit)? = null,
+    onBookCategoryChanged: ((LibraryBook, Int) -> Unit)? = null,
+    onShelfLayoutChanged: ((LibraryShelfLayout) -> Unit)? = null,
     surfaceContent: @Composable (Modifier) -> Unit = { surfaceModifier ->
         Library3DView(modifier = surfaceModifier)
     },
@@ -213,14 +230,59 @@ fun LibraryScreen(
     }
     var showServiceDesk by remember { mutableStateOf(false) }
     var showCategoryIndex by remember { mutableStateOf(false) }
+    var selectedBookId by remember { mutableStateOf<ULong?>(null) }
+    var categoryOverrides by remember { mutableStateOf<Map<ULong, Int>>(emptyMap()) }
+    var pinnedOverrides by remember { mutableStateOf<Map<ULong, Boolean>>(emptyMap()) }
+    var shelfLayout by remember {
+        mutableStateOf(LibraryShelfLayout.build(books, resolvedCategories))
+    }
 
-    val pinnedBooks = remember(books, pinnedBookIds) {
-        books.filter { it.isPinned || it.id in pinnedBookIds }
+    val effectiveBooks = remember(books, pinnedBookIds, categoryOverrides, pinnedOverrides) {
+        books.map { book ->
+            val categoryId = categoryOverrides[book.id] ?: book.categoryId
+            val isPinned = pinnedOverrides[book.id] ?: (book.isPinned || book.id in pinnedBookIds)
+            book.copy(
+                categoryId = categoryId,
+                shelfId = categoryId.toULong(),
+                isPinned = isPinned,
+            )
+        }
+    }
+
+    LaunchedEffect(books, resolvedCategories) {
+        shelfLayout = LibraryShelfLayout.build(effectiveBooks, resolvedCategories)
+    }
+    LaunchedEffect(shelfLayout) {
+        onShelfLayoutChanged?.invoke(shelfLayout)
+    }
+
+    val pinnedBooks = remember(effectiveBooks) {
+        effectiveBooks.filter { it.isPinned }
             .sortedBy { it.title.lowercase(Locale.ROOT) }
+    }
+    val selectedBook = remember(selectedBookId, effectiveBooks) {
+        selectedBookId?.let { id -> effectiveBooks.firstOrNull { it.id == id } }
     }
 
     fun navigateToBook(book: LibraryBook) {
         navigator?.navigateToShelf(book.shelfId, book.id)
+    }
+
+    fun applyPin(book: LibraryBook, pinned: Boolean) {
+        val updated = book.copy(isPinned = pinned)
+        pinnedOverrides = pinnedOverrides + (book.id to pinned)
+        shelfLayout = shelfLayout.updateBook(updated)
+        onBookPinnedChanged?.invoke(updated, pinned)
+    }
+
+    fun applyCategory(book: LibraryBook, newCategoryId: Int) {
+        val updated = book.copy(
+            categoryId = newCategoryId,
+            shelfId = newCategoryId.toULong(),
+        )
+        categoryOverrides = categoryOverrides + (book.id to newCategoryId)
+        shelfLayout = shelfLayout.moveBookCategory(updated, newCategoryId, resolvedCategories)
+        onBookCategoryChanged?.invoke(updated, newCategoryId)
     }
 
     LaunchedEffect(eventBus) {
@@ -231,7 +293,12 @@ fun LibraryScreen(
                     LANDMARK_CATEGORY_INDEX -> showCategoryIndex = true
                     else -> Unit
                 }
-                is LibraryUiEvent.BookSelected -> onBookSelectedFromScene?.invoke(event.bookId)
+                is LibraryUiEvent.BookSelected -> {
+                    onBookSelectedFromScene?.invoke(event.bookId)
+                    showServiceDesk = false
+                    showCategoryIndex = false
+                    selectedBookId = event.bookId
+                }
                 is LibraryUiEvent.LibraryChanged,
                 is LibraryUiEvent.TextSelected,
                 is LibraryUiEvent.SyncStateChanged -> Unit
@@ -251,7 +318,7 @@ fun LibraryScreen(
         )
 
         CategoryIndexEntryCard(
-            bookCount = books.size,
+            bookCount = effectiveBooks.size,
             onClick = { showCategoryIndex = true },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -260,7 +327,7 @@ fun LibraryScreen(
 
         if (showServiceDesk) {
             ServiceDeskDialog(
-                books = books,
+                books = effectiveBooks,
                 notes = notes,
                 categories = resolvedCategories,
                 debounceMillis = debounceMillis,
@@ -275,12 +342,26 @@ fun LibraryScreen(
         if (showCategoryIndex) {
             CategoryIndexSheet(
                 categories = resolvedCategories,
-                books = books,
+                books = effectiveBooks,
                 onDismiss = { showCategoryIndex = false },
                 onBookSelected = { book ->
                     showCategoryIndex = false
                     navigateToBook(book)
                 },
+            )
+        }
+
+        if (selectedBook != null) {
+            BookDetailBottomSheet(
+                book = selectedBook,
+                categories = resolvedCategories,
+                onDismiss = { selectedBookId = null },
+                onStartReading = { book ->
+                    readerOpener?.openBookInReader(book.id)
+                    selectedBookId = null
+                },
+                onTogglePinned = { pinned -> applyPin(selectedBook, pinned) },
+                onChangeCategory = { categoryId -> applyCategory(selectedBook, categoryId) },
             )
         }
     }

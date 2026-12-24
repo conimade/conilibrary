@@ -137,7 +137,7 @@
   - **实现要求**：响应 Rust `on_landmark_clicked` 回调：点击「服务台」弹出搜索浮层（支持按书名/作者/ISBN/笔记检索），点击搜索结果触发 `navigate_to_shelf` 飞入定位；实现右下角「图书分类索引」卡片与 21 类藏书统计抽屉；同步维护中央「常用书架」列表。
   - **验收标准（DoD）**：Compose UI 测试验证搜索框输入防抖、分类筛选及与 Rust 导航回调的完整交互。
 
-- [ ] **T20：开发 3D 抽书后的「书籍详情与分类调整」底部浮层**
+- [x] **T20：开发 3D 抽书后的「书籍详情与分类调整」底部浮层**
   - **前置依赖**：T15, T18, T19
   - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/BookDetailBottomSheet.kt`
   - **实现要求**：响应 Rust `on_book_selected(book_id)` 回调弹出详情卡片，展示封面、书名、作者、当前阅读进度、所在 21 分类标签；提供「开始阅读」按钮（触发 `open_book_in_reader` 进入 L3）、开关「置顶到常用书架」及「更改分类」。
