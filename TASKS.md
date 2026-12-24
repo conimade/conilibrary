@@ -19,7 +19,7 @@
   - **实现要求**：建立 Workspace 统一依赖管理（`wgpu`、`glyphon`、`cosmic-text`、`zip`、`roxmltree`、`html5ever`、`lightningcss`、`glam`、`fontdue`、`mdns-sd`、`quinn`、`rustls`、`rcgen`、`blake3`、`serde`、`rmp-serde`、`uniffi`、`jni`、`ndk`）；配置 Release Profile（`lto = "fat"`、`codegen-units = 1`、`strip = true`、`panic = "abort"`）。
   - **验收标准（DoD）**：在 `rust-core/` 下执行 `cargo check --workspace` 零错误通过。
 
-- [ ] **T03：编写跨平台交叉编译脚本（cargo-ndk）**
+- [x] **T03：编写跨平台交叉编译脚本（cargo-ndk）**
   - **前置依赖**：T01, T02
   - **目标路径**：`scripts/build-rust.sh`、`scripts/build-rust.ps1`
   - **实现要求**：使用 `cargo-ndk` 编译 `arm64-v8a`（主力）与 `armeabi-v7a` 目标，自动将生成的 `librust_core.so` 复制到 `app/src/main/jniLibs/` 对应架构目录，并检查 `.so` 体积是否超出 10MB 预警阈值。
