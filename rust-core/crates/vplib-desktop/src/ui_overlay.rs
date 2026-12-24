@@ -19,6 +19,7 @@ pub enum OverlayAction {
     ToggleFullscreen,
     OpenSearch,
     RequestImport,
+    RequestImportFolder,
 }
 
 /// Snapshot of host state rendered by the overlay.
@@ -286,6 +287,16 @@ fn draw_overlay_static(ctx: &Context, state: &OverlayState, actions: &mut Vec<Ov
                         .clicked()
                     {
                         actions.push(OverlayAction::RequestImport);
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new("导入文件夹")
+                                .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 210)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(OverlayAction::RequestImportFolder);
                     }
 
                     let fullscreen_label = if state.fullscreen {

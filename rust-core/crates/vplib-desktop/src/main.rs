@@ -12,21 +12,27 @@
 #[allow(dead_code)]
 mod db;
 mod gpu_host;
+mod importer;
 mod input_mapper;
 mod ui_overlay;
 mod window_state;
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Modifiers, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use gpu_host::GpuHost;
+use importer::{
+    pick_ebook_files_with_rfd, pick_ebook_folder_with_rfd, ImportConfig, ImportEvent,
+    ImportService,
+};
 use input_mapper::{map_winit_key, InputEffect, InputMapper};
 use ui_overlay::{OverlayAction, OverlayState, UiOverlay};
 use vplib_scene::{
@@ -50,11 +56,16 @@ struct DesktopApp {
     camera: L1Camera,
     deck: L2ShelfDeck,
     input: InputMapper,
+    import_service: ImportService,
     last_frame: Instant,
 }
 
 impl DesktopApp {
-    fn new(state: WindowState, store: WindowStateStore) -> Result<Self, Box<dyn Error>> {
+    fn new(
+        state: WindowState,
+        store: WindowStateStore,
+        event_proxy: EventLoopProxy<()>,
+    ) -> Result<Self, Box<dyn Error>> {
         let state = state.sanitized();
         let topology = LibraryTopology::generate_l1();
         let mut camera = L1Camera::new(topology.bounds);
@@ -62,6 +73,12 @@ impl DesktopApp {
         let scene = SceneTransition::from_l1_camera(&camera);
         let deck = L2ShelfDeck::new(&topology, ShelfLayoutConfig::default())?;
         let input = InputMapper::new(state.width as f32, state.height as f32);
+        let import_service = ImportService::with_config_and_wake(
+            ImportConfig::default(),
+            Some(Box::new(move || {
+                let _ = event_proxy.send_event(());
+            })),
+        )?;
         Ok(Self {
             window: None,
             state,
@@ -75,6 +92,7 @@ impl DesktopApp {
             camera,
             deck,
             input,
+            import_service,
             last_frame: Instant::now(),
         })
     }
@@ -156,10 +174,61 @@ impl DesktopApp {
                 window.request_redraw();
             }
             OverlayAction::RequestImport => {
-                self.overlay_state.status_message =
-                    Some("导入功能将在文件选择模块接入后开放".to_owned());
-                window.request_redraw();
+                let paths = pick_ebook_files_with_rfd();
+                self.submit_import(paths, &window);
             }
+            OverlayAction::RequestImportFolder => {
+                let paths: Vec<PathBuf> = pick_ebook_folder_with_rfd().into_iter().collect();
+                self.submit_import(paths, &window);
+            }
+        }
+    }
+
+    fn submit_import(&mut self, paths: Vec<PathBuf>, window: &Window) {
+        if paths.is_empty() {
+            return;
+        }
+        match self.import_service.submit(paths) {
+            Ok(()) => {
+                self.overlay_state.status_message = Some("正在后台导入电子书...".to_owned());
+            }
+            Err(error) => {
+                self.overlay_state.status_message =
+                    Some(format!("无法启动后台导入：{error}"));
+            }
+        }
+        window.request_redraw();
+    }
+
+    fn drain_import_events(&mut self, window: &Window) {
+        let mut status = None;
+        for event in self.import_service.poll() {
+            match event {
+                ImportEvent::Started { total } => {
+                    status = Some(format!("正在后台导入电子书，共 {total} 项..."));
+                }
+                ImportEvent::Progress(progress) => {
+                    if progress.processed < progress.total {
+                        status = Some(format!(
+                            "正在后台导入电子书：{}/{}",
+                            progress.processed, progress.total
+                        ));
+                    }
+                }
+                ImportEvent::Finished(report) => {
+                    status = Some(format!(
+                        "导入完成：成功 {} 本 · 重复跳过 {} 本 · 格式不支持 {} 本 · 失败 {} 本",
+                        report.imported.len(),
+                        report.duplicate_count(),
+                        report.unsupported_count(),
+                        report.failed.len()
+                    ));
+                }
+            }
+        }
+        if let Some(status) = status {
+            self.overlay_state.status_message = Some(status);
+            window.request_redraw();
         }
     }
 
@@ -284,7 +353,13 @@ impl DesktopApp {
     }
 }
 
-impl ApplicationHandler for DesktopApp {
+impl ApplicationHandler<()> for DesktopApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        if let Some(window) = self.window.clone() {
+            self.drain_import_events(&window);
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -388,6 +463,9 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.sync_surface_size(&window);
             }
+            WindowEvent::DroppedFile(path) => {
+                self.submit_import(vec![path], &window);
+            }
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop, &window);
             }
@@ -419,8 +497,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         debug_assert!(parent.ends_with(APP_DATA_DIR));
     }
 
-    let event_loop = EventLoop::new()?;
-    let mut app = DesktopApp::new(state, store)?;
+    let event_loop = EventLoop::<()>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let mut app = DesktopApp::new(state, store, proxy)?;
     event_loop.run_app(&mut app)?;
     Ok(())
 }

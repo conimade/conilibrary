@@ -292,7 +292,7 @@
     2. 严格禁止 `DROP TABLE` 或直接覆盖；实现基于 `PRAGMA user_version` 的增量无损迁移脚本，所有删除操作强制走 `is_deleted = 1` 软删除与 `tombstone` 日志。
   - **验收标准（DoD）**：使用 `TempDir` 编写数据库迁移与 `sync_log` 序列化兼容性测试，验证生成的 `MessagePack` 载荷可被 `vplib-sync` 无损反序列化。
 
-- [ ] **T39：实现桌面文件选择对话框（`rfd`）、拖拽导书与 21 大分类归类**
+- [x] **T39：实现桌面文件选择对话框（`rfd`）、拖拽导书与 21 大分类归类**
   - **前置依赖**：T17, T18, T38
   - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、5 节）、`docs/PRD_V1.1.md`（第 3.2、4.2 节）
   - **目标路径**：`rust-core/crates/vplib-desktop/src/importer/{mod.rs,classifier.rs}`

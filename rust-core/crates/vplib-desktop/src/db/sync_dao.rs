@@ -843,6 +843,20 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// Loads all active (non-deleted) book rows, newest imports first,
+    /// mirroring Android `BookDao.getActiveBooks`.
+    pub fn load_books(&self) -> Result<Vec<BookEntity>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM books WHERE is_deleted = 0 ORDER BY imported_at DESC, book_id ASC",
+        )?;
+        let rows = stmt.query_map([], BookEntity::from_row)?;
+        let mut books = Vec::new();
+        for row in rows {
+            books.push(row?);
+        }
+        Ok(books)
+    }
+
     /// Loads the append-only sync journal ordered by insertion sequence.
     pub fn load_sync_log(&self) -> Result<Vec<SyncLogEntity>, DbError> {
         let mut stmt = self
