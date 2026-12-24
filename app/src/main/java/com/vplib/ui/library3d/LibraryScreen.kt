@@ -1,0 +1,384 @@
+package com.vplib.ui.library3d
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.vplib.data.db.AppDatabase
+import com.vplib.data.parser.CategoryClassifier
+import com.vplib.data.parser.CategoryRule
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.withContext
+import uniffi.vplib.LibraryEventCallback
+import uniffi.vplib.TextSelectionDto
+import uniffi.vplib.VplibRuntimeInterface
+import java.util.Locale
+
+/** UI projection of a library book used by the service desk and category index. */
+data class LibraryBook(
+    val id: ULong,
+    val title: String,
+    val author: String = "",
+    val isbn: String = "",
+    val categoryId: Int,
+    val shelfId: ULong = categoryId.toULong(),
+    val coverPath: String? = null,
+    val isPinned: Boolean = false,
+    val progress: Double = 0.0,
+)
+
+/** Note text indexed by the service desk search. */
+data class LibraryNote(
+    val bookId: ULong,
+    val selectedText: String = "",
+    val noteText: String = "",
+)
+
+/** Minimal navigation bridge implemented by the Rust UniFFI runtime (or a fake in tests). */
+fun interface LibraryNavigator {
+    fun navigateToShelf(shelfId: ULong, bookId: ULong?)
+}
+
+class VplibLibraryNavigator(
+    private val runtime: VplibRuntimeInterface,
+) : LibraryNavigator {
+    override fun navigateToShelf(shelfId: ULong, bookId: ULong?) {
+        runtime.navigateToShelf(shelfId, bookId)
+    }
+}
+
+sealed interface LibraryUiEvent {
+    data object LibraryChanged : LibraryUiEvent
+    data class BookSelected(val bookId: ULong) : LibraryUiEvent
+    data class LandmarkClicked(val landmarkId: String) : LibraryUiEvent
+    data class TextSelected(val selection: TextSelectionDto) : LibraryUiEvent
+    data class SyncStateChanged(val state: String, val progress: Double) : LibraryUiEvent
+}
+
+/**
+ * Buffered bridge from Rust LibraryEventCallback calls to the Compose screen.
+ *
+ * A Channel keeps events emitted before the first collector attaches, so a
+ * fast cold-start landmark click is never dropped.
+ */
+class LibraryEventBus {
+    private val channel = Channel<LibraryUiEvent>(Channel.BUFFERED)
+    val events: Flow<LibraryUiEvent> = channel.receiveAsFlow()
+
+    fun emit(event: LibraryUiEvent) {
+        channel.trySend(event)
+    }
+
+    fun landmarkClicked(landmarkId: String) {
+        emit(LibraryUiEvent.LandmarkClicked(landmarkId))
+    }
+
+    fun bookSelected(bookId: ULong) {
+        emit(LibraryUiEvent.BookSelected(bookId))
+    }
+
+    fun asRustCallback(): LibraryEventCallback = object : LibraryEventCallback {
+        override fun onLibraryChanged() {
+            emit(LibraryUiEvent.LibraryChanged)
+        }
+
+        override fun onBookSelected(bookId: ULong) {
+            emit(LibraryUiEvent.BookSelected(bookId))
+        }
+
+        override fun onLandmarkClicked(landmarkId: String) {
+            emit(LibraryUiEvent.LandmarkClicked(landmarkId))
+        }
+
+        override fun onTextSelected(selection: TextSelectionDto) {
+            emit(LibraryUiEvent.TextSelected(selection))
+        }
+
+        override fun onSyncStateChanged(state: String, progress: Double) {
+            emit(LibraryUiEvent.SyncStateChanged(state, progress))
+        }
+    }
+}
+
+/** Snapshot loaded from Room for the library UI layer. */
+data class LibraryScreenData(
+    val books: List<LibraryBook>,
+    val notes: List<LibraryNote>,
+    val categories: List<CategoryRule>,
+)
+
+suspend fun loadLibraryScreenData(
+    database: AppDatabase,
+    classifier: CategoryClassifier,
+): LibraryScreenData = withContext(Dispatchers.IO) {
+    val books = database.bookDao().getActiveBooks().map { entity ->
+        LibraryBook(
+            id = entity.bookId.toULong(),
+            title = entity.title,
+            author = entity.author,
+            categoryId = entity.categoryId,
+            coverPath = entity.coverPath,
+            isPinned = entity.isPinned,
+            progress = entity.progress,
+        )
+    }
+    val notes = database.noteDao().getAllIncludingDeleted()
+        .filter { !it.isDeleted }
+        .map { note ->
+            LibraryNote(
+                bookId = note.bookId.toULong(),
+                selectedText = note.selectedText,
+                noteText = note.noteText,
+            )
+        }
+    LibraryScreenData(
+        books = books,
+        notes = notes,
+        categories = classifier.categories,
+    )
+}
+
+internal fun parseHexColor(hex: String): Color {
+    val clean = hex.trim().removePrefix("#")
+    val value = clean.toLongOrNull(16)
+        ?: return Color(0xFF9E9E9E)
+    val argb = when (clean.length) {
+        6 -> 0xFF000000L or value
+        8 -> value
+        else -> 0xFF9E9E9E
+    }
+    return Color(argb.toInt())
+}
+
+/**
+ * Main 3D library host screen.
+ *
+ * Hosts the Rust wgpu surface and overlays:
+ *  - the persistent central "常用书架" (pinned books) strip,
+ *  - the bottom-right "图书分类索引" entry opening the 21-category drawer,
+ *  - the debounced "服务台" search dialog triggered by the Rust
+ *    on_landmark_clicked("service_desk") callback.
+ *
+ * Selecting a search result or filtered category book closes the overlay and
+ * invokes navigate_to_shelf(shelf_id, book_id) through [navigator].
+ */
+@Composable
+fun LibraryScreen(
+    modifier: Modifier = Modifier,
+    books: List<LibraryBook> = emptyList(),
+    notes: List<LibraryNote> = emptyList(),
+    categories: List<CategoryRule> = emptyList(),
+    pinnedBookIds: Set<ULong> = emptySet(),
+    navigator: LibraryNavigator? = null,
+    eventBus: LibraryEventBus? = null,
+    debounceMillis: Long = DEFAULT_SEARCH_DEBOUNCE_MS,
+    onBookSelectedFromScene: ((ULong) -> Unit)? = null,
+    surfaceContent: @Composable (Modifier) -> Unit = { surfaceModifier ->
+        Library3DView(modifier = surfaceModifier)
+    },
+) {
+    val context = LocalContext.current
+    val resolvedCategories = remember(categories) {
+        categories.ifEmpty {
+            runCatching { CategoryClassifier.fromAssets(context).categories }
+                .getOrDefault(emptyList())
+        }
+    }
+    var showServiceDesk by remember { mutableStateOf(false) }
+    var showCategoryIndex by remember { mutableStateOf(false) }
+
+    val pinnedBooks = remember(books, pinnedBookIds) {
+        books.filter { it.isPinned || it.id in pinnedBookIds }
+            .sortedBy { it.title.lowercase(Locale.ROOT) }
+    }
+
+    fun navigateToBook(book: LibraryBook) {
+        navigator?.navigateToShelf(book.shelfId, book.id)
+    }
+
+    LaunchedEffect(eventBus) {
+        eventBus?.events?.collect { event ->
+            when (event) {
+                is LibraryUiEvent.LandmarkClicked -> when (event.landmarkId) {
+                    LANDMARK_SERVICE_DESK -> showServiceDesk = true
+                    LANDMARK_CATEGORY_INDEX -> showCategoryIndex = true
+                    else -> Unit
+                }
+                is LibraryUiEvent.BookSelected -> onBookSelectedFromScene?.invoke(event.bookId)
+                is LibraryUiEvent.LibraryChanged,
+                is LibraryUiEvent.TextSelected,
+                is LibraryUiEvent.SyncStateChanged -> Unit
+            }
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        surfaceContent(Modifier.fillMaxSize())
+
+        PinnedShelfBar(
+            pinnedBooks = pinnedBooks,
+            onBookClick = ::navigateToBook,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+        )
+
+        CategoryIndexEntryCard(
+            bookCount = books.size,
+            onClick = { showCategoryIndex = true },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 16.dp, bottom = 86.dp),
+        )
+
+        if (showServiceDesk) {
+            ServiceDeskDialog(
+                books = books,
+                notes = notes,
+                categories = resolvedCategories,
+                debounceMillis = debounceMillis,
+                onDismiss = { showServiceDesk = false },
+                onBookSelected = { book ->
+                    showServiceDesk = false
+                    navigateToBook(book)
+                },
+            )
+        }
+
+        if (showCategoryIndex) {
+            CategoryIndexSheet(
+                categories = resolvedCategories,
+                books = books,
+                onDismiss = { showCategoryIndex = false },
+                onBookSelected = { book ->
+                    showCategoryIndex = false
+                    navigateToBook(book)
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PinnedShelfBar(
+    pinnedBooks: List<LibraryBook>,
+    onBookClick: (LibraryBook) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.testTag("pinned_shelf"),
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "常用书架",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "${pinnedBooks.size} 本",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("pinned_shelf_count"),
+            )
+            if (pinnedBooks.isEmpty()) {
+                Text(
+                    text = "暂无置顶图书",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("pinned_shelf_empty"),
+                )
+            } else {
+                pinnedBooks.take(2).forEach { book ->
+                    Text(
+                        text = book.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onBookClick(book) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .widthIn(max = 120.dp)
+                            .testTag("pinned_book_${book.id}"),
+                        maxLines = 1,
+                    )
+                }
+                if (pinnedBooks.size > 2) {
+                    Text(
+                        text = "等 ${pinnedBooks.size} 本",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("pinned_shelf_overflow"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategoryIndexEntryCard(
+    bookCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .testTag("category_index_button"),
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
+            Text(
+                text = "图书分类索引",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "21 类 · ${bookCount} 本藏书",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("category_index_card_count"),
+            )
+        }
+    }
+}
+
+const val LANDMARK_SERVICE_DESK: String = "service_desk"
+const val LANDMARK_CATEGORY_INDEX: String = "category_index"

@@ -131,7 +131,7 @@
   - **实现要求**：支持 Android SAF 选单文件/多文件/文件夹递归扫描；流式计算 `BLAKE3` 哈希去重；提取书名、作者、封面缩略图（原子写入本地封面目录）、页数，并映射书脊视觉厚度（18~55mm）与空余书架槽位。
   - **验收标准（DoD）**：后台协程导入 50 本混合格式电子书无主线程卡顿，重复导入同一文件自动跳过。
 
-- [ ] **T19：开发「服务台」全局检索与「图书分类索引」Compose UI**
+- [x] **T19：开发「服务台」全局检索与「图书分类索引」Compose UI**
   - **前置依赖**：T05, T11, T18
   - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/{LibraryScreen.kt,ServiceDeskDialog.kt,CategoryIndexSheet.kt}`
   - **实现要求**：响应 Rust `on_landmark_clicked` 回调：点击「服务台」弹出搜索浮层（支持按书名/作者/ISBN/笔记检索），点击搜索结果触发 `navigate_to_shelf` 飞入定位；实现右下角「图书分类索引」卡片与 21 类藏书统计抽屉；同步维护中央「常用书架」列表。
