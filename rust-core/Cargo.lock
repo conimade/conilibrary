@@ -5129,6 +5129,7 @@ dependencies = [
  "fontdb",
  "glam",
  "rfd",
+ "rmp-serde",
  "rusqlite",
  "serde",
  "serde_json",

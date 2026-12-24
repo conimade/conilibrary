@@ -9,6 +9,8 @@
 //! T37: mouse wheel/drag/arrow L1 pan & zoom, L2 shelf switching and spine
 //! pull interactions, global shortcuts and graded Esc back navigation.
 
+#[allow(dead_code)]
+mod db;
 mod gpu_host;
 mod input_mapper;
 mod ui_overlay;

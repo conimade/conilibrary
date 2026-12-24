@@ -283,7 +283,7 @@
     2. 实现 `Esc` 键分级返回逻辑：`关闭悬浮弹窗 -> 退出 L3 阅读回 L2 -> 退出 L2 回 L1 -> 退出全屏`。
   - **验收标准（DoD）**：单元测试覆盖全部快捷键与 `Esc` 分级返回状态流转路径，验证行为与规范表 100% 一致。
 
-- [ ] **T38：构建桌面端 `rusqlite` 数据库与跨端一致无损迁移基座**
+- [x] **T38：构建桌面端 `rusqlite` 数据库与跨端一致无损迁移基座**
   - **前置依赖**：T04, T16, T35
   - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 6 节）、`AGENTS.md`（第 1 节）
   - **目标路径**：`rust-core/crates/vplib-desktop/src/db/{mod.rs,schema.rs,migrations.rs,sync_dao.rs}`
