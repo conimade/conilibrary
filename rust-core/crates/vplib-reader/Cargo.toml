@@ -1,0 +1,18 @@
+[package]
+name = "vplib-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wgpu.workspace = true
+glyphon.workspace = true
+cosmic-text.workspace = true
+zip.workspace = true
+roxmltree.workspace = true
+html5ever.workspace = true
+lightningcss.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

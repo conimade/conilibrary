@@ -9,12 +9,12 @@
 
 ## 阶段一：工程脚手架与数据安全基座（M1-Part1）
 
-- [ ] **T01：初始化 Android Jetpack Compose 宿主工程结构**
+- [x] **T01：初始化 Android Jetpack Compose 宿主工程结构**
   - **目标路径**：`app/build.gradle.kts`、`app/src/main/AndroidManifest.xml`、`app/src/main/java/com/vplib/MainActivity.kt`
   - **实现要求**：配置 `minSdk = 26`、`targetSdk = 35`、Jetpack Compose BOM、Room 与 Coroutines 依赖；声明网络、局域网组播（`CHANGE_WIFI_MULTICAST_STATE`）与相机扫码权限；搭建空壳 `MainActivity`。
   - **验收标准（DoD）**：执行 `./gradlew assembleDebug` 编译通过（Exit Code 0）。
 
-- [ ] **T02：初始化 Rust Cargo Workspace 与 5 个核心子 Crate**
+- [x] **T02：初始化 Rust Cargo Workspace 与 5 个核心子 Crate**
   - **目标路径**：`rust-core/Cargo.toml`、`rust-core/crates/{vplib-renderer,vplib-scene,vplib-reader,vplib-sync,vplib-ffi}/Cargo.toml`
   - **实现要求**：建立 Workspace 统一依赖管理（`wgpu`、`glyphon`、`cosmic-text`、`zip`、`roxmltree`、`html5ever`、`lightningcss`、`glam`、`fontdue`、`mdns-sd`、`quinn`、`rustls`、`rcgen`、`blake3`、`serde`、`rmp-serde`、`uniffi`、`jni`、`ndk`）；配置 Release Profile（`lto = "fat"`、`codegen-units = 1`、`strip = true`、`panic = "abort"`）。
   - **验收标准（DoD）**：在 `rust-core/` 下执行 `cargo check --workspace` 零错误通过。

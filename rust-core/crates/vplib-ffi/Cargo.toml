@@ -15,6 +15,7 @@ thiserror.workspace = true
 log.workspace = true
 vplib-renderer.workspace = true
 vplib-scene.workspace = true
+vplib-reader.workspace = true
 vplib-sync.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]

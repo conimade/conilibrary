@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/vplib-renderer",
     "crates/vplib-scene",
+    "crates/vplib-reader",
     "crates/vplib-sync",
     "crates/vplib-ffi",
 ]
@@ -23,6 +24,14 @@ fontdue = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 thiserror = "1"
+
+# Self-developed EPUB/TXT reader & typesetting engine
+glyphon = "0.8"
+cosmic-text = "0.12"
+zip = "2.2"
+roxmltree = "0.20"
+html5ever = "0.27"
+lightningcss = "1.0.0-alpha.72"
 
 # Async runtime & sync engine
 mdns-sd = "0.13"
@@ -48,6 +57,7 @@ ndk = "0.9"
 # Internal crates
 vplib-renderer = { path = "crates/vplib-renderer" }
 vplib-scene = { path = "crates/vplib-scene" }
+vplib-reader = { path = "crates/vplib-reader" }
 vplib-sync = { path = "crates/vplib-sync" }
 
 [profile.release]
