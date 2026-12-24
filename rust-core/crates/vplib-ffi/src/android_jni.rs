@@ -389,12 +389,32 @@ impl AndroidRenderDelegate {
         for event in incoming {
             match event {
                 InputEvent::Viewport { width, height } => self.apply_viewport(width, height),
-                InputEvent::SingleTap { .. }
-                | InputEvent::LongPress { .. }
-                | InputEvent::Drag { .. }
-                | InputEvent::Pinch { .. } => {
-                    // Scene/camera consumers attach to these events in T08+.
+                InputEvent::SingleTap { x, y } => {
+                    if let Some(context) = self.context.as_mut() {
+                        if context.mode() == RenderMode::Library3D {
+                            context.handle_tap(x, y);
+                        }
+                    }
                 }
+                InputEvent::Drag { dx, dy, .. } => {
+                    if let Some(context) = self.context.as_mut() {
+                        if context.mode() == RenderMode::Library3D {
+                            context.handle_drag(dx, dy);
+                        }
+                    }
+                }
+                InputEvent::Pinch {
+                    scale,
+                    focus_x,
+                    focus_y,
+                } => {
+                    if let Some(context) = self.context.as_mut() {
+                        if context.mode() == RenderMode::Library3D {
+                            context.handle_pinch(scale, focus_x, focus_y);
+                        }
+                    }
+                }
+                InputEvent::LongPress { .. } => {}
             }
         }
     }
@@ -406,10 +426,8 @@ impl AndroidRenderDelegate {
         self.width = width;
         self.height = height;
         if let Some(context) = self.context.as_mut() {
-            if context.is_surface_attached() {
-                if let Err(err) = context.resize(width, height) {
-                    log::warn!("wgpu resize failed: {err}");
-                }
+            if let Err(err) = context.resize(width, height) {
+                log::warn!("wgpu resize failed: {err}");
             }
         }
     }
@@ -501,7 +519,7 @@ impl AndroidRenderDelegate {
                         .map(|(width, height)| format!("{width}x{height}"))
                         .unwrap_or_else(|| "unknown".to_string());
                     log::info!(
-                        "presented first clear frame ({mode} mode, {dimensions}) on {backend}"
+                        "presented first frame ({mode} mode, {dimensions}) on {backend}"
                     );
                 }
                 self.surface_frames = self.surface_frames.saturating_add(1);

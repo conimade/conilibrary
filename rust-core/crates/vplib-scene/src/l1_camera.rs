@@ -14,11 +14,13 @@ pub const DEFAULT_PITCH_DEGREES: f32 = 58.0;
 /// Vertical field of view used by the perspective projection.
 pub const VERTICAL_FOV_DEGREES: f32 = 45.0;
 pub const NEAR_PLANE: f32 = 0.5;
-pub const FAR_PLANE: f32 = 240.0;
+pub const FAR_PLANE: f32 = 320.0;
 
 pub const MIN_VIEW_DISTANCE: f32 = 12.0;
-pub const MAX_VIEW_DISTANCE: f32 = 78.0;
+pub const MAX_VIEW_DISTANCE: f32 = 260.0;
 pub const DEFAULT_VIEW_DISTANCE: f32 = 56.0;
+/// Fraction of the viewport occupied by the hall when fit to overview.
+pub const OVERVIEW_FILL_FRACTION: f32 = 0.94;
 
 /// Focus point stays this far inside the hall bounds.
 pub const FOCUS_MARGIN: f32 = 2.0;
@@ -87,6 +89,43 @@ impl L1Camera {
     /// Camera configured for the canonical library hall bounds.
     pub fn for_library() -> Self {
         Self::new(Aabb::new(LIBRARY_MIN, LIBRARY_MAX))
+    }
+
+    /// Fits the entire hall inside the viewport for the current aspect ratio,
+    /// choosing the closest distance that keeps all four floor corners visible
+    /// both horizontally and vertically, then recentres the focus.
+    pub fn fit_overview(&mut self, hall_bounds: &Aabb, aspect: f32) {
+        if !aspect.is_finite() || aspect <= 0.01 {
+            return;
+        }
+        let aspect = aspect.clamp(0.1, 10.0);
+        let fill = OVERVIEW_FILL_FRACTION.clamp(0.5, 1.0);
+        let center = Vec2::new(
+            (hall_bounds.min.x + hall_bounds.max.x) * 0.5,
+            (hall_bounds.min.z + hall_bounds.max.z) * 0.5,
+        )
+        .clamp(self.focus_min, self.focus_max);
+        let half_width = hall_bounds.size().x * 0.5 / fill;
+        let half_depth = hall_bounds.size().z * 0.5 / fill;
+        let half_fov = (VERTICAL_FOV_DEGREES * 0.5).to_radians();
+        let tan_half_v = half_fov.tan();
+        let sin_pitch = self.pitch_radians.sin();
+        let cos_pitch = self.pitch_radians.cos();
+        // South corners are closer to the camera than the focus plane, so they
+        // need extra distance to stay inside the horizontal frustum.
+        let near_south = (hall_bounds.max.z - center.y).max(0.0);
+        let distance_width =
+            half_width / (tan_half_v * aspect) + near_south * cos_pitch;
+        let south_span =
+            (cos_pitch - sin_pitch / (self.pitch_radians + half_fov).tan()).max(0.05);
+        let north_span =
+            (sin_pitch / (self.pitch_radians - half_fov).tan() - cos_pitch).max(0.05);
+        let distance_depth = half_depth / south_span.min(north_span);
+
+        self.focus = center;
+        self.distance =
+            distance_width.max(distance_depth).clamp(MIN_VIEW_DISTANCE, MAX_VIEW_DISTANCE);
+        self.velocity = Vec2::ZERO;
     }
 
     pub fn focus_xz(&self) -> Vec2 {
@@ -449,5 +488,38 @@ mod tests {
         let eye = camera.eye_position();
         assert!((eye.x - camera.focus_point().x).abs() < 1e-5);
         assert!(eye.z > camera.focus_point().z);
+    }
+
+    #[test]
+    fn fit_overview_frames_entire_library_in_portrait_and_landscape() {
+        let bounds = LibraryTopology::generate_l1().bounds;
+        for (width, height) in [(1080.0_f32, 2203.0_f32), (2203.0_f32, 1080.0_f32)] {
+            let mut camera = L1Camera::new(bounds);
+            camera.fit_overview(&bounds, width / height);
+            assert!((MIN_VIEW_DISTANCE..=MAX_VIEW_DISTANCE).contains(&camera.distance()));
+            assert!(camera.distance() < FAR_PLANE - 20.0);
+            assert_eq!(camera.focus_xz(), Vec2::ZERO);
+            assert_eq!(camera.velocity(), Vec2::ZERO);
+
+            let vp = camera.view_projection(width / height);
+            for x in [bounds.min.x, bounds.max.x] {
+                for z in [bounds.min.z, bounds.max.z] {
+                    let corner = Vec3::new(x, 0.0, z);
+                    let ndc = vp.project_point3(corner);
+                    assert!(
+                        ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0,
+                        "corner {corner:?} clipped for {width}x{height}: {ndc:?}"
+                    );
+                    assert!(
+                        (0.0..=1.0).contains(&ndc.z),
+                        "corner depth outside clip range: {ndc:?}"
+                    );
+                }
+            }
+        }
+
+        let mut camera = L1Camera::new(bounds);
+        camera.fit_overview(&bounds, 0.0);
+        assert_eq!(camera.distance(), DEFAULT_VIEW_DISTANCE);
     }
 }

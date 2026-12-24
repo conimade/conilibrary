@@ -1,0 +1,1100 @@
+//! L1 library overview low-poly render pass.
+//!
+//! Geometry is generated deterministically from `LibraryTopology` so the
+//! rendered shelves, zones, ring, entrance, service desk and reading area are
+//! always spatially identical to the AABB picking topology used for taps.
+
+use std::mem::size_of;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use vplib_scene::{
+    Aabb, HitTarget, L1Camera, LandmarkKind, LibraryTopology, PinnedRing, Ray, Zone,
+    LANDMARK_PINNED_RING,
+};
+
+/// Bright gold used for the selected shelf/landmark outline.
+pub const HIGHLIGHT_GOLD_SRGB: [u8; 3] = [255, 222, 89];
+/// Maximum vertices reserved in the dynamic highlight buffer.
+pub const HIGHLIGHT_MAX_VERTICES: usize = 2048;
+
+const FLOOR_BASE_SRGB: [u8; 3] = [158, 106, 67];
+const FLOOR_GRID_SRGB: [u8; 3] = [124, 79, 47];
+const WALL_TOP_SRGB: [u8; 3] = [184, 135, 85];
+const WALL_SIDE_SRGB: [u8; 3] = [103, 66, 40];
+
+const RING_TOP_SRGB: [u8; 3] = [183, 132, 78];
+const RING_OUTER_SIDE_SRGB: [u8; 3] = [112, 72, 44];
+const RING_INNER_SIDE_SRGB: [u8; 3] = [96, 60, 38];
+const RING_TRIM_SRGB: [u8; 3] = [235, 198, 127];
+const RING_MEDALLION_SRGB: [u8; 3] = [211, 168, 105];
+const RING_MEDALLION_CENTER_SRGB: [u8; 3] = [196, 150, 91];
+
+const DESK_TOP_SRGB: [u8; 3] = [219, 174, 108];
+const DESK_INSET_SRGB: [u8; 3] = [241, 209, 145];
+const DESK_SIDE_SRGB: [u8; 3] = [113, 73, 45];
+
+const ENTRANCE_MAT_SRGB: [u8; 3] = [170, 124, 77];
+const ENTRANCE_PILLAR_TOP_SRGB: [u8; 3] = [176, 128, 79];
+const ENTRANCE_PILLAR_SIDE_SRGB: [u8; 3] = [91, 58, 35];
+
+const READING_RUG_SRGB: [u8; 3] = [84, 116, 103];
+const READING_RUG_INNER_SRGB: [u8; 3] = [100, 132, 116];
+const TABLE_TOP_SRGB: [u8; 3] = [201, 158, 102];
+const TABLE_SIDE_SRGB: [u8; 3] = [122, 81, 50];
+
+const FLOOR_GRID_SPACING: f32 = 4.0;
+const FLOOR_GRID_THICKNESS: f32 = 0.07;
+const WALL_THICKNESS: f32 = 0.32;
+const WALL_HEIGHT: f32 = 0.55;
+
+/// Flat-coloured vertex rendered by the L1 overview pipeline.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct L1Vertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+impl L1Vertex {
+    fn new(position: Vec3, color: [f32; 4]) -> Self {
+        Self {
+            position: position.to_array(),
+            color,
+        }
+    }
+
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
+        const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &ATTRIBUTES,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct L1Uniforms {
+    view_proj: [[f32; 4]; 4],
+}
+
+fn srgb_to_linear_channel(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn encode_srgb(rgb: [u8; 3], target_is_srgb: bool) -> [f32; 4] {
+    if target_is_srgb {
+        [
+            srgb_to_linear_channel(rgb[0]),
+            srgb_to_linear_channel(rgb[1]),
+            srgb_to_linear_channel(rgb[2]),
+            1.0,
+        ]
+    } else {
+        [
+            f32::from(rgb[0]) / 255.0,
+            f32::from(rgb[1]) / 255.0,
+            f32::from(rgb[2]) / 255.0,
+            1.0,
+        ]
+    }
+}
+
+fn shade_rgb(rgb: [u8; 3], factor: f32) -> [u8; 3] {
+    let convert = |channel: u8| {
+        (f32::from(channel) * factor)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [convert(rgb[0]), convert(rgb[1]), convert(rgb[2])]
+}
+
+fn hex_to_rgb(hex: &str) -> [u8; 3] {
+    let hex = hex.trim_start_matches('#');
+    let parse = |range: std::ops::Range<usize>| {
+        u8::from_str_radix(&hex[range], 16).expect("zone colour must be valid hex")
+    };
+    [parse(0..2), parse(2..4), parse(4..6)]
+}
+
+pub fn zone_top_srgb(zone: Zone) -> [u8; 3] {
+    hex_to_rgb(zone.color_hex())
+}
+
+fn push_triangle(vertices: &mut Vec<L1Vertex>, a: Vec3, b: Vec3, c: Vec3, color: [f32; 4]) {
+    vertices.push(L1Vertex::new(a, color));
+    vertices.push(L1Vertex::new(b, color));
+    vertices.push(L1Vertex::new(c, color));
+}
+
+fn push_quad(
+    vertices: &mut Vec<L1Vertex>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    d: Vec3,
+    color: [f32; 4],
+) {
+    push_triangle(vertices, a, b, c, color);
+    push_triangle(vertices, a, c, d, color);
+}
+
+fn push_flat_rect(
+    vertices: &mut Vec<L1Vertex>,
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    y: f32,
+    color: [f32; 4],
+) {
+    push_quad(
+        vertices,
+        Vec3::new(min_x, y, min_z),
+        Vec3::new(max_x, y, min_z),
+        Vec3::new(max_x, y, max_z),
+        Vec3::new(min_x, y, max_z),
+        color,
+    );
+}
+
+fn push_box(
+    vertices: &mut Vec<L1Vertex>,
+    aabb: Aabb,
+    top_srgb: [u8; 3],
+    side_srgb: [u8; 3],
+    target_is_srgb: bool,
+) {
+    let min = aabb.min;
+    let max = aabb.max;
+    let top = encode_srgb(top_srgb, target_is_srgb);
+    let south = encode_srgb(side_srgb, target_is_srgb);
+    let north = encode_srgb(shade_rgb(side_srgb, 0.88), target_is_srgb);
+    let east = encode_srgb(shade_rgb(side_srgb, 0.76), target_is_srgb);
+    let west = encode_srgb(shade_rgb(side_srgb, 0.94), target_is_srgb);
+
+    // Top face.
+    push_quad(
+        vertices,
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+        top,
+    );
+    // South (+Z) face.
+    push_quad(
+        vertices,
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+        south,
+    );
+    // North (-Z) face.
+    push_quad(
+        vertices,
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        north,
+    );
+    // East (+X) face.
+    push_quad(
+        vertices,
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(max.x, max.y, max.z),
+        east,
+    );
+    // West (-X) face.
+    push_quad(
+        vertices,
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+        Vec3::new(min.x, max.y, min.z),
+        west,
+    );
+}
+fn push_cylinder_side(
+    vertices: &mut Vec<L1Vertex>,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    y0: f32,
+    y1: f32,
+    segments: u32,
+    color: [f32; 4],
+) {
+    let segments = segments.max(3);
+    for i in 0..segments {
+        let a0 = std::f32::consts::TAU * i as f32 / segments as f32;
+        let a1 = std::f32::consts::TAU * (i + 1) as f32 / segments as f32;
+        let p0 = Vec3::new(center_x + radius * a0.cos(), y0, center_z + radius * a0.sin());
+        let p1 = Vec3::new(center_x + radius * a1.cos(), y0, center_z + radius * a1.sin());
+        let q0 = Vec3::new(p0.x, y1, p0.z);
+        let q1 = Vec3::new(p1.x, y1, p1.z);
+        push_quad(vertices, p0, p1, q1, q0, color);
+    }
+}
+
+fn push_annulus_top(
+    vertices: &mut Vec<L1Vertex>,
+    center_x: f32,
+    center_z: f32,
+    inner_radius: f32,
+    outer_radius: f32,
+    y: f32,
+    segments: u32,
+    color: [f32; 4],
+) {
+    let segments = segments.max(3);
+    for i in 0..segments {
+        let a0 = std::f32::consts::TAU * i as f32 / segments as f32;
+        let a1 = std::f32::consts::TAU * (i + 1) as f32 / segments as f32;
+        let inner0 = Vec3::new(
+            center_x + inner_radius * a0.cos(),
+            y,
+            center_z + inner_radius * a0.sin(),
+        );
+        let inner1 = Vec3::new(
+            center_x + inner_radius * a1.cos(),
+            y,
+            center_z + inner_radius * a1.sin(),
+        );
+        let outer0 = Vec3::new(
+            center_x + outer_radius * a0.cos(),
+            y,
+            center_z + outer_radius * a0.sin(),
+        );
+        let outer1 = Vec3::new(
+            center_x + outer_radius * a1.cos(),
+            y,
+            center_z + outer_radius * a1.sin(),
+        );
+        push_quad(vertices, inner0, outer0, outer1, inner1, color);
+    }
+}
+
+fn push_disk_top(
+    vertices: &mut Vec<L1Vertex>,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    y: f32,
+    segments: u32,
+    color: [f32; 4],
+) {
+    let segments = segments.max(3);
+    let center = Vec3::new(center_x, y, center_z);
+    for i in 0..segments {
+        let a0 = std::f32::consts::TAU * i as f32 / segments as f32;
+        let a1 = std::f32::consts::TAU * (i + 1) as f32 / segments as f32;
+        let p0 = Vec3::new(center_x + radius * a0.cos(), y, center_z + radius * a0.sin());
+        let p1 = Vec3::new(center_x + radius * a1.cos(), y, center_z + radius * a1.sin());
+        push_triangle(vertices, center, p0, p1, color);
+    }
+}
+
+fn push_floor(vertices: &mut Vec<L1Vertex>, bounds: Aabb, target_is_srgb: bool) {
+    let grid_color = encode_srgb(FLOOR_GRID_SRGB, target_is_srgb);
+    let base_color = encode_srgb(FLOOR_BASE_SRGB, target_is_srgb);
+    push_flat_rect(
+        vertices,
+        bounds.min.x,
+        bounds.max.x,
+        bounds.min.z,
+        bounds.max.z,
+        0.0,
+        base_color,
+    );
+
+    let columns = ((bounds.size().x / FLOOR_GRID_SPACING).round() as i32).max(1);
+    for i in 0..=columns {
+        let t = i as f32 / columns as f32;
+        let x = bounds.min.x + bounds.size().x * t;
+        push_flat_rect(
+            vertices,
+            x - FLOOR_GRID_THICKNESS * 0.5,
+            x + FLOOR_GRID_THICKNESS * 0.5,
+            bounds.min.z,
+            bounds.max.z,
+            0.02,
+            grid_color,
+        );
+    }
+    let rows = ((bounds.size().z / FLOOR_GRID_SPACING).round() as i32).max(1);
+    for i in 0..=rows {
+        let t = i as f32 / rows as f32;
+        let z = bounds.min.z + bounds.size().z * t;
+        push_flat_rect(
+            vertices,
+            bounds.min.x,
+            bounds.max.x,
+            z - FLOOR_GRID_THICKNESS * 0.5,
+            z + FLOOR_GRID_THICKNESS * 0.5,
+            0.02,
+            grid_color,
+        );
+    }
+}
+
+fn push_hall_walls(vertices: &mut Vec<L1Vertex>, bounds: Aabb, target_is_srgb: bool) {
+    let t = WALL_THICKNESS;
+    let walls = [
+        Aabb::new(
+            Vec3::new(bounds.min.x, 0.0, bounds.min.z),
+            Vec3::new(bounds.max.x, WALL_HEIGHT, bounds.min.z + t),
+        ),
+        Aabb::new(
+            Vec3::new(bounds.min.x, 0.0, bounds.max.z - t),
+            Vec3::new(bounds.max.x, WALL_HEIGHT, bounds.max.z),
+        ),
+        Aabb::new(
+            Vec3::new(bounds.min.x, 0.0, bounds.min.z + t),
+            Vec3::new(bounds.min.x + t, WALL_HEIGHT, bounds.max.z - t),
+        ),
+        Aabb::new(
+            Vec3::new(bounds.max.x - t, 0.0, bounds.min.z + t),
+            Vec3::new(bounds.max.x, WALL_HEIGHT, bounds.max.z - t),
+        ),
+    ];
+    for wall in walls {
+        push_box(vertices, wall, WALL_TOP_SRGB, WALL_SIDE_SRGB, target_is_srgb);
+    }
+}
+
+fn push_shelves(
+    vertices: &mut Vec<L1Vertex>,
+    topology: &LibraryTopology,
+    target_is_srgb: bool,
+) {
+    for group in &topology.shelf_groups {
+        let top = zone_top_srgb(group.zone);
+        let side = shade_rgb(top, 0.56);
+        push_box(vertices, group.aabb, top, side, target_is_srgb);
+    }
+}
+
+fn push_pinned_ring(
+    vertices: &mut Vec<L1Vertex>,
+    ring: &PinnedRing,
+    target_is_srgb: bool,
+) {
+    let cx = ring.center.x;
+    let cz = ring.center.z;
+    let outer_side = encode_srgb(RING_OUTER_SIDE_SRGB, target_is_srgb);
+    let inner_side = encode_srgb(RING_INNER_SIDE_SRGB, target_is_srgb);
+    let top = encode_srgb(RING_TOP_SRGB, target_is_srgb);
+    let trim = encode_srgb(RING_TRIM_SRGB, target_is_srgb);
+    let medallion = encode_srgb(RING_MEDALLION_SRGB, target_is_srgb);
+    let medallion_center = encode_srgb(RING_MEDALLION_CENTER_SRGB, target_is_srgb);
+
+    push_cylinder_side(vertices, cx, cz, ring.outer_radius, 0.0, ring.height, 64, outer_side);
+    push_cylinder_side(vertices, cx, cz, ring.inner_radius, 0.0, ring.height, 64, inner_side);
+    push_annulus_top(
+        vertices,
+        cx,
+        cz,
+        ring.inner_radius,
+        ring.outer_radius,
+        ring.height,
+        64,
+        top,
+    );
+    push_annulus_top(
+        vertices,
+        cx,
+        cz,
+        (ring.outer_radius - 0.18).max(ring.inner_radius),
+        ring.outer_radius,
+        ring.height + 0.02,
+        64,
+        trim,
+    );
+    push_annulus_top(
+        vertices,
+        cx,
+        cz,
+        ring.inner_radius,
+        ring.inner_radius + 0.14,
+        ring.height + 0.02,
+        64,
+        trim,
+    );
+    push_disk_top(
+        vertices,
+        cx,
+        cz,
+        (ring.inner_radius - 0.08).max(0.1),
+        0.05,
+        64,
+        medallion,
+    );
+    push_disk_top(vertices, cx, cz, 1.35, 0.07, 48, medallion_center);
+}
+
+fn push_service_desk(vertices: &mut Vec<L1Vertex>, aabb: Aabb, target_is_srgb: bool) {
+    push_box(vertices, aabb, DESK_TOP_SRGB, DESK_SIDE_SRGB, target_is_srgb);
+    let size = aabb.size();
+    let center = aabb.center();
+    let inset_top = encode_srgb(DESK_INSET_SRGB, target_is_srgb);
+    push_flat_rect(
+        vertices,
+        center.x - size.x * 0.30,
+        center.x + size.x * 0.30,
+        center.z - size.z * 0.26,
+        center.z + size.z * 0.26,
+        aabb.max.y + 0.025,
+        inset_top,
+    );
+}
+
+fn push_entrance(vertices: &mut Vec<L1Vertex>, aabb: Aabb, target_is_srgb: bool) {
+    let mat = encode_srgb(ENTRANCE_MAT_SRGB, target_is_srgb);
+    push_flat_rect(
+        vertices,
+        aabb.min.x + 0.9,
+        aabb.max.x - 0.9,
+        aabb.min.z + 0.35,
+        aabb.max.z - 0.25,
+        0.06,
+        mat,
+    );
+    let pillar_width = 0.95;
+    let left = Aabb::new(
+        Vec3::new(aabb.min.x, 0.0, aabb.min.z),
+        Vec3::new(aabb.min.x + pillar_width, aabb.max.y, aabb.max.z),
+    );
+    let right = Aabb::new(
+        Vec3::new(aabb.max.x - pillar_width, 0.0, aabb.min.z),
+        Vec3::new(aabb.max.x, aabb.max.y, aabb.max.z),
+    );
+    push_box(vertices, left, ENTRANCE_PILLAR_TOP_SRGB, ENTRANCE_PILLAR_SIDE_SRGB, target_is_srgb);
+    push_box(vertices, right, ENTRANCE_PILLAR_TOP_SRGB, ENTRANCE_PILLAR_SIDE_SRGB, target_is_srgb);
+}
+
+fn push_reading_area(vertices: &mut Vec<L1Vertex>, aabb: Aabb, target_is_srgb: bool) {
+    let outer_rug = encode_srgb(READING_RUG_SRGB, target_is_srgb);
+    let inner_rug = encode_srgb(READING_RUG_INNER_SRGB, target_is_srgb);
+    let inset = 0.45;
+    push_flat_rect(
+        vertices,
+        aabb.min.x + inset,
+        aabb.max.x - inset,
+        aabb.min.z + inset,
+        aabb.max.z - inset,
+        0.04,
+        outer_rug,
+    );
+    let inner = 0.85;
+    push_flat_rect(
+        vertices,
+        aabb.min.x + inner,
+        aabb.max.x - inner,
+        aabb.min.z + inner,
+        aabb.max.z - inner,
+        0.06,
+        inner_rug,
+    );
+
+    let table_positions = [
+        (aabb.min.x + 3.6, aabb.min.z + 4.8),
+        (aabb.min.x + 8.8, aabb.min.z + 4.8),
+        (aabb.min.x + 3.6, aabb.min.z + 15.2),
+        (aabb.min.x + 8.8, aabb.min.z + 15.2),
+    ];
+    for (cx, cz) in table_positions {
+        let table = Aabb::from_floor_center(cx, cz, 3.4, 0.78, 1.35);
+        push_box(vertices, table, TABLE_TOP_SRGB, TABLE_SIDE_SRGB, target_is_srgb);
+    }
+}
+
+/// Builds the static L1 overview vertex buffer from the canonical topology.
+pub fn build_l1_geometry(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1Vertex> {
+    let mut vertices = Vec::with_capacity(12_000);
+    push_floor(&mut vertices, topology.bounds, target_is_srgb);
+    push_hall_walls(&mut vertices, topology.bounds, target_is_srgb);
+    push_shelves(&mut vertices, topology, target_is_srgb);
+    push_pinned_ring(&mut vertices, &topology.pinned_ring, target_is_srgb);
+
+    for landmark in &topology.landmarks {
+        match landmark.kind {
+            LandmarkKind::PinnedRing => {}
+            LandmarkKind::Entrance => push_entrance(&mut vertices, landmark.aabb, target_is_srgb),
+            LandmarkKind::ServiceDesk => {
+                push_service_desk(&mut vertices, landmark.aabb, target_is_srgb)
+            }
+            LandmarkKind::ReadingArea => {
+                push_reading_area(&mut vertices, landmark.aabb, target_is_srgb)
+            }
+        }
+    }
+    vertices
+}
+fn push_aabb_outline(
+    vertices: &mut Vec<L1Vertex>,
+    aabb: Aabb,
+    color: [f32; 4],
+) {
+    let min = aabb.min;
+    let max = aabb.max;
+    let thickness = 0.32;
+    let half = thickness * 0.5;
+    let y = max.y + 0.08;
+    // North and south bars.
+    push_flat_rect(
+        vertices,
+        min.x - half,
+        max.x + half,
+        min.z - half,
+        min.z + half,
+        y,
+        color,
+    );
+    push_flat_rect(
+        vertices,
+        min.x - half,
+        max.x + half,
+        max.z - half,
+        max.z + half,
+        y,
+        color,
+    );
+    // West and east bars.
+    push_flat_rect(
+        vertices,
+        min.x - half,
+        min.x + half,
+        min.z - half,
+        max.z + half,
+        y,
+        color,
+    );
+    push_flat_rect(
+        vertices,
+        max.x - half,
+        max.x + half,
+        min.z - half,
+        max.z + half,
+        y,
+        color,
+    );
+}
+
+fn push_ring_outline(
+    vertices: &mut Vec<L1Vertex>,
+    ring: &PinnedRing,
+    color: [f32; 4],
+) {
+    push_annulus_top(
+        vertices,
+        ring.center.x,
+        ring.center.z,
+        (ring.outer_radius - 0.06).max(ring.inner_radius),
+        ring.outer_radius + 0.34,
+        ring.height + 0.08,
+        96,
+        color,
+    );
+}
+
+/// Builds the dynamic gold selection outline for the tapped shelf/landmark.
+pub fn build_highlight_geometry(
+    topology: &LibraryTopology,
+    target: Option<HitTarget>,
+    target_is_srgb: bool,
+) -> Vec<L1Vertex> {
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    let color = encode_srgb(HIGHLIGHT_GOLD_SRGB, target_is_srgb);
+    let mut vertices = Vec::new();
+    match target {
+        HitTarget::Shelf(id) => {
+            if let Some(group) = topology.shelf_group(id) {
+                push_aabb_outline(&mut vertices, group.aabb, color);
+            }
+        }
+        HitTarget::Landmark(id) => {
+            if id == LANDMARK_PINNED_RING {
+                push_ring_outline(&mut vertices, &topology.pinned_ring, color);
+            } else if let Some(landmark) = topology.landmark(id) {
+                push_aabb_outline(&mut vertices, landmark.aabb, color);
+            }
+        }
+    }
+    vertices
+}
+
+/// Projects a world-space point into the pixel-space L1 viewport.
+pub fn world_point_to_screen(
+    camera: &L1Camera,
+    viewport_width: f32,
+    viewport_height: f32,
+    world_point: Vec3,
+) -> Option<glam::Vec2> {
+    if !viewport_width.is_finite()
+        || !viewport_height.is_finite()
+        || viewport_width <= 0.0
+        || viewport_height <= 0.0
+    {
+        return None;
+    }
+    let ndc = camera
+        .view_projection(viewport_width / viewport_height)
+        .project_point3(world_point);
+    if !ndc.is_finite() {
+        return None;
+    }
+    Some(glam::Vec2::new(
+        (ndc.x * 0.5 + 0.5) * viewport_width,
+        (0.5 - ndc.y * 0.5) * viewport_height,
+    ))
+}
+
+/// Unprojects a viewport pixel coordinate into a normalized world ray for L1
+/// picking. Uses the same camera view-projection as the rendered frame.
+pub fn screen_point_to_ray(
+    camera: &L1Camera,
+    viewport_width: f32,
+    viewport_height: f32,
+    screen_x: f32,
+    screen_y: f32,
+) -> Option<Ray> {
+    if !viewport_width.is_finite()
+        || !viewport_height.is_finite()
+        || !screen_x.is_finite()
+        || !screen_y.is_finite()
+        || viewport_width <= 0.0
+        || viewport_height <= 0.0
+    {
+        return None;
+    }
+    let view_proj = camera.view_projection(viewport_width / viewport_height);
+    let inverse = view_proj.inverse();
+    if !inverse
+        .to_cols_array()
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return None;
+    }
+    let ndc_x = (screen_x / viewport_width) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (screen_y / viewport_height) * 2.0;
+    let near = inverse.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+    let far = inverse.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+    let direction = far - near;
+    if !near.is_finite()
+        || !direction.is_finite()
+        || direction.length_squared() <= 1.0e-12
+    {
+        return None;
+    }
+    Some(Ray::new(near, direction.normalize()))
+}
+
+/// GPU resources for the L1 overview pass (static geometry + gold highlight).
+pub struct L1Pass {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
+    vertex_buffer: wgpu::Buffer,
+    vertex_count: u32,
+    highlight_buffer: wgpu::Buffer,
+    highlight_vertex_count: u32,
+    highlighted: Option<HitTarget>,
+    target_is_srgb: bool,
+}
+
+impl L1Pass {
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        topology: &LibraryTopology,
+    ) -> Self {
+        use wgpu::util::DeviceExt;
+
+        let target_is_srgb = target_format.is_srgb();
+        let static_vertices = build_l1_geometry(topology, target_is_srgb);
+        assert!(
+            !static_vertices.is_empty() && static_vertices.len() % 3 == 0,
+            "L1 geometry must contain complete triangles"
+        );
+        let vertex_count = static_vertices.len() as u32;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("l1-overview-shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../shaders/l1_overview.wgsl").into(),
+            ),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(
+            &wgpu::BindGroupLayoutDescriptor {
+                label: Some("l1-overview-bind-group-layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            },
+        );
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("l1-overview-pipeline-layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let vertex_layouts = [L1Vertex::layout()];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("l1-overview-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &vertex_layouts,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("l1-overview-vertices"),
+            contents: bytemuck::cast_slice(&static_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let uniform_buffer = device.create_buffer(
+            &wgpu::BufferDescriptor {
+                label: Some("l1-overview-uniforms"),
+                size: size_of::<L1Uniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("l1-overview-bind-group"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let highlight_buffer = device.create_buffer(
+            &wgpu::BufferDescriptor {
+                label: Some("l1-highlight-vertices"),
+                size: (HIGHLIGHT_MAX_VERTICES * size_of::<L1Vertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
+
+        log::info!(
+            "L1 overview pass ready: vertices={} highlight_capacity={} format={:?}",
+            vertex_count,
+            HIGHLIGHT_MAX_VERTICES,
+            target_format
+        );
+
+        Self {
+            pipeline,
+            bind_group,
+            uniform_buffer,
+            vertex_buffer,
+            vertex_count,
+            highlight_buffer,
+            highlight_vertex_count: 0,
+            highlighted: None,
+            target_is_srgb,
+        }
+    }
+
+    pub fn update_view_projection(&self, queue: &wgpu::Queue, view_proj: Mat4) {
+        let uniforms = L1Uniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    pub fn set_highlight(
+        &mut self,
+        queue: &wgpu::Queue,
+        topology: &LibraryTopology,
+        target: Option<HitTarget>,
+    ) {
+        if self.highlighted == target {
+            return;
+        }
+        let vertices = build_highlight_geometry(topology, target, self.target_is_srgb);
+        let max_vertices = HIGHLIGHT_MAX_VERTICES - (HIGHLIGHT_MAX_VERTICES % 3);
+        let count = vertices.len().min(max_vertices);
+        if vertices.len() > max_vertices {
+            log::error!(
+                "L1 highlight geometry truncated: {} > {}",
+                vertices.len(),
+                max_vertices
+            );
+        }
+        if count > 0 {
+            queue.write_buffer(
+                &self.highlight_buffer,
+                0,
+                bytemuck::cast_slice(&vertices[..count]),
+            );
+        }
+        self.highlight_vertex_count = count as u32;
+        self.highlighted = target;
+    }
+
+    pub fn highlighted(&self) -> Option<HitTarget> {
+        self.highlighted
+    }
+
+    pub fn static_vertex_count(&self) -> u32 {
+        self.vertex_count
+    }
+
+    pub fn highlight_vertex_count(&self) -> u32 {
+        self.highlight_vertex_count
+    }
+
+    pub fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.draw(0..self.vertex_count, 0..1);
+        if self.highlight_vertex_count > 0 {
+            pass.set_vertex_buffer(0, self.highlight_buffer.slice(..));
+            pass.draw(0..self.highlight_vertex_count, 0..1);
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vplib_scene::{
+        LANDMARK_ENTRANCE, LANDMARK_PINNED_RING, LANDMARK_READING_AREA,
+        LANDMARK_SERVICE_DESK, SHELF_HEIGHT,
+    };
+
+    #[test]
+    fn l1_geometry_is_dense_finite_and_complete_triangles() {
+        let topology = LibraryTopology::generate_l1();
+        let vertices = build_l1_geometry(&topology, true);
+        assert!(vertices.len() > 3_000, "vertices = {}", vertices.len());
+        assert_eq!(vertices.len() % 3, 0);
+        let bounds = topology.bounds;
+        for vertex in &vertices {
+            for component in vertex.position {
+                assert!(component.is_finite(), "non-finite position: {vertex:?}");
+            }
+            for component in vertex.color {
+                assert!(component.is_finite(), "non-finite color: {vertex:?}");
+            }
+            assert_eq!(vertex.color[3], 1.0);
+            assert!(vertex.position[0] >= bounds.min.x - 1.0);
+            assert!(vertex.position[0] <= bounds.max.x + 1.0);
+            assert!(vertex.position[2] >= bounds.min.z - 1.0);
+            assert!(vertex.position[2] <= bounds.max.z + 1.0);
+            assert!(vertex.position[1] >= -0.01);
+            assert!(vertex.position[1] <= bounds.max.y + 0.5);
+        }
+        assert_ne!(build_l1_geometry(&topology, false), vertices);
+    }
+
+    #[test]
+    fn each_shelf_top_and_service_desk_uses_expected_palette() {
+        let topology = LibraryTopology::generate_l1();
+        let vertices = build_l1_geometry(&topology, false);
+
+        for group in &topology.shelf_groups {
+            let expected = encode_srgb(zone_top_srgb(group.zone), false);
+            let min = group.aabb.min;
+            let max = group.aabb.max;
+            let found = vertices.iter().any(|vertex| {
+                vertex.color == expected
+                    && (vertex.position[1] - SHELF_HEIGHT).abs() < 1e-4
+                    && vertex.position[0] >= min.x - 1e-4
+                    && vertex.position[0] <= max.x + 1e-4
+                    && vertex.position[2] >= min.z - 1e-4
+                    && vertex.position[2] <= max.z + 1e-4
+            });
+            assert!(found, "shelf {} top is missing zone colour", group.id);
+        }
+
+        let desk = topology
+            .landmark(LANDMARK_SERVICE_DESK)
+            .expect("service desk landmark");
+        let desk_top = encode_srgb(DESK_TOP_SRGB, false);
+        let found_desk = vertices.iter().any(|vertex| {
+            vertex.color == desk_top
+                && (vertex.position[1] - desk.aabb.max.y).abs() < 1e-4
+                && desk.aabb.contains_point(Vec3::from_array(vertex.position))
+        });
+        assert!(found_desk, "service desk top is missing");
+    }
+
+    #[test]
+    fn highlight_geometry_outlines_shelves_landmarks_and_ring() {
+        let topology = LibraryTopology::generate_l1();
+        let gold = encode_srgb(HIGHLIGHT_GOLD_SRGB, false);
+        assert!(build_highlight_geometry(&topology, None, false).is_empty());
+
+        for group in &topology.shelf_groups {
+            let highlight = build_highlight_geometry(
+                &topology,
+                Some(HitTarget::Shelf(group.id)),
+                false,
+            );
+            assert_eq!(highlight.len(), 24);
+            assert!(highlight.len() <= HIGHLIGHT_MAX_VERTICES);
+            for vertex in &highlight {
+                assert_eq!(vertex.color, gold);
+                assert!(vertex.position[1] > group.aabb.max.y);
+                assert!(vertex.position[0] >= group.aabb.min.x - 0.2);
+                assert!(vertex.position[0] <= group.aabb.max.x + 0.2);
+                assert!(vertex.position[2] >= group.aabb.min.z - 0.2);
+                assert!(vertex.position[2] <= group.aabb.max.z + 0.2);
+            }
+        }
+
+        for landmark_id in [
+            LANDMARK_SERVICE_DESK,
+            LANDMARK_ENTRANCE,
+            LANDMARK_READING_AREA,
+        ] {
+            let landmark = topology.landmark(landmark_id).unwrap();
+            let highlight = build_highlight_geometry(
+                &topology,
+                Some(HitTarget::Landmark(landmark_id)),
+                false,
+            );
+            assert_eq!(highlight.len(), 24, "landmark {landmark_id}");
+            assert!(highlight.iter().all(|vertex| vertex.color == gold));
+            assert!(highlight
+                .iter()
+                .all(|vertex| vertex.position[1] > landmark.aabb.max.y));
+        }
+
+        let ring = &topology.pinned_ring;
+        let ring_highlight = build_highlight_geometry(
+            &topology,
+            Some(HitTarget::Landmark(LANDMARK_PINNED_RING)),
+            false,
+        );
+        assert_eq!(ring_highlight.len(), 96 * 6);
+        assert!(ring_highlight.len() <= HIGHLIGHT_MAX_VERTICES);
+        for vertex in &ring_highlight {
+            assert_eq!(vertex.color, gold);
+            assert!((vertex.position[1] - (ring.height + 0.08)).abs() < 1e-4);
+            let dx = vertex.position[0] - ring.center.x;
+            let dz = vertex.position[2] - ring.center.z;
+            let radius = (dx * dx + dz * dz).sqrt();
+            assert!(radius >= ring.outer_radius - 0.1);
+            assert!(radius <= ring.outer_radius + 0.4);
+        }
+    }
+
+    #[test]
+    fn screen_tap_rays_pick_every_shelf_and_service_desk() {
+        let topology = LibraryTopology::generate_l1();
+        let viewports = [(1080.0_f32, 2203.0_f32), (2203.0_f32, 1080.0_f32)];
+
+        for (width, height) in viewports {
+            let mut camera = L1Camera::for_library();
+            camera.fit_overview(&topology.bounds, width / height);
+
+            let mut targets: Vec<(HitTarget, Vec3)> = topology
+                .shelf_groups
+                .iter()
+                .map(|group| {
+                    let mut point = group.aabb.center();
+                    point.y = group.aabb.max.y;
+                    (HitTarget::Shelf(group.id), point)
+                })
+                .collect();
+            let desk = topology.landmark(LANDMARK_SERVICE_DESK).unwrap();
+            let mut desk_point = desk.aabb.center();
+            desk_point.y = desk.aabb.max.y;
+            targets.push((HitTarget::Landmark(LANDMARK_SERVICE_DESK), desk_point));
+
+            for (expected, point) in targets {
+                let screen = world_point_to_screen(&camera, width, height, point)
+                    .expect("world point must project");
+                assert!(
+                    screen.x >= 0.0
+                        && screen.x <= width
+                        && screen.y >= 0.0
+                        && screen.y <= height,
+                    "target {expected:?} projected off-screen: {screen:?}"
+                );
+                let ray = screen_point_to_ray(&camera, width, height, screen.x, screen.y)
+                    .expect("screen point must unproject");
+                let hit = topology
+                    .raycast(&ray)
+                    .unwrap_or_else(|| panic!("tap at {screen:?} missed {expected:?}"));
+                assert_eq!(hit.target, expected);
+                let hit_point = ray.at(hit.distance);
+                assert!(
+                    (hit_point - point).length() < 2.0e-2,
+                    "hit point drift for {expected:?}: {hit_point:?} vs {point:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_screen_ray_inputs_are_rejected() {
+        let camera = L1Camera::for_library();
+        assert!(screen_point_to_ray(&camera, 0.0, 100.0, 10.0, 10.0).is_none());
+        assert!(screen_point_to_ray(&camera, 100.0, f32::NAN, 10.0, 10.0).is_none());
+        assert!(world_point_to_screen(&camera, 0.0, 100.0, Vec3::ZERO).is_none());
+    }
+}
+
+
+

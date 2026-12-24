@@ -9,7 +9,7 @@ pub mod topology;
 pub use aabb::{Aabb, Ray};
 pub use l1_camera::{
     L1Camera, DEFAULT_PITCH_DEGREES, DEFAULT_VIEW_DISTANCE, FOCUS_MARGIN, INERTIA_DAMPING,
-    MAX_VIEW_DISTANCE, MIN_VIEW_DISTANCE,
+    MAX_VIEW_DISTANCE, MIN_VIEW_DISTANCE, OVERVIEW_FILL_FRACTION,
 };
 pub use topology::{
     category_spec, CategorySpec, HitTarget, Landmark, LandmarkKind, LayoutHit, LibraryTopology,

@@ -10,6 +10,11 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::time::Instant;
+
+use vplib_scene::{HitTarget, L1Camera, LayoutHit, LibraryTopology};
+
+use crate::l1_pass::{screen_point_to_ray, L1Pass};
 
 /// Warm wood base colour used for the L1 3D library clear frame (sRGB bytes).
 pub const LIBRARY_WARM_WOOD_SRGB: [u8; 3] = [166, 112, 71];
@@ -358,16 +363,36 @@ pub struct RendererContext {
     mode: RenderMode,
     frames_rendered: u64,
     surface_generation: u64,
+    topology: LibraryTopology,
+    camera: L1Camera,
+    viewport_width: u32,
+    viewport_height: u32,
+    last_aspect: Option<f32>,
+    selected: Option<HitTarget>,
+    l1_pass: Option<L1Pass>,
+    l1_format: Option<wgpu::TextureFormat>,
+    last_frame: Instant,
 }
 
 impl RendererContext {
     pub fn new() -> Result<Self, RenderError> {
+        let topology = LibraryTopology::generate_l1();
+        let camera = L1Camera::new(topology.bounds);
         Ok(Self {
             gpu: GpuContext::new()?,
             surface: None,
             mode: RenderMode::Library3D,
             frames_rendered: 0,
             surface_generation: 0,
+            topology,
+            camera,
+            viewport_width: 1,
+            viewport_height: 1,
+            last_aspect: None,
+            selected: None,
+            l1_pass: None,
+            l1_format: None,
+            last_frame: Instant::now(),
         })
     }
 
@@ -388,6 +413,108 @@ impl RendererContext {
         if self.mode != mode {
             log::info!("render mode switched: {} -> {}", self.mode, mode);
             self.mode = mode;
+        }
+    }
+
+    pub fn topology(&self) -> &LibraryTopology {
+        &self.topology
+    }
+
+    pub fn camera(&self) -> &L1Camera {
+        &self.camera
+    }
+
+    pub fn selected_l1(&self) -> Option<HitTarget> {
+        self.selected
+    }
+
+    fn set_viewport_size(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        self.viewport_width = width;
+        self.viewport_height = height;
+        let aspect = width as f32 / height as f32;
+        let aspect_changed = match self.last_aspect {
+            Some(previous) => (previous - aspect).abs() > 1.0e-3,
+            None => true,
+        };
+        if aspect_changed {
+            self.camera.fit_overview(&self.topology.bounds, aspect);
+            self.last_aspect = Some(aspect);
+            log::info!(
+                "L1 overview fitted: viewport={}x{} aspect={:.3} distance={:.1}",
+                width,
+                height,
+                aspect,
+                self.camera.distance()
+            );
+        }
+    }
+
+    fn current_viewport(&self) -> (f32, f32) {
+        if let Some((width, height)) = self.configured_size() {
+            (width as f32, height as f32)
+        } else {
+            (
+                self.viewport_width as f32,
+                self.viewport_height as f32,
+            )
+        }
+    }
+
+    fn refresh_l1_highlight(&mut self) {
+        if let Some(pass) = self.l1_pass.as_mut() {
+            pass.set_highlight(&self.gpu.queue, &self.topology, self.selected);
+        }
+    }
+
+    /// Picks the nearest L1 shelf group or landmark under a viewport tap and
+    /// updates the gold selection outline. Returns the hit for callers/tests.
+    pub fn handle_tap(&mut self, screen_x: f32, screen_y: f32) -> Option<LayoutHit> {
+        let (width, height) = self.current_viewport();
+        let Some(ray) = screen_point_to_ray(&self.camera, width, height, screen_x, screen_y)
+        else {
+            log::warn!(
+                "L1 tap ignored: invalid viewport {}x{} or coordinates ({screen_x}, {screen_y})",
+                width,
+                height
+            );
+            return None;
+        };
+        let hit = self.topology.raycast(&ray);
+        self.selected = hit.map(|result| result.target);
+        self.refresh_l1_highlight();
+        match hit {
+            Some(result) => log::info!(
+                "L1 tap at ({:.1}, {:.1}) selected {:?} at distance {:.2}",
+                screen_x,
+                screen_y,
+                result.target,
+                result.distance
+            ),
+            None => log::info!(
+                "L1 tap at ({:.1}, {:.1}) missed all targets; highlight cleared",
+                screen_x,
+                screen_y
+            ),
+        }
+        hit
+    }
+
+    pub fn handle_drag(&mut self, dx: f32, dy: f32) {
+        let (_, height) = self.current_viewport();
+        self.camera.pan_screen_delta(dx, dy, height, 1.0 / 60.0);
+    }
+
+    pub fn handle_pinch(&mut self, scale: f32, focus_x: f32, focus_y: f32) {
+        let (width, height) = self.current_viewport();
+        self.camera.pinch(scale, focus_x, focus_y, width, height);
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.camera.reset_north();
+        if let Some(aspect) = self.last_aspect {
+            self.camera.fit_overview(&self.topology.bounds, aspect);
         }
     }
 
@@ -427,6 +554,7 @@ impl RendererContext {
 
         let width = width.max(1);
         let height = height.max(1);
+        self.set_viewport_size(width, height);
         let surface = create_wgpu_surface(&self.gpu.instance, &window)?;
         let capabilities = surface.get_capabilities(&self.gpu.adapter);
         let format = choose_surface_format(&capabilities.formats)
@@ -451,6 +579,12 @@ impl RendererContext {
         surface.configure(&self.gpu.device, &config);
         let (depth_texture, depth_view) =
             create_depth_buffer(&self.gpu.device, width, height);
+
+        if self.l1_format != Some(format) || self.l1_pass.is_none() {
+            self.l1_pass = Some(L1Pass::new(&self.gpu.device, format, &self.topology));
+            self.l1_format = Some(format);
+        }
+        self.refresh_l1_highlight();
 
         self.surface = Some(SurfaceState {
             surface,
@@ -477,6 +611,7 @@ impl RendererContext {
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         let width = width.max(1);
         let height = height.max(1);
+        self.set_viewport_size(width, height);
         let Some(state) = self.surface.as_mut() else {
             return Ok(());
         };
@@ -515,18 +650,35 @@ impl RendererContext {
         }
     }
 
-    /// Records and presents one clear frame with the depth buffer bound.
+    /// Records and presents one frame with the depth buffer bound. In
+    /// `Library3D` mode the L1 overview pass renders on top of the clear frame.
     pub fn render_frame(&mut self) -> FrameOutcome {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_frame)
+            .as_secs_f32();
+        self.last_frame = now;
+        if dt.is_finite() && dt > 0.0 {
+            self.camera.update(dt.min(0.1));
+        }
+
         let Self {
             gpu,
             surface,
             mode,
             frames_rendered,
+            camera,
+            l1_pass,
             ..
         } = self;
         let Some(state) = surface.as_mut() else {
             return FrameOutcome::NoSurface;
         };
+
+        let aspect = state.config.width as f32 / state.config.height.max(1) as f32;
+        if let Some(pass) = l1_pass.as_ref() {
+            pass.update_view_projection(&gpu.queue, camera.view_projection(aspect));
+        }
 
         let output = match state.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -558,15 +710,20 @@ impl RendererContext {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let clear_color = mode.clear_color(state.config.format.is_srgb());
+        let l1_for_pass = if *mode == RenderMode::Library3D {
+            l1_pass.as_ref()
+        } else {
+            None
+        };
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vplib-clear-encoder"),
+                label: Some("vplib-frame-encoder"),
             });
         {
-            let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(match mode {
-                    RenderMode::Library3D => "vplib-library3d-clear-pass",
+                    RenderMode::Library3D => "vplib-library3d-l1-pass",
                     RenderMode::ReaderL3 => "vplib-reader-l3-clear-pass",
                 }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -588,6 +745,9 @@ impl RendererContext {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            if let Some(pass) = l1_for_pass {
+                pass.render(&mut render_pass);
+            }
         }
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
