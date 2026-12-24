@@ -1,12 +1,12 @@
 # 虚拟3D个人图书馆 App（ConiLibrary）
-## 产品需求文档（PRD）与技术开发方案 V1.1（含多设备发现与局域网同步）
+## 产品需求文档（PRD）与技术开发方案 V1.1（含多设备发现同步 & Rust/wgpu 阅读内核）
 
 | 项目名称 | 虚拟3D个人图书馆（Virtual Personal Library / ConiLibrary） |
 | :--- | :--- |
-| 文档版本 | V1.1（完整定稿版） |
-| 目标平台 | Android（优先），后续扩展 iOS / 桌面端同步节点 |
-| 核心形态 | 3D 图书馆主场景 + 原生电子书阅读器 + 多设备局域网同步 |
-| 底层技术栈 | **Rust + wgpu（3D渲染） + Kotlin/Jetpack Compose（宿主） + UniFFI/JNI（桥接）** |
+| 文档版本 | V1.1（Rust + wgpu 自研阅读内核定稿版） |
+| 目标平台 | Android（优先），后续扩展 iOS / 桌面端跨平台复用 |
+| 核心形态 | 3D 图书馆主场景 + 微信读书/多看级 Rust/wgpu 阅读内核 + 多设备局域网同步 |
+| 底层技术栈 | **Rust + wgpu（3D场景 & 2D阅读排版渲染） + Kotlin/Jetpack Compose（宿主） + UniFFI/JNI（桥接）** |
 | 同步技术栈 | **mDNS/DNS-SD 发现 + QUIC/TLS 传输 + 增量日志 + BLAKE3 内容寻址分块同步** |
 
 ---
@@ -15,11 +15,11 @@
 
 ## 1. 产品定位与核心价值
 
-打造一款**沉浸式个人电子书管理阅读 App**。用户导入本地电子书后，系统自动解析元数据并按 **21 大分类**整理上架，呈现在可交互的 3D 虚拟图书馆中。用户以“逛图书馆”方式俯视全局、在服务台查书、走近书架、抽书阅读；阅读时切换至高性能原生阅读器。
+打造一款**沉浸式个人电子书管理阅读 App**。用户导入本地电子书后，系统自动解析元数据并按 **21 大分类**整理上架，呈现在可交互的 3D 虚拟图书馆中。用户以“逛图书馆”方式俯视全局、在服务台查书、走近书架、抽书阅读；点击阅读后，**在同一 wgpu 渲染管线内无缝展开书页**，享受微信读书/多看级别的中文排版与物理级 3D 仿真翻页体验。
 
-同时支持 **Android 手机、平板、电脑** 在同一局域网内自动发现彼此，并同步图书文件、书库元数据与阅读进度，形成个人多端立体书房。
+同时支持 **Android 手机、平板、电脑** 在同一局域网内自动发现彼此，并同步图书文件、书库元数据、阅读进度与字符偏移级划线笔记，形成个人多端立体书房。
 
-**核心原则：3D 场景负责“逛、找、陈列与空间记忆”，原生层负责“读、管、检索与同步”。**
+**核心原则：Rust + wgpu 统一承担“3D 图书馆空间 + 精简排版阅读内核 + 多端同步引擎”，Kotlin + Jetpack Compose 负责“宿主框架、系统权限、Room 存储与悬浮交互菜单”。**
 
 ---
 
@@ -42,10 +42,11 @@ L2 书架效果图（3D中观视图）
    ├─ 书脊颜色按21类分类编码，动态渲染书名、作者、进度与书签丝带状态
    ├─ 左右滑动切换同区相邻书架；点击书脊 → 抽书动画 + 原生书籍详情浮层
    ▼
-L3 原生阅读器（非3D，高性能原生 Activity）
-   ├─ 支持 EPUB / PDF / TXT 离线阅读
-   ├─ 目录跳转、字体排版、仿真/平移翻页、书签、划线笔记、全文搜索
-   └─ 退出阅读回传进度 → 3D书架与中央「常用书架」实时刷新书签与排序
+L3 Rust + wgpu 自研阅读视图（同 Surface 无缝转场，零黑屏切换）
+   ├─ 书脊旋转展开过渡至书页界面（EPUB / TXT 由 Rust 排版，PDF 由原生光栅化纹理输入）
+   ├─ 中文避头尾排版、主题接管（羊皮纸/护眼绿/纯黑夜间）、物理级 3D 仿真卷曲翻页
+   ├─ 长按划词 + 水滴光标 + 荧光划线/波浪线/批注（按章节字符偏移量跨设备精准还原）
+   └─ 退出阅读收起书页 → 3D书架与中央「常用书架」实时刷新书签与排序
 ```
 
 ---
@@ -86,7 +87,7 @@ L1 俯视图采用**“核心环形 + 外围辐射 + 功能地标”**布局：
 ### 4.1 3D 图书馆场景
 - **俯视图交互**：双指缩放、单指拖拽平移、点击书架热区与功能地标（服务台、常用书架、阅读区）。
 - **空间转场**：点击书架组触发贝塞尔曲线镜头飞入动画，平滑切换至 L2 书架正面视角；返回键平滑拉远回 L1。
-- **书架视图交互**：左右滑动切换相邻书架；点击书脊触发向 Z 轴抽出 40% 的补间动画，同时弹出原生书籍详情浮层（封面、简介、进度、开始阅读、调整分类）。
+- **书架视图交互**：左右滑动切换相邻书架；点击书脊触发向 Z 轴抽出 40% 的补间动画，同时弹出原生书籍详情浮层。
 - **画质分级**：高端机开启 MSAA 抗锯齿与抽书实时投影；低端机自动降级为 0.75x 分辨率与烘焙阴影。
 
 ### 4.2 书库管理与自动分类
@@ -94,10 +95,16 @@ L1 俯视图采用**“核心环形 + 外围辐射 + 功能地标”**布局：
 - **元数据解析**：自动提取书名、作者、封面、页数、ISBN、语言及内容简介。
 - **21 类自动归类**：内置关键词词典 + 出版社/中图法映射规则自动归入 21 类；支持在详情页手动修改分类并触发 3D 书架位置重排。
 
-### 4.3 原生阅读器
-- **格式支持**：离线流畅解析 EPUB、PDF、TXT。
-- **阅读能力**：目录跳转、字体/字号/行距/纸张背景调节、仿真/平移/滚动翻页、书签、划线笔记、全书关键词搜索。
-- **数据回传**：退出阅读器时回传阅读百分比、页码、累计时长与最后阅读时间，驱动 3D 书架与「常用书架」实时更新。
+### 4.3 微信读书/多看级 Rust + wgpu 阅读内核（`vplib-reader`）
+- **多格式支持**：
+  - **EPUB / TXT**：由 Rust 引擎直接解析并清洗为轻量级语义块树（Semantic Block Tree），强制主题接管（消除原书硬编码黑字白底在夜间模式下的显示异常）。
+  - **PDF**：通过 Android 原生 `PdfRenderer` 硬件加速光栅化单页位图，作为纹理传入 `wgpu` 享受统一翻页特效。
+- **专业中文排版**：
+  - 支持中英文混排自动呼吸间距、行首/行尾中文避头尾法则、标点挤压对齐。
+  - 优先加载系统字体（`/system/fonts/`），无需打包几十兆中文字体文件。
+  - **异步双队列分页**：优先计算当前章及前后各 1 章（`< 30ms` 秒开），后台静默计算全书页码；调节字号/行距时锚定当前段落字符偏移量（`Char Offset`），阅读位置零漂移。
+- **物理级翻页特效**：支持**仿真 3D 卷曲翻页（WGSL 曲面映射 + 动态投影）**、平滑覆盖翻页与上下连续滚动。
+- **长按划词与笔记持久化**：支持长按分词、拖拽左右水滴光标、顶部放大镜预览；划线与笔记按 `(chapter_index, start_char_offset, end_char_offset)` 持久化，跨字号、跨设备 100% 精准高亮还原。
 
 ### 4.4 服务台检索与分类索引
 - **服务台查询**：点击 L1「服务台」或顶部搜索按钮，支持按书名、作者、ISBN、笔记内容搜索；点击搜索结果后，3D 镜头自动飞入对应书架并高亮闪烁目标书脊。
@@ -107,23 +114,15 @@ L1 俯视图采用**“核心环形 + 外围辐射 + 功能地标”**布局：
 
 #### 4.5.1 设备发现与配对
 - **自动发现**：同一局域网内自动发现运行本应用的 Android 手机、平板与桌面端节点。
-- **设备列表**：展示设备名称、类型图标、在线状态、配对状态、上次同步时间。
 - **安全配对**：首次配对需输入 6 位动态配对码或扫描二维码，完成 TLS 证书指纹交换与绑定；支持局域网受限环境下手动输入 IP 兜底连接。
 
-#### 4.5.2 同步内容与策略
-- **图书文件**：EPUB / PDF / TXT 原文件，采用 BLAKE3 内容寻址去重、1~4MB 分块传输与断点续传。
-- **书库元数据**：书名、作者、21分类归属、书架坐标、书脊颜色/厚度、封面缩略图。
-- **阅读状态**：阅读进度、页码、书签、划线笔记、最后阅读时间。
-- **同步策略**：支持「全量双向同步」、「仅同步元数据与进度（按需下载原书）」及「手动选择书架/单本推送」。
-
-#### 4.5.3 冲突解决规则
-- **阅读进度**：默认取 `max(进度百分比)` 或 `最新 lastReadTime`（可在设置中切换为弹窗询问）。
-- **分类与书架位置**：采用最后写入胜出（LWW）。
-- **笔记/书签/划线**：按 UUID 取集合并集，同 UUID 取修改时间较新者；删除操作通过 `tombstone` 标记同步。
-- **同名不同版本文件**：内容哈希不同时均保留，并在书名后缀标注来源设备名（如 `红楼梦 (iPad)`）。
-
-#### 4.5.4 同步与 3D 联动
-- 增量同步完成后，Rust 引擎仅局部刷新受影响的书架分区与书脊实例，不重建整个 3D 场景，确保前台浏览不卡顿。
+#### 4.5.2 同步内容与冲突解决
+- **同步内容**：图书原文件（BLAKE3 哈希去重 + 2MB 分块断点续传）、书库元数据（21分类/书架位置）、阅读进度（基于段落字符偏移量 `char_offset` 精确同步）、书签与划线笔记。
+- **冲突解决**：
+  - 阅读进度：默认取 `max(进度百分比)` 或最新 `lastReadTime`（可配置弹窗询问）。
+  - 分类/书架：最后写入胜出（LWW）。
+  - 笔记/书签/划线：按 UUID 取集合并集，同 UUID 取修改时间较新者；删除操作通过 `tombstone` 标记同步。
+  - 同名不同版本文件：内容哈希不同时均保留，并在书名后缀标注来源设备名。
 
 ---
 
@@ -131,13 +130,11 @@ L1 俯视图采用**“核心环形 + 外围辐射 + 功能地标”**布局：
 
 | 指标维度 | 目标要求 |
 | :--- | :--- |
-| **3D 渲染帧率** | 中端 Android 设备稳定 ≥ 45~60 fps |
-| **冷启动耗时** | 进入 L1 3D 主场景 ≤ 2.5s（异步流式加载书脊数据） |
-| **包体增量** | Rust + wgpu 核心模块增量 ≤ 10MB（不含内置字体与书籍） |
+| **3D 与翻页帧率** | 中端 Android 设备稳定 ≥ 60 fps（含仿真 3D 卷曲翻页） |
+| **冷启动与开书耗时** | 进入 L1 3D 主场景 ≤ 2.5s；打开 10MB 级小说/EPUB 首屏渲染 ≤ 150ms |
+| **包体增量** | Rust + wgpu（含 3D 场景 + 阅读排版 + 同步核心）总增量 ≤ 10MB |
 | **海量书库容量** | 支持 5,000+ 册元数据管理，视锥剔除仅渲染当前可见书架 |
-| **纯离线可用性** | 3D 逛馆、阅读、局域网设备同步均无需外网连接 |
-| **设备发现延迟** | 同局域网内发现延迟 ≤ 3s |
-| **传输安全与隐私** | TLS 证书固定（Pinning）+ 配对鉴权；默认纯局域网通信，无强制云端上传 |
+| **设备发现与安全** | 同局域网发现延迟 ≤ 3s；TLS 证书固定（Pinning）+ 配对鉴权；纯局域网无强制云端上传 |
 
 ---
 
@@ -149,21 +146,23 @@ L1 俯视图采用**“核心环形 + 外围辐射 + 功能地标”**布局：
 ┌──────────────────────────────────────────────────────────────┐
 │              Android 宿主层（Kotlin + Compose）               │
 │  · 主框架 / 服务台搜索 / 21分类索引 / 设置                    │
-│  · 文件导入(SAF) / 电子书元数据解析 / Room(SQLite) 书库        │
-│  · 原生阅读器 Activity（EPUB / PDF / TXT）                    │
+│  · 文件导入(SAF) / 元数据解析 / Room(SQLite) 书库             │
+│  · 阅读器悬浮工具条（划词菜单/目录抽屉/字号主题面板）          │
+│  · PDF 原生光栅化桥接（PdfRenderer -> Texture）               │
 │  · 附近设备面板 / 二维码与配对码UI / 同步状态监控              │
 └───────────────┬──────────────────────────▲───────────────────┘
                 │ UniFFI 自动绑定           │ JNI (ANativeWindow)
-                │ 业务数据 / 事件 / 进度     │ Surface 句柄与触控
+                │ 书库/阅读指令/划词回调     │ Surface 句柄与多指触控
 ┌───────────────▼──────────────────────────┴───────────────────┐
 │                  Rust 核心层（librust_core.so）               │
-│  ├─ wgpu 渲染引擎（Vulkan 优先 / OpenGL ES 3.2 降级）         │
-│  ├─ 场景管理：L1↔L2 相机状态机 / 视锥剔除 / 补间动画          │
-│  ├─ GPU Instancing 书架与书脊批量渲染                         │
-│  ├─ 动态书脊纹理图集（cosmic-text/fontdue 离屏光栅化 + LRU）   │
-│  ├─ 空间拾取（L1 AABB 射线检测 / L2 屏幕网格 O(1) 映射）       │
-│  ├─ Surface 生命周期管理（安全重建 SwapChain）                │
-│  └─ 多端同步引擎：mDNS发现 + QUIC传输 + 增量日志 + 冲突合并     │
+│  ├─ vplib-renderer：共享 wgpu 上下文 / 3D Instancing / 2D渲染  │
+│  ├─ vplib-scene：L1俯视 ↔ L2书架 ↔ L3展开阅读 统一状态机      │
+│  ├─ vplib-reader：【自研阅读内核】                             │
+│  │    ├─ EPUB(zip+roxmltree+html5ever+lightningcss) 语义清洗  │
+│  │    ├─ cosmic-text + 中文避头尾法则 + 异步双队列分页         │
+│  │    ├─ glyphon 字形图集渲染 + 长按划词/水滴光标状态机        │
+│  │    └─ page_curl.wgsl 物理级 3D 卷曲翻页着色器              │
+│  └─ vplib-sync：mDNS发现 + QUIC传输 + 增量日志 + 冲突合并     │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -171,218 +170,77 @@ L1 俯视图采用**“核心环形 + 外围辐射 + 功能地标”**布局：
 
 ## 7. 技术选型
 
-| 候选方案 | 结论 | 决策依据 |
+| 模块 | 选型方案 | 决策依据 |
 | :--- | :--- | :--- |
-| **Rust + wgpu 自研渲染层** | ✅ **首选** | 图书馆属规整几何体展示型 3D，Instancing 即可跑满帧率；包体极小、内存安全、无商业引擎授权费 |
-| Unity UaaL | ❌ 淘汰 | 运行时包体膨胀（+30MB以上）、冷启动慢，且与 Rust 核心栈割裂 |
-| Filament / SceneView | ⚠️ 备选 | 渲染效果优秀但偏重 C++/Java 生态，不如 wgpu 与 Rust 同步/场景层无缝内聚 |
-| 纯 OpenGL ES 手写 | ❌ 淘汰 | EGL 上下文与多线程状态机样板代码多，维护成本高 |
-| Bevy / Fyrox | ❌ 淘汰 | 完整游戏 ECS 框架过重，移动端 Surface 生命周期适配复杂 |
+| **3D 图书馆渲染** | **Rust + wgpu（GPU Instancing）** | 规整几何体批量渲染帧率极高、包体小、无外部引擎授权费 |
+| **EPUB/TXT 阅读内核** | **Rust 自研语义排版 + glyphon/wgpu** | 仿微信读书/多看路线，剔除重型 WebView，直接共享 wgpu 管线实现 3D 翻页与跨平台复用 |
+| **PDF 渲染适配** | **Android 原生 `PdfRenderer` + wgpu 纹理** | 复用系统硬件加速光栅化，上传纹理后共享同一套仿真翻页着色器 |
+| **跨语言桥接** | **UniFFI + 薄 JNI** | 业务数据与划词/翻页事件走 UniFFI 自动生成；Surface 与原始触控走薄 JNI |
+| **多设备发现与同步** | **mDNS-SD + UDP 兜底 + QUIC (`quinn`)** | 多路复用流隔离控制信令与 2MB 文件分块，BLAKE3 校验断点续传 |
 
-**核心 Rust Crates**：`wgpu`、`jni`、`ndk`、`uniffi`、`fontdue` / `cosmic-text`、`glam`、`mdns-sd`、`quinn`、`rustls` + `rcgen`、`blake3`、`serde` + `rmp-serde`、`chacha20poly1305`。
-
----
-
-## 8. 3D 场景核心实现
-
-### 8.1 L1 俯视图渲染
-- 采用固定倾角透视/正交混合投影，远景书架采用低多边形代理网格 + 烘焙环境光遮蔽（AO）贴图。
-- 21 个分类书架组及「服务台」「常用书架」「阅读区」分别绑定独立 AABB 包围盒，支持点击高亮反馈。
-
-### 8.2 L2 书架与 GPU Instancing 书脊
-- 所有书脊共享同一个带倒角细节的单位立方体 Mesh，通过 **GPU Instancing** 单次 DrawCall 渲染整排书架（每实例传入：世界矩阵、长宽高缩放、分类底色 RGBA、图集 UV 偏移、书签状态位）。
-- **动态纹理图集（Dynamic Spine Atlas）**：
-  - 仅针对当前视口可见的 2~3 组书架，在 Rust 侧使用 `fontdue` 将书名、作者离屏光栅化写入 `2048×2048` 纹理图集。
-  - 滑动切换书架时，后台线程异步光栅化相邻书架文字并更新图集区域，不可见书架通过 LRU 策略淘汰释放显存。
-
-### 8.3 拾取与动画
-- **L1 拾取**：屏幕触控点生成相机射线，与场景 AABB 求交命中书架组或服务台。
-- **L2 拾取**：正面平视状态下直接通过书架局部坐标与书脊累积宽度进行 O(1) 二分查找。
-- **抽书动画**：命中书脊后触发 250ms 缓动插值（沿 Z 轴向外抽出 40% 书身 + 轻微仰角倾斜 + 边缘高光），动画完成回调 Kotlin 弹出书籍详情底栏。
-
-### 8.4 Android Surface 生命周期安全管理
-- 在 `SurfaceHolder.Callback` 的 `surfaceDestroyed` 中同步阻塞等待渲染线程安全销毁 `wgpu::Surface`，防止切后台或跳转原生阅读器时发生 `VK_ERROR_SURFACE_LOST_KHR` 崩溃；返回时通过新 `ANativeWindow` 重建 Surface。
+**核心 Rust Crates**：`wgpu`、`glyphon`、`cosmic-text`、`zip`、`roxmltree`、`html5ever`、`lightningcss`、`fontdue`、`glam`、`jni`、`ndk`、`uniffi`、`mdns-sd`、`quinn`、`rustls` + `rcgen`、`blake3`、`serde` + `rmp-serde`。
 
 ---
 
-## 9. 跨语言桥接（UniFFI + JNI）
+## 8. 自研阅读内核（`vplib-reader`）核心实现
 
-### 9.1 UniFFI（业务与状态接口）
-- `initLibraryData(categories, shelves, books)`：初始化全量书库空间拓扑。
-- `navigateToShelf(shelfId, highlightBookId)`：服务台搜书或点击索引后，驱动 3D 镜头自动飞入并高亮目标书脊。
-- `applyIncrementalSync(deltaBooks, deletedBookIds)`：增量同步后局部刷新受影响书架。
-- `onLandmarkClicked(landmarkType)` / `onBookSelected(bookId)`：Rust 回调 Kotlin 唤起服务台或书籍详情。
-- `startLanDiscovery()` / `pairDevice(deviceId, pin)` / `triggerSync(deviceId, policy)`：控制多端同步引擎。
+### 8.1 语义清洗流水线（Semantic Sanitizer）
+- 使用 `zip` 读取 EPUB 内 `META-INF/container.xml` 定位 `content.opf`，按 `<spine>` 顺序建立章节索引。
+- 使用 `html5ever` 解析章节 XHTML，过滤 `<script>`、`<style>` 及固定像素定位，转换为内部轻量枚举 `SemanticBlock`（`Heading(u8)`、`Paragraph(Vec<TextSpan>)`、`Blockquote`、`CodeBlock`、`Image(String)`、`Divider`）。
+- 使用 `lightningcss` 提取白名单内联/类样式（加粗、斜体、对齐、首行缩进），背景色与正文字色完全由阅读器主题动态注入。
 
-### 9.2 JNI（渲染视图薄胶水）
-- 仅负责 `Surface` 传递（`ANativeWindow_fromSurface`）、`onSurfaceChanged(w, h)`、`onTouchEvent` 转发与渲染循环暂停/恢复。
+### 8.2 中文排版与异步双队列分页
+- **中文断行规则**：在 `cosmic-text` 断行结果之上叠加中文避头尾状态机（行首禁则标点自动吸附至上一行末或将前字挤入下一行，行尾左括号随首字下移）。
+- **双队列分页与位置锚定**：
+  - 每页输出轻量 `PageLayout`（包含 `Glyphon` 文本缓冲区句柄、图片目标矩形、高亮/波浪线几何矩形）。
+  - 记录当前阅读位置为 `ReadingAnchor { chapter_idx, char_offset }`。字号或行距变更时清空缓存，高优线程优先排版当前章并二分定位包含 `char_offset` 的新页码，确保阅读位置零丢失。
 
----
+### 8.3 长按划词状态机与坐标映射
+- 每页维护 `Vec<GlyphHitBox>`（按行有序排列，记录字符偏移 `char_offset` 与屏幕包围盒）。
+- 触摸状态机：`Idle` -> `LongPressSelected`（选中词组并激活左右水滴手柄） -> `DraggingStartHandle / DraggingEndHandle`（实时更新选区高亮） -> `MenuActive`（通过 UniFFI `on_text_selected` 回调 Kotlin Compose 弹出悬浮操作条）。
 
-## 10. 数据模型与存储设计
-
-### 10.1 空间与书籍 JSON 结构
-```json
-{
-  "Category": {
-    "id": "cat_literature",
-    "name": "文学与小说",
-    "zone": "A",
-    "colorHex": "#4A90E2",
-    "shelfGroupId": "group_A1"
-  },
-  "Shelf": {
-    "id": "shelf_A1_03",
-    "categoryId": "cat_literature",
-    "zone": "A",
-    "slotCapacity": 180,
-    "position": { "x": -12.5, "y": 0.0, "z": 8.0 }
-  },
-  "Book": {
-    "id": "book_1001",
-    "title": "红楼梦",
-    "author": "曹雪芹",
-    "categoryId": "cat_literature",
-    "shelfId": "shelf_A1_03",
-    "slotIndex": 14,
-    "spineColor": "#2E7D32",
-    "thickness": 42,
-    "height": 28,
-    "pageCount": 1200,
-    "progress": 0.35,
-    "status": "READING",
-    "fileUri": "content://...",
-    "format": "EPUB",
-    "contentHash": "blake3:9f86d081...",
-    "updatedAt": 1735000000,
-    "originDevice": "android-phone-01"
-  }
-}
-```
-
-### 10.2 Room 同步扩展表结构
-```sql
-CREATE TABLE devices (
-  device_id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  device_type TEXT NOT NULL,      -- phone / tablet / desktop
-  cert_fp TEXT NOT NULL,          -- TLS 证书 SHA-256 指纹
-  last_ip TEXT,
-  last_seen INTEGER,
-  trusted INTEGER DEFAULT 0
-);
-
-CREATE TABLE sync_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  entity_type TEXT NOT NULL,      -- book / progress / note / bookmark / shelf
-  entity_id TEXT NOT NULL,
-  op TEXT NOT NULL,               -- upsert / delete
-  payload BLOB,                   -- MessagePack 序列化载荷
-  updated_at INTEGER NOT NULL,
-  device_id TEXT NOT NULL,
-  synced INTEGER DEFAULT 0
-);
-
-CREATE INDEX idx_sync_log_time ON sync_log(updated_at);
-```
+### 8.4 `page_curl.wgsl` 物理级 3D 翻页着色器
+- 将当前页（`TexCurrent`）与目标页（`TexNext`）渲染至两张与屏幕等大的离屏 `RenderTarget`。
+- 根据手指拖拽起点与当前触点计算卷曲轴线与圆柱半径 $R$，在片元着色器中将卷起区域像素映射至圆柱背面（渲染半透明反面纸张透光效果）与正面投影阴影，实现 60fps 纸张卷曲手感。
 
 ---
 
-## 11. 电子书解析与原生阅读器
-- **EPUB**：基于 Readium Kotlin 工具包或自研轻量 OPF/NCX/Spine 解析器，支持 CSS 排版与内嵌字体。
-- **PDF**：调用 Android 原生 `PdfRenderer`（硬件加速）或集成 `MuPDF` 支持文本重排与高亮。
-- **TXT**：自研流式分章与虚拟分页引擎（支持百万字小说毫秒级打开与编码自动识别）。
-- **协同闭环**：阅读器退出时写入 `sync_log`，通知 Rust 更新 3D 书脊丝带状态及中央「常用书架」排序。
-
----
-
-## 12. 多设备服务发现与同步实现
-
-### 12.1 局域网发现
-- **主通道（mDNS/DNS-SD）**：注册并监听 `_vplib._tcp.local.` 服务，TXT 携带 `deviceId`、`deviceName`、`protoVer`、`port`、`certFp`。Rust 侧统一使用 `mdns-sd` crate（Android 端绑定网络接口并申请 `WifiManager.MulticastLock`）。
-- **兜底通道**：支持 UDP 局域网广播（端口 `47890`）以及二维码扫码 / 手动输入 `IP:Port` 直连，解决企业/校园 Wi-Fi 隔离 mDNS 的问题。
-
-### 12.2 配对与传输安全
-- 首次连接生成自签名 ECDSA P-256 证书，私钥持久化至 Android Keystore。
-- 发起端显示 6 位随机配对码，接收端确认后完成双向证书指纹（Pinning）绑定；未信任设备拒绝任何 QUIC 流请求。
-
-### 12.3 QUIC 多路复用传输
-- 基于 `quinn` 建立单条 QUIC 连接，按优先级划分多条独立双向流（Stream）：
-  - **Stream 0（控制与增量元数据流）**：高优先级，传输 `MessagePack` 编码的 `sync_log` 差异与阅读进度，实现秒级状态同步。
-  - **Stream 1..N（书籍文件分块流）**：低优先级后台并发，按 2MB 分块传输，每块携带 `blake3` 校验和，支持断网重连后从最后确认块断点续传。
-
----
-
-## 13. 工程结构与构建规范
+## 9. 工程结构与构建规范
 
 ```text
 conilibrary/
 ├── app/                          # Android 宿主工程 (Kotlin + Jetpack Compose)
 │   ├── ui/
 │   │   ├── library3d/            # 3D宿主容器、服务台搜索浮层、分类抽屉
-│   │   ├── reader/               # 原生阅读器 (EPUB / PDF / TXT)
+│   │   ├── reader/               # 阅读器悬浮工具条（目录/主题/划词菜单）与 PdfRenderer 桥接
 │   │   └── sync/                 # 附近设备面板、配对码弹窗、冲突处理
 │   ├── data/
-│   │   ├── db/                   # Room 数据库、BookDao、SyncLogDao
+│   │   ├── db/                   # Room 数据库、BookDao、NoteDao、SyncLogDao
 │   │   └── parser/               # 电子书导入、封面提取、21类自动分类引擎
 │   └── bridge/                   # UniFFI 生成代码 + JNI Surface 封装
 ├── rust-core/                    # Rust Cargo Workspace
 │   └── crates/
-│       ├── vplib-renderer/       # wgpu 管线、GPU Instancing、动态文字图集
-│       ├── vplib-scene/          # L1/L2 相机状态机、射线拾取、补间动画
+│       ├── vplib-renderer/       # 共享 wgpu 管线、GPU Instancing、动态文字图集
+│       ├── vplib-scene/          # L1俯视 ↔ L2书架 ↔ L3阅读 统一状态机与拾取
+│       ├── vplib-reader/         # 【自研阅读内核】EPUB/TXT解析、中文排版分页、划词与翻页Shader
 │       ├── vplib-sync/           # mDNS发现、QUIC传输、分块校验、冲突合并
 │       └── vplib-ffi/            # UniFFI 接口暴露与 Android JNI 入口
 ├── docs/                         # 产品需求文档（PRD_V1.1.md）与视觉设计图
 ├── scripts/                      # cargo-ndk 一键交叉编译脚本
 ├── AGENTS.md                     # AI Agent 数据安全与架构开发宪章
-├── TASKS.md                      # 34 个超细粒度原子开发任务清单（T01–T34）
+├── TASKS.md                      # 35 个超细粒度原子开发任务清单（T01–T35）
 └── README.md                     # 项目总览与 AI Agent 导航入口
 ```
 
-- **构建优化**：使用 `cargo-ndk` 编译 `arm64-v8a`（主力）与 `armeabi-v7a`，开启 `lto = "fat"`、`codegen-units = 1`、`strip = true` 与 `panic = "abort"`，严格控制 `.so` 体积在 8MB 以内。
-
 ---
 
-## 14. 性能与画质分级策略
-
-| 画质档位 | 适用机型 | 渲染配置 |
-| :--- | :--- | :--- |
-| **极致档** | 旗舰 SoC（8GB+ RAM） | 1.0x 原生分辨率、4x MSAA、书脊动态微光与抽书实时投影、60fps |
-| **均衡档** | 中端主流机型 | 1.0x 分辨率、2x MSAA、烘焙木纹光照、60fps |
-| **省电/兼容档** | 入门机型 / 低电量模式 | 0.75x 渲染缩放、关闭 MSAA、图集分辨率降至 1024×1024、45fps 锁帧 |
-
-- **按需渲染节能**：当相机静止且无抽书/高亮动画时，渲染循环自动降频至 10fps 或进入事件驱动休眠，大幅降低待机功耗。
-
----
-
-# 第三部分：里程碑、风险与验收标准
-
-## 15. 阶段规划（完整排期）
+## 10. 阶段规划（含 `vplib-reader` 重构排期）
 
 | 阶段 | 周期参考 | 核心目标 | 关键交付产出 |
 | :--- | :--- | :--- | :--- |
 | **M1：渲染基座** | 第 1~2 周 | Rust + wgpu 在 Android `SurfaceView` 跑通，完成 L1 俯视基础场景与安全生命周期管理 | 可运行的 3D 渲染底座 Demo（无黑屏/切后台崩溃） |
 | **M2：3D 核心交互** | 第 3~4 周 | 实现 L1↔L2 相机飞入动画、GPU Instancing 书脊渲染、动态文字图集、射线拾取与抽书动画 | 3D 逛馆与抽书主流程可用版本 |
 | **M3：书库与分类** | 第 5~6 周 | 打通 UniFFI 双向绑定、SAF 批量导书、元数据解析、21 大分类自动映射、服务台检索与常用书架 | 完整个人藏书管理与 3D 上架版本 |
-| **M4：原生阅读器** | 第 7~8 周 | 集成 EPUB / PDF / TXT 原生阅读器，实现排版、书签划线与退出阅读后的 3D 书脊状态联动 | 单机完整可用版（V1.0 里程碑） |
-| **M5：多端发现与同步** | 第 9~11 周 | 实现 mDNS/UDP 局域网发现、6位码配对与 TLS 固定、QUIC 增量元数据与分块文件断点续传 | **V1.1 多设备同步完整版** |
-| **M6：压测与调优** | 第 12 周 | 5,000+ 册大书库视锥剔除压测、低端机画质降级适配、弱网同步冲突边界测试 | 正式发布候选包（Release Candidate） |
-
----
-
-## 16. 核心技术风险与应对预案
-
-| 风险项 | 风险等级 | 应对策略 |
-| :--- | :--- | :--- |
-| **Android 后台切换导致 Vulkan Surface 丢失崩溃** | 高 | 在 JNI 层严格加锁同步 `surfaceDestroyed` 与渲染线程帧提交；检测到 `SurfaceError::Lost` 时自动重建 SwapChain |
-| **中文字体动态光栅化导致切书架掉帧** | 中 | 仅光栅化书库实际出现的汉字子集（按需生成字形缓存），并将图集生成放入 Rust 后台线程池，主渲染线程零阻塞 |
-| **部分路由器屏蔽 mDNS 组播导致设备不可见** | 中 | 采用「mDNS 组播 + UDP 广播 + 二维码扫码/手动 IP 直连」三级发现机制，并主动申请 Android `MulticastLock` |
-| **多端同时离线阅读引发进度或笔记冲突** | 低 | 笔记/划线采用 UUID 集合合并 + Tombstone 删除标记确保零丢失；阅读进度默认取最大值并提供冲突历史回溯 |
-
----
-
-## 17. V1.1 核心验收标准（DoD）
-
-1. **视觉与交互**：导入任意中文/英文电子书后，能自动归入 21 分类对应色区书架；在 L1 点击「服务台」搜索书名，镜头能平滑飞入对应书架并抽出目标书脊。
-2. **阅读闭环**：点击书脊进入阅读器翻页、添加书签后退出，3D 书架对应书脊立即显示书签丝带，且该书出现在中央「常用书架」首位。
-3. **多端同步**：两台同局域网设备打开 App 后 3 秒内互相发现；完成配对后，设备 A 新导入的书籍与最新阅读进度在 5 秒内同步至设备 B，且设备 B 无需重启即可在 3D 书架看到新增书脊。
+| **M4：自研阅读内核** | 第 7~9 周 | 实现 `vplib-reader`（EPUB/TXT 语义清洗、中文避头尾分页、长按划词、`page_curl.wgsl` 翻页与书脊丝带联动） | 单机完整可用版（V1.0 里程碑） |
+| **M5：多端发现与同步** | 第 10~12 周 | 实现 mDNS/UDP 局域网发现、6位码配对与 TLS 固定、QUIC 增量元数据与分块文件断点续传 | **V1.1 多设备同步完整版** |
+| **M6：压测与调优** | 第 13 周 | 5,000+ 册大书库视锥剔除压测、低端机画质降级适配、弱网同步冲突边界测试 | 正式发布候选包（Release Candidate） |

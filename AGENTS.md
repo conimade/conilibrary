@@ -6,44 +6,46 @@
 
 ## 1. 核心开发铁律：用户数据绝对安全规范（最高优先级）
 
-本项目的最高优先级原则是**保障用户数据（数据库、本地电子书文件、阅读进度/笔记、工程存档、配置项）的完整性与向后兼容性** [0.1.4]。任何代码生成、重构或调试均必须严格遵守以下红线 [0.1.4]：
+本项目的最高优先级原则是**保障用户数据（数据库、本地电子书文件、阅读进度/字符偏移划线笔记、工程存档、配置项）的完整性与向后兼容性**。任何代码生成、重构或调试均必须严格遵守以下红线：
 
 ### 1.1 严禁破坏性数据库与存储操作
-- **禁止自动清空/重建**：严禁使用 `fallbackToDestructiveMigration()`、`fallbackToDestructiveMigrationOnDowngrade()`（Android Room）、`DROP TABLE`、`TRUNCATE` 或在 Schema 变更时直接删除旧表/旧文件重建 [0.1.4]。
-- **强制增量迁移（Migration）**：任何数据结构（Room 表字段、MessagePack/JSON 同步载荷、版本号）的变更，必须编写显式的**无损迁移脚本（Migration）**，确保旧版本用户数据平滑升级，新增字段必须提供安全的默认值 [0.1.4]。
-- **逻辑删除优先与 Tombstone 机制**：业务层涉及用户数据（书籍元数据、书签、划线笔记、书架配置）删除时，默认采用软删除（置 `is_deleted = 1` 并写入 `sync_log` 的 `tombstone` 标记） [0.1.4]。严禁直接物理 `DELETE` 抹除记录，防止多设备同步时数据异常复活或误覆盖；除非用户明确要求物理删除电子书原文件且代码中有二次弹窗确认机制 [0.1.4]。
+- **禁止自动清空/重建**：严禁使用 `fallbackToDestructiveMigration()`、`fallbackToDestructiveMigrationOnDowngrade()`（Android Room）、`DROP TABLE`、`TRUNCATE` 或在 Schema 变更时直接删除旧表/旧文件重建。
+- **强制增量迁移（Migration）**：任何数据结构（Room 表字段、MessagePack/JSON 同步载荷、版本号）的变更，必须编写显式的**无损迁移脚本（Migration）**，确保旧版本用户数据平滑升级，新增字段必须提供安全的默认值。
+- **逻辑删除优先与 Tombstone 机制**：业务层涉及用户数据（书籍元数据、书签、划线笔记、书架配置）删除时，默认采用软删除（置 `is_deleted = 1` 并写入 `sync_log` 的 `tombstone` 标记）。严禁直接物理 `DELETE` 抹除记录，防止多设备同步时数据异常复活或误覆盖；除非用户明确要求物理删除电子书原文件且代码中有二次弹窗确认机制。
 
 ### 1.2 严禁直接覆盖写入用户文件（防损坏原则）
-- **强制原子写入（Atomic Write）**：保存或修改任何用户文件（如书库备份、阅读器配置、同步缓存、导出文件）时，**绝对禁止直接打开原文件覆盖写入**，防止写入中途崩溃或断电导致原文件损坏清空 [0.1.4]。
-- **标准写入流程**：必须严格遵循 `写入临时文件 (.tmp) -> 校验完整性/刷盘 (fsync) -> 备份旧文件 (.bak，可选) -> 原子重命名覆盖原文件 (rename)` [0.1.4]。
+- **强制原子写入（Atomic Write）**：保存或修改任何用户文件（如书库备份、阅读器配置、同步缓存、导出文件）时，**绝对禁止直接打开原文件覆盖写入**，防止写入中途崩溃或断电导致原文件损坏清空。
+- **标准写入流程**：必须严格遵循 `写入临时文件 (.tmp) -> 校验完整性/刷盘 (fsync) -> 备份旧文件 (.bak，可选) -> 原子重命名覆盖原文件 (rename)`。
 
 ### 1.3 冲突合并零丢失与密钥安全
-- **多端同步零丢失**：笔记与书签合并必须按 `UUID` 取集合并集（同 `UUID` 保留 `updated_at` 较新版本）；阅读进度默认取 `max(progress)` 或最新 `last_read_time`，禁止用未读状态覆盖已读进度；同书名但 `content_hash`（BLAKE3）不同的文件必须保留双副本并标注来源设备名。
+- **多端同步零丢失**：笔记与书签合并必须按 `UUID` 取集合并集（同 `UUID` 保留 `updated_at` 较新版本）；阅读进度与划线定位采用 `chapter_index + char_offset` 锚点合并，默认取最大进度或最新 `last_read_time`；同书名但 `content_hash`（BLAKE3）不同的文件必须保留双副本并标注来源设备名。
 - **密钥隔离**：设备自签名 ECDSA 私钥必须存储于 Android Keystore / 系统密钥链，严禁硬编码密钥或将私钥写入日志与 Git 仓库。
 
 ---
 
 ## 2. 变更前强制确认机制（Stop-and-Ask Gate）
 
-在执行以下任何操作前，**必须先停止编码，向人类开发者列出影响范围与数据备份/迁移方案，获得明确批准后方可修改代码** [0.1.4]：
+在执行以下任何操作前，**必须先停止编码，向人类开发者列出影响范围与数据备份/迁移方案，获得明确批准后方可修改代码**：
 
-1. **数据结构变更**：修改现有的 Room 数据库表结构（`Entities.kt`）、序列化结构体（Rust Struct / Kotlin Data Class / `vplib.udl` 契约）或文件格式定义 [0.1.4]。
-2. **持久化与版本逻辑变更**：修改文件保存、读取、序列化/反序列化、版本升级相关的底层逻辑 [0.1.4]。
-3. **批量数据操作**：编写涉及批量更新（`UPDATE`）或批量删除（`DELETE` / 缓存与文件清理）的逻辑 [0.1.4]。
+1. **数据结构变更**：修改现有的 Room 数据库表结构（`Entities.kt`）、序列化结构体（Rust Struct / Kotlin Data Class / `vplib.udl` 契约）或文件格式定义。
+2. **持久化与版本逻辑变更**：修改文件保存、读取、序列化/反序列化、版本升级相关的底层逻辑。
+3. **批量数据操作**：编写涉及批量更新（`UPDATE`）或批量删除（`DELETE` / 缓存与文件清理）的逻辑。
 4. **受保护目录修改**：修改 `app/src/main/java/.../data/db/migrations/`、`rust-core/crates/vplib-ffi/src/vplib.udl`、`rust-core/crates/vplib-sync/src/security.rs` 及 `scripts/` 下的发布脚本。
 
 ---
 
 ## 3. 架构边界与技术栈铁律
 
-严格维护 **“Rust 负责 3D 渲染与同步引擎，Kotlin/Compose 负责宿主 UI、数据库与原生阅读器”** 的双层解耦架构：
+严格维护 **“Rust + wgpu 负责 3D 图书馆渲染、自研阅读排版内核与同步引擎；Kotlin/Compose 负责宿主 UI、Room 存储与悬浮交互菜单”** 的解耦架构：
 
 1. **禁止引入重型或冲突框架**：
-   - **禁止**引入 Unity、Unreal、Godot、Bevy、Fyrox 或基于 WebView/HTML5 的阅读器方案。
-   - 3D 渲染层必须锁定 `rust-core/crates/vplib-renderer`（基于 `wgpu`）；多设备发现与传输必须锁定 `rust-core/crates/vplib-sync`（基于 `mdns-sd` + `quinn` + `rustls` + `blake3`）。
+   - **禁止**引入 Unity、Unreal、Godot、Bevy、Fyrox 或基于 **WebView / HTML 浏览器内核** 的电子书渲染方案。
+   - 3D 渲染层必须锁定 `rust-core/crates/vplib-renderer`（基于 `wgpu`）。
+   - EPUB/TXT 阅读排版与翻页引擎必须锁定 `rust-core/crates/vplib-reader`（基于 `zip` + `roxmltree` + `html5ever` + `lightningcss` + `cosmic-text` + `glyphon`），与 3D 场景共享同一个 `wgpu::Device` 与 `wgpu::Queue`。
+   - 多设备发现与传输必须锁定 `rust-core/crates/vplib-sync`（基于 `mdns-sd` + `quinn` + `rustls` + `blake3`）。
 2. **跨语言桥接规范（UniFFI + JNI 职责分离）**：
-   - **业务数据走 UniFFI**：书库快照、21 大分类映射、服务台搜索定位、同步状态与事件回调统一通过 `vplib-ffi/src/vplib.udl` 暴露。
-   - **渲染视图走薄 JNI**：`android_jni.rs` 仅允许处理 `ANativeWindow` 生命周期与原始触控坐标转发，严禁在 JNI 层掺杂 SQLite 查询或业务逻辑。
+   - **业务数据走 UniFFI**：书库快照、21 大分类映射、服务台搜索定位、阅读器翻页/主题指令、长按划词回调与同步状态统一通过 `vplib-ffi/src/vplib.udl` 暴露。
+   - **渲染视图走薄 JNI**：`android_jni.rs` 仅允许处理 `ANativeWindow` 生命周期、多指触控坐标转发与 PDF 单页位图纹理上传，严禁在 JNI 层掺杂 SQLite 查询或业务逻辑。
 3. **21 大分类契约一致性**：
    - 固定的 **21 个图书分类**及 **A~E 五大空间色区**属于核心产品契约，任何重构不得擅自删减分类数量或打乱色区映射。
 
@@ -52,20 +54,20 @@
 ## 4. Rust + Android 渲染与并发安全规范
 
 1. **Vulkan / GLES Surface 生命周期铁律**：
-   - 在 `LibrarySurfaceView` 触发 `surfaceDestroyed` 时，JNI 必须通过同步原语（`Mutex` / `Condvar`）阻塞等待 Rust 渲染线程安全释放 `wgpu::Surface` 后再返回，防止切后台或跳转 `ReaderActivity` 时发生 `VK_ERROR_SURFACE_LOST_KHR` 崩溃。
+   - 在 `LibrarySurfaceView` 触发 `surfaceDestroyed` 时，JNI 必须通过同步原语（`Mutex` / `Condvar`）阻塞等待 Rust 渲染线程安全释放 `wgpu::Surface` 后再返回，防止切后台或锁屏时发生 `VK_ERROR_SURFACE_LOST_KHR` 崩溃。
 2. **主线程零阻塞原则**：
-   - 电子书文件解析（EPUB/PDF/TXT）、BLAKE3 哈希计算、中文字体动态光栅化（`fontdue`）及 QUIC 文件分块传输，全部必须在后台线程池 / Tokio 异步运行时执行，严禁阻塞 UI 主线程或 wgpu 渲染帧循环。
-3. **显存与图集资源管控**：
-   - L2 动态书脊文字图集（`2048×2048`）必须受 LRU 缓存策略严格限制；5,000+ 册书库场景下必须启用视锥剔除与 GPU Instancing。
+   - 电子书解压与语义清洗、BLAKE3 哈希计算、动态书脊文字光栅化（`fontdue`）、阅读器异步双队列分页（`cosmic-text`）及 QUIC 文件分块传输，全部必须在后台线程池 / Tokio 异步运行时执行，严禁阻塞 UI 主线程或 wgpu 渲染帧循环。
+3. **字体与显存资源管控**：
+   - 阅读器中文字体优先从 Android 系统目录（`/system/fonts/`）按需加载，禁止将几十兆中文字体打包进 APK；L2 动态书脊文字图集（`2048×2048`）与阅读器章节页缓存均必须受 LRU 策略严格限制。
 
 ---
 
 ## 5. 调试隔离与命令行操作禁令
 
 1. **严禁污染真实数据**：
-   - 编写测试代码、Mock 脚本或使用 CLI/ADB 调试时，必须使用独立的临时目录（如 Rust `tempfile::TempDir` / Android 内存数据库 `Room.inMemoryDatabaseBuilder`）或独立的测试存储路径，严禁读写用户的真实书库目录 [0.1.4]。
+   - 编写测试代码、Mock 脚本或使用 CLI/ADB 调试时，必须使用独立的临时目录（如 Rust `tempfile::TempDir` / Android 内存数据库 `Room.inMemoryDatabaseBuilder`）或独立的测试存储路径，严禁读写用户的真实书库目录。
 2. **禁止一键清数据调试**：
-   - 在排查 Bug 时，**严禁建议或执行卸载重装、清除应用数据（`adb shell pm clear`）等破坏现场的操作**，必须通过分析日志或编写无损迁移修复来解决问题 [0.1.4]。
+   - 在排查 Bug 时，**严禁建议或执行卸载重装、清除应用数据（`adb shell pm clear`）等破坏现场的操作**，必须通过分析日志或编写无损迁移修复来解决问题。
 3. **高危 Git 与代码操作禁令**：
    - **严禁执行** `git reset --hard`、`git clean -fd`、`rm -rf` 或 `git push --force`。
    - **严禁**为绕过编译错误而删除已有单元测试、注释断言或将 Rust 生产代码中的 `Result` 改为未经处理的 `.unwrap()`。
