@@ -321,16 +321,48 @@ impl FileTransferServer {
         Ok(self.endpoint.local_addr()?)
     }
 
-    /// Accepts the next trusted receiver and serves chunk requests until it
-    /// disconnects (gracefully or because of a simulated network drop).
-    pub async fn serve_one(&self) -> Result<ServeOutcome, TransferError> {
+    /// Accepts the next trusted receiver connection. The caller can rebuild the
+    /// file catalog after the peer connects and then invoke
+    /// [`AcceptedTransfer::serve_with_catalog`].
+    pub async fn accept(&self) -> Result<AcceptedTransfer, TransferError> {
         let incoming = self
             .endpoint
             .accept()
             .await
             .ok_or_else(|| protocol_error("QUIC endpoint closed"))?;
         let connection = incoming.await?;
-        serve_connection(connection, Arc::clone(&self.catalog)).await
+        Ok(AcceptedTransfer { connection })
+    }
+
+    /// Accepts the next trusted receiver and serves chunk requests until it
+    /// disconnects (gracefully or because of a simulated network drop).
+    pub async fn serve_one(&self) -> Result<ServeOutcome, TransferError> {
+        let accepted = self.accept().await?;
+        accepted
+            .serve_with_catalog_arc(Arc::clone(&self.catalog))
+            .await
+    }
+}
+
+/// A mutually-authenticated receiver connection awaiting a catalog snapshot.
+pub struct AcceptedTransfer {
+    connection: quinn::Connection,
+}
+
+impl AcceptedTransfer {
+    /// Serves the accepted receiver using a freshly built file catalog.
+    pub async fn serve_with_catalog(
+        self,
+        catalog: HashMap<String, PathBuf>,
+    ) -> Result<ServeOutcome, TransferError> {
+        self.serve_with_catalog_arc(Arc::new(catalog)).await
+    }
+
+    async fn serve_with_catalog_arc(
+        self,
+        catalog: Arc<HashMap<String, PathBuf>>,
+    ) -> Result<ServeOutcome, TransferError> {
+        serve_connection(self.connection, catalog).await
     }
 }
 

@@ -390,18 +390,45 @@ impl QuicControlServer {
         Ok(self.endpoint.local_addr()?)
     }
 
-    /// Accepts the next trusted peer and runs one control sync session.
-    pub async fn accept_and_sync(
-        &self,
-        journal: &mut SyncJournal,
-    ) -> Result<SyncOutcome, QuicError> {
+    /// Accepts the next QUIC connection from a mutually-authenticated peer
+    /// without running a sync session yet. Callers that need to build a fresh
+    /// journal snapshot after the peer has connected can then invoke
+    /// [`AcceptedSyncConnection::sync`].
+    pub async fn accept(&self) -> Result<AcceptedSyncConnection, QuicError> {
         let incoming = self
             .endpoint
             .accept()
             .await
             .ok_or_else(|| protocol_error("QUIC endpoint closed"))?;
         let connection = incoming.await?;
-        handle_server_connection(connection, journal).await
+        Ok(AcceptedSyncConnection { connection })
+    }
+
+    /// Accepts the next trusted peer and runs one control sync session.
+    pub async fn accept_and_sync(
+        &self,
+        journal: &mut SyncJournal,
+    ) -> Result<SyncOutcome, QuicError> {
+        let incoming = self.accept().await?;
+        incoming.sync(journal).await
+    }
+}
+
+/// A mutually-authenticated incoming control connection awaiting its journal
+/// snapshot. Produced by [`QuicControlServer::accept`].
+pub struct AcceptedSyncConnection {
+    connection: quinn::Connection,
+}
+
+impl AcceptedSyncConnection {
+    /// Network address of the authenticated peer connection.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    /// Runs the server-side incremental journal exchange on this connection.
+    pub async fn sync(self, journal: &mut SyncJournal) -> Result<SyncOutcome, QuicError> {
+        handle_server_connection(self.connection, journal).await
     }
 }
 

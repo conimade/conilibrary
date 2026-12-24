@@ -337,7 +337,7 @@
     2. 退出 L3 阅读返回 L2 书架时，写入 `sync_log` 并实时刷新目标书脊的红/金书签丝带与中央「常用书架」排序。
   - **验收标准（DoD）**：端到端验证桌面端划词批注后切换单/双页模式或调整字号，高亮与波浪线仍 100% 精准对齐原文字。
 
-- [ ] **T44：打通 Windows ↔ Android 局域网双向同步 UI 与桌面端发布打包脚本**
+- [x] **T44：打通 Windows ↔ Android 局域网双向同步 UI 与桌面端发布打包脚本**
   - **前置依赖**：T31, T38, T40, T43
   - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 6、7 节）
   - **目标路径**：`rust-core/crates/vplib-desktop/src/ui/sync_dialog.rs`、`scripts/build-windows.ps1`

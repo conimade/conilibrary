@@ -16,6 +16,7 @@ mod importer;
 mod input_mapper;
 #[allow(dead_code)]
 mod platform;
+mod sync;
 mod ui;
 mod ui_overlay;
 mod window_state;
@@ -40,7 +41,12 @@ use importer::{
     ImportService,
 };
 use input_mapper::{map_winit_key, InputEffect, InputMapper, MappedKey};
-use ui::{LibraryCatalog, ReaderHud, WorkspaceAction, WorkspaceController};
+use sync::{
+    apply_reading_position, SyncCommand, SyncConfig, SyncEvent, SyncReport, SyncService, SyncWake,
+};
+use ui::{
+    ConflictSide, LibraryCatalog, ReaderHud, SyncDialogAction, WorkspaceAction, WorkspaceController,
+};
 use ui_overlay::{OverlayAction, OverlayState, UiOverlay};
 use window_state::{
     centered_window_position, default_state_path, logical_to_physical, WindowState,
@@ -66,6 +72,7 @@ struct DesktopApp {
     reader_wheel_accum: f32,
     input: InputMapper,
     import_service: ImportService,
+    sync_service: Option<SyncService>,
     last_frame: Instant,
 }
 
@@ -87,12 +94,27 @@ impl DesktopApp {
             catalog,
         )?;
         let input = InputMapper::new(state.width as f32, state.height as f32);
+        let import_proxy = event_proxy.clone();
         let import_service = ImportService::with_config_and_wake(
             import_config,
             Some(Box::new(move || {
-                let _ = event_proxy.send_event(());
+                let _ = import_proxy.send_event(());
             })),
         )?;
+        let sync_proxy = event_proxy.clone();
+        let sync_wake: SyncWake = Box::new(move || {
+            let _ = sync_proxy.send_event(());
+        });
+        let sync_service = match SyncService::with_config_and_wake(
+            SyncConfig::default(),
+            Some(sync_wake),
+        ) {
+            Ok(service) => Some(service),
+            Err(error) => {
+                eprintln!("[ConiLibrary] warning: LAN sync service disabled: {error}");
+                None
+            }
+        };
         let logical_viewport = [state.width as f32, state.height as f32];
         let mut reader = ReaderHud::new();
         reader.resize(logical_viewport[0], logical_viewport[1]);
@@ -115,6 +137,7 @@ impl DesktopApp {
             reader_wheel_accum: 0.0,
             input,
             import_service,
+            sync_service,
             last_frame: Instant::now(),
         })
     }
@@ -194,6 +217,7 @@ impl DesktopApp {
                 self.controller.open_service_desk(&mut self.overlay_state);
                 window.request_redraw();
             }
+            OverlayAction::OpenSyncDialog => self.open_sync_dialog(&window),
             OverlayAction::RequestImport => {
                 let paths = pick_ebook_files_with_rfd();
                 self.submit_import(paths, &window);
@@ -201,6 +225,170 @@ impl DesktopApp {
             OverlayAction::RequestImportFolder => {
                 let paths: Vec<PathBuf> = pick_ebook_folder_with_rfd().into_iter().collect();
                 self.submit_import(paths, &window);
+            }
+            OverlayAction::Sync(action) => self.apply_sync_action(action, &window),
+        }
+    }
+
+    fn submit_sync_command(&mut self, command: SyncCommand) -> Result<(), String> {
+        let Some(service) = self.sync_service.as_ref() else {
+            return Err("多端同步服务未启动，请检查本机端口 47890-47892 是否被占用。".to_owned());
+        };
+        service.submit(command).map_err(|error| error.to_string())
+    }
+
+    fn open_sync_dialog(&mut self, window: &Window) {
+        self.overlay_state.open_sync();
+        let mut errors = Vec::new();
+        if let Err(error) = self.submit_sync_command(SyncCommand::RefreshDevices) {
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
+        if let Err(error) = self.submit_sync_command(SyncCommand::CreatePairingOffer) {
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
+        if !errors.is_empty() {
+            self.overlay_state.sync.last_error = Some(errors.join("；"));
+        }
+        window.request_redraw();
+    }
+
+    fn apply_sync_action(&mut self, action: SyncDialogAction, window: &Arc<Window>) {
+        match action {
+            SyncDialogAction::Close => {
+                self.overlay_state.close_sync();
+            }
+            SyncDialogAction::RefreshDevices => {
+                if let Err(error) = self.submit_sync_command(SyncCommand::RefreshDevices) {
+                    self.overlay_state.sync.last_error = Some(error);
+                }
+            }
+            SyncDialogAction::RefreshPairing => {
+                if let Err(error) = self.submit_sync_command(SyncCommand::CreatePairingOffer) {
+                    self.overlay_state.sync.last_error = Some(error);
+                }
+            }
+            SyncDialogAction::PairPeer {
+                input,
+                target_device_id,
+            } => match self.submit_sync_command(SyncCommand::PairPeer {
+                input,
+                target_device_id,
+            }) {
+                Ok(()) => {
+                    self.overlay_state.sync.last_error = None;
+                    self.overlay_state.status_message =
+                        Some("正在与对端设备配对...".to_owned());
+                }
+                Err(error) => {
+                    self.overlay_state.sync.last_error = Some(error);
+                }
+            },
+            SyncDialogAction::StartSync {
+                peer_device_id,
+                policy,
+            } => {
+                let peer_name = self
+                    .overlay_state
+                    .sync
+                    .devices
+                    .iter()
+                    .find(|device| device.device_id == peer_device_id)
+                    .map(|device| device.device_name.clone())
+                    .unwrap_or_else(|| peer_device_id.clone());
+                match self.submit_sync_command(SyncCommand::StartSync {
+                    peer_device_id: peer_device_id.clone(),
+                    policy: policy.to_progress_policy(),
+                }) {
+                    Ok(()) => {
+                        self.overlay_state.sync.syncing_device_id = Some(peer_device_id);
+                        self.overlay_state.sync.last_error = None;
+                        self.overlay_state.status_message =
+                            Some(format!("正在与 {peer_name} 同步..."));
+                    }
+                    Err(error) => {
+                        self.overlay_state.sync.last_error = Some(error);
+                    }
+                }
+            }
+            SyncDialogAction::ResolveConflict { book_id, side } => {
+                self.resolve_sync_conflict(book_id, side);
+            }
+            SyncDialogAction::DeferConflicts => {
+                self.overlay_state.sync.pending_conflicts.clear();
+                self.overlay_state.status_message = Some(
+                    "已暂缓裁决，当前暂保留最大阅读进度；稍后可重新同步再次检查。".to_owned(),
+                );
+            }
+        }
+        window.request_redraw();
+    }
+
+    fn resolve_sync_conflict(&mut self, book_id: u64, side: ConflictSide) {
+        let Some(conflict) = self.overlay_state.sync.conflict(book_id).cloned() else {
+            return;
+        };
+        let Some(position) = ui::sync_dialog::conflict_position(&conflict, side) else {
+            self.overlay_state.sync.last_error =
+                Some(format!("无法解析《{}》的阅读位置", conflict.book_title));
+            return;
+        };
+        let Ok(book_id_i64) = i64::try_from(book_id) else {
+            self.overlay_state.sync.last_error = Some("冲突书目编号超出范围".to_owned());
+            return;
+        };
+        let side_label = match side {
+            ConflictSide::Local => "本机",
+            ConflictSide::Remote => "对端",
+        };
+        match apply_reading_position(
+            &mut self.database,
+            &self.device_id,
+            book_id_i64,
+            &position,
+            ui::unix_time_ms(),
+        ) {
+            Ok(Some(category_id)) => {
+                self.overlay_state.sync.remove_conflict(book_id);
+                self.overlay_state.sync.last_error = None;
+                let report = SyncReport {
+                    peer_device_id: conflict.remote_device.clone(),
+                    peer_device_name: conflict.remote_device.clone(),
+                    books_changed: 1,
+                    affected_book_ids: vec![book_id_i64],
+                    affected_category_ids: vec![category_id],
+                    succeeded: true,
+                    summary: format!("已保留{side_label}阅读位置"),
+                    ..SyncReport::default()
+                };
+                match self.controller.reload_after_sync(&self.database, &report) {
+                    Ok(()) => {
+                        self.overlay_state.status_message = Some(format!(
+                            "已裁决《{}》：保留{}阅读位置（第 {} 章 · 偏移 {}）并刷新书架",
+                            conflict.book_title,
+                            side_label,
+                            position.chapter_index,
+                            position.char_offset
+                        ));
+                    }
+                    Err(error) => {
+                        self.overlay_state.status_message = Some(format!(
+                            "已保存《{}》的裁决，但刷新书架失败：{error}",
+                            conflict.book_title
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {
+                self.overlay_state.sync.remove_conflict(book_id);
+                self.overlay_state.status_message =
+                    Some(format!("《{}》已不存在，已忽略该冲突", conflict.book_title));
+            }
+            Err(error) => {
+                self.overlay_state.sync.last_error = Some(format!("保存冲突裁决失败：{error}"));
             }
         }
     }
@@ -283,6 +471,47 @@ impl DesktopApp {
             self.overlay_state.status_message = Some(status);
             window.request_redraw();
         }
+    }
+
+    fn drain_sync_events(&mut self, window: &Window) {
+        let events = match self.sync_service.as_ref() {
+            Some(service) => service.poll(),
+            None => return,
+        };
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            // Keep one pure state transition path shared with unit tests.
+            self.overlay_state.sync.apply_event(&event);
+            match event {
+                SyncEvent::DevicesUpdated { .. } => {
+                    self.overlay_state.nearby_devices = self.overlay_state.sync.online_count();
+                }
+                SyncEvent::PairingOfferReady(_) => {}
+                SyncEvent::PairingCompleted { device_name, .. } => {
+                    self.overlay_state.status_message =
+                        Some(format!("已与 {device_name} 完成配对，可立即开始同步"));
+                }
+                SyncEvent::SyncFinished(report) => {
+                    if !report.conflicts.is_empty() {
+                        self.overlay_state.sync_open = true;
+                    }
+                    let status = match self.controller.reload_after_sync(&self.database, &report) {
+                        Ok(()) => report.summary.clone(),
+                        Err(error) => {
+                            format!("{}；刷新 3D 书架失败：{error}", report.summary)
+                        }
+                    };
+                    self.overlay_state.status_message = Some(status);
+                }
+                SyncEvent::OperationFailed { context, message } => {
+                    self.overlay_state.status_message =
+                        Some(format!("{context}失败：{message}"));
+                }
+            }
+        }
+        window.request_redraw();
     }
 
     fn apply_input_effect(&mut self, effect: InputEffect, window: &Arc<Window>) {
@@ -581,6 +810,7 @@ impl ApplicationHandler<()> for DesktopApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         if let Some(window) = self.window.clone() {
             self.drain_import_events(&window);
+            self.drain_sync_events(&window);
         }
     }
 

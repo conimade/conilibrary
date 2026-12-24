@@ -16,6 +16,7 @@ pub mod book_detail;
 pub mod category_panel;
 pub mod reader_hud;
 pub mod service_desk;
+pub mod sync_dialog;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,12 +31,14 @@ use vplib_scene::{
 
 use crate::db::{BookEntity, Database, DbError, NoteEntity};
 use crate::importer::ImportReport;
+use crate::sync::types::SyncReport;
 use crate::ui_overlay::OverlayState;
 
 pub use book_detail::BookDetailState;
 pub use category_panel::CategoryPanelState;
 pub use reader_hud::ReaderHud;
 pub use service_desk::{search_books, SearchField, SearchHit, ServiceDeskState};
+pub use sync_dialog::{ConflictSide, SyncDialogAction, SyncDialogState};
 
 /// Canonical Chinese display names for the five fixed A~E colour zones.
 pub fn zone_display_name(zone: Zone) -> &'static str {
@@ -470,8 +473,6 @@ impl WorkspaceController {
 
     /// Rebuilds every category-zone shelf layout from the current catalog.
     pub fn reload_deck(&mut self) -> Result<(), WorkspaceError> {
-        let config = self.deck.config();
-        let capacity = config.columns * config.tiers;
         let groups: Vec<(u64, u32)> = self
             .topology
             .shelf_groups
@@ -479,31 +480,73 @@ impl WorkspaceController {
             .map(|group| (group.id, group.category_id))
             .collect();
         for (shelf_id, category_id) in groups {
-            let mut books: Vec<&LibraryBook> = self
-                .catalog
-                .books()
-                .iter()
-                .filter(|book| book.category_id as u32 == category_id)
-                .collect();
-            books.sort_by(|a, b| {
-                a.imported_at
-                    .cmp(&b.imported_at)
-                    .then_with(|| a.book_id.cmp(&b.book_id))
-            });
-            let mut spines = Vec::with_capacity(books.len().min(capacity));
-            for book in books.into_iter().take(capacity) {
-                let Ok(book_id) = u64::try_from(book.book_id) else {
-                    continue;
-                };
-                if book_id == 0 {
-                    continue;
-                }
-                let width =
-                    (book.spine_width_mm as f32).clamp(SPINE_MIN_WIDTH_MM, SPINE_MAX_WIDTH_MM);
-                let height = (book.spine_height_mm as f32).clamp(80.0, L2_SHELF_HEIGHT_MM);
-                spines.push(SpineBook::new(book_id, width, height));
+            self.reload_shelf(shelf_id, category_id)?;
+        }
+        Ok(())
+    }
+
+    /// Rebuilds a single category shelf from the current catalog, leaving all
+    /// other shelves untouched (used after incremental sync / import updates).
+    fn reload_shelf(&mut self, shelf_id: u64, category_id: u32) -> Result<(), WorkspaceError> {
+        let config = self.deck.config();
+        let capacity = config.columns * config.tiers;
+        let mut books: Vec<&LibraryBook> = self
+            .catalog
+            .books()
+            .iter()
+            .filter(|book| book.category_id as u32 == category_id)
+            .collect();
+        books.sort_by(|a, b| {
+            a.imported_at
+                .cmp(&b.imported_at)
+                .then_with(|| a.book_id.cmp(&b.book_id))
+        });
+        let mut spines = Vec::with_capacity(books.len().min(capacity));
+        for book in books.into_iter().take(capacity) {
+            let Ok(book_id) = u64::try_from(book.book_id) else {
+                continue;
+            };
+            if book_id == 0 {
+                continue;
             }
-            self.deck.load_books(shelf_id, &spines)?;
+            let width =
+                (book.spine_width_mm as f32).clamp(SPINE_MIN_WIDTH_MM, SPINE_MAX_WIDTH_MM);
+            let height = (book.spine_height_mm as f32).clamp(80.0, L2_SHELF_HEIGHT_MM);
+            spines.push(SpineBook::new(book_id, width, height));
+        }
+        self.deck.load_books(shelf_id, &spines)?;
+        Ok(())
+    }
+
+    /// Reloads the catalog after a sync session and refreshes only the 3D
+    /// shelves whose category appears in `report.affected_category_ids`.
+    pub fn reload_after_sync(
+        &mut self,
+        database: &Database,
+        report: &SyncReport,
+    ) -> Result<(), WorkspaceError> {
+        self.catalog.reload_from_database(database)?;
+        let mut categories: Vec<u32> = report
+            .affected_category_ids
+            .iter()
+            .filter_map(|category_id| u32::try_from(*category_id).ok())
+            .collect();
+        categories.sort_unstable();
+        categories.dedup();
+        for category_id in categories {
+            if let Some(group) = self.topology.shelf_for_category(category_id) {
+                self.reload_shelf(group.id, category_id)?;
+            }
+        }
+        if let Some(book_id) = self.highlighted_book_id {
+            if self.catalog.book(book_id).is_none() {
+                self.highlighted_book_id = None;
+            }
+        }
+        if let Some(book_id) = self.detail_book_id() {
+            if self.catalog.book(book_id).is_none() {
+                let _ = self.scene.request_back();
+            }
         }
         Ok(())
     }
@@ -1437,5 +1480,59 @@ mod tests {
         assert_eq!(row.sync_version, 1);
         assert_eq!(database.load_sync_log().unwrap().len(), logs_before);
         assert_eq!(controller.catalog.book(88).unwrap().category_id, 1);
+    }
+
+    #[test]
+    fn reload_after_sync_updates_catalog_and_only_affected_category_shelves() {
+        let (_dir, mut database) = open_temp_db();
+        let existing = test_book(101, "人文旧书", "甲", 1, "A", "#D97706", "READING", 100);
+        database.upsert_book(&existing, "desktop-test", 100).unwrap();
+        let catalog = LibraryCatalog::from_database(&database).unwrap();
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let shelf_a = controller
+            .topology
+            .shelf_for_category(1)
+            .expect("category 1 shelf")
+            .id;
+        let shelf_d = controller
+            .topology
+            .shelf_for_category(13)
+            .expect("category 13 shelf")
+            .id;
+        assert!(controller.shelf_contains_book(shelf_a, 101));
+        assert!(!controller.shelf_contains_book(shelf_d, 404));
+
+        let untouched_category_book =
+            test_book(303, "未标记分类新书", "乙", 1, "A", "#D97706", "UNREAD", 200);
+        let synced_book = test_book(404, "工程同步新书", "丙", 13, "D", "#7C3AED", "UNREAD", 300);
+        database
+            .upsert_book(&untouched_category_book, "android-peer", 200)
+            .unwrap();
+        database
+            .upsert_book(&synced_book, "android-peer", 300)
+            .unwrap();
+
+        let report = SyncReport {
+            peer_device_id: "android-peer".to_owned(),
+            peer_device_name: "Pixel 9".to_owned(),
+            books_changed: 2,
+            affected_book_ids: vec![404],
+            affected_category_ids: vec![13],
+            summary: "同步完成".to_owned(),
+            succeeded: true,
+            ..SyncReport::default()
+        };
+        controller.reload_after_sync(&database, &report).unwrap();
+
+        assert!(controller.catalog.book(303).is_some());
+        assert!(controller.catalog.book(404).is_some());
+        assert!(controller.shelf_contains_book(shelf_d, 404));
+        assert!(
+            !controller.shelf_contains_book(shelf_a, 303),
+            "unaffected category 1 shelf must not be rebuilt by a category 13 sync"
+        );
+
+        controller.reload_deck().unwrap();
+        assert!(controller.shelf_contains_book(shelf_a, 303));
     }
 }

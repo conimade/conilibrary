@@ -14,18 +14,20 @@ use winit::window::Window;
 use crate::db::Database;
 use crate::gpu_host::{GpuHost, WARM_WOOD_BACKGROUND};
 use crate::ui::{
-    BookDetailState, CategoryPanelState, ReaderHud, ServiceDeskState, WorkspaceAction,
-    WorkspaceController,
+    BookDetailState, CategoryPanelState, ReaderHud, ServiceDeskState, SyncDialogAction,
+    SyncDialogState, WorkspaceAction, WorkspaceController,
 };
 use vplib_scene::SceneState;
 
 /// Actions emitted by the overlay or global shortcut router.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAction {
     ToggleFullscreen,
     OpenSearch,
+    OpenSyncDialog,
     RequestImport,
     RequestImportFolder,
+    Sync(SyncDialogAction),
 }
 
 /// Snapshot of host state rendered by the overlay.
@@ -34,6 +36,7 @@ pub struct OverlayState {
     pub fullscreen: bool,
     pub nearby_devices: usize,
     pub search_open: bool,
+    pub sync_open: bool,
     pub status_message: Option<String>,
     /// Service-desk search field state (query, search scope, focus request).
     pub search: ServiceDeskState,
@@ -41,15 +44,33 @@ pub struct OverlayState {
     pub category_panel: CategoryPanelState,
     /// Pulled-book detail overlay state (including category reassignment).
     pub book_detail: BookDetailState,
+    /// Nearby-device / multi-device sync panel and conflict modal state.
+    pub sync: SyncDialogState,
 }
 
 impl OverlayState {
     /// Opens the service-desk search panel and requests immediate text focus.
     pub fn open_search(&mut self) {
         self.search_open = true;
+        self.sync_open = false;
         self.search.open();
         self.book_detail.close_reclassify();
         self.status_message = None;
+    }
+
+    /// Opens the nearby-device / multi-device sync panel.
+    pub fn open_sync(&mut self) {
+        self.sync_open = true;
+        self.search_open = false;
+        self.search.close();
+        self.book_detail.close_reclassify();
+        self.status_message = None;
+        self.sync.open();
+    }
+
+    /// Closes the sync panel (the background worker keeps syncing).
+    pub fn close_sync(&mut self) {
+        self.sync_open = false;
     }
 
     /// Closes the topmost floating popup; returns true when one was closed.
@@ -63,6 +84,10 @@ impl OverlayState {
             self.search.close();
             return true;
         }
+        if self.sync_open {
+            self.sync_open = false;
+            return true;
+        }
         false
     }
 }
@@ -73,10 +98,12 @@ impl Default for OverlayState {
             fullscreen: false,
             nearby_devices: 0,
             search_open: false,
+            sync_open: false,
             status_message: None,
             search: ServiceDeskState::default(),
             category_panel: CategoryPanelState::default(),
             book_detail: BookDetailState::default(),
+            sync: SyncDialogState::default(),
         }
     }
 }
@@ -300,15 +327,18 @@ fn draw_overlay_static(
 
                     ui.separator();
 
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    let dot_color = if state.nearby_devices > 0 {
-                        Color32::from_rgb(96, 200, 120)
+                    let nearby_fill = if state.sync_open {
+                        Color32::from_rgba_unmultiplied(120, 84, 44, 230)
                     } else {
-                        Color32::from_rgb(150, 140, 125)
+                        Color32::from_rgba_unmultiplied(70, 48, 30, 210)
                     };
-                    ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-                    ui.label(format!("附近设备 {} 台", state.nearby_devices));
+                    let nearby_label = format!("附近设备 {} 台 · 多端同步", state.nearby_devices);
+                    if ui
+                        .add(egui::Button::new(nearby_label).fill(nearby_fill))
+                        .clicked()
+                    {
+                        actions.push(OverlayAction::OpenSyncDialog);
+                    }
 
                     ui.separator();
 
@@ -352,6 +382,10 @@ fn draw_overlay_static(
 
     crate::ui::draw_overlays(ctx, controller, state, workspace_actions);
 
+    let mut sync_actions = Vec::new();
+    crate::ui::sync_dialog::draw(ctx, state.sync_open, &mut state.sync, &mut sync_actions);
+    actions.extend(sync_actions.into_iter().map(OverlayAction::Sync));
+
     if let Some(message) = &state.status_message {
         egui::Area::new(Id::new("conilibrary_status_toast"))
             .anchor(Align2::CENTER_BOTTOM, [0.0, -22.0])
@@ -383,5 +417,11 @@ mod tests {
         state.search_open = true;
         assert!(state.close_top_popup());
         assert!(!state.search_open);
+
+        state.open_sync();
+        assert!(state.sync_open);
+        assert!(!state.search_open);
+        assert!(state.close_top_popup());
+        assert!(!state.sync_open);
     }
 }
