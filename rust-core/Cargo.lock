@@ -5134,6 +5134,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "vplib-sync",
+ "wgpu",
  "windows",
  "winit",
 ]

@@ -265,7 +265,7 @@
     3. 实现 `F11` 与右上角全屏按钮切换无边框沉浸全屏（`Fullscreen::Borderless`），退出前通过 `atomic_fs` 将窗口位置、尺寸及全屏状态原子写入 `%APPDATA%\ConiLibrary\window_state.json`。
   - **验收标准（DoD）**：在 `rust-core/` 下执行 `cargo check -p vplib-desktop` 零错误通过，启动窗口默认逻辑尺寸与比例校验通过。
 
-- [ ] **T36：初始化 Windows `wgpu`（DX12/Vulkan）上下文与 `egui` 悬浮交互层**
+- [x] **T36：初始化 Windows `wgpu`（DX12/Vulkan）上下文与 `egui` 悬浮交互层**
   - **前置依赖**：T07, T35
   - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、7 节）
   - **目标路径**：`rust-core/crates/vplib-desktop/src/{gpu_host.rs,ui_overlay.rs}`
