@@ -25,7 +25,7 @@
   - **实现要求**：使用 `cargo-ndk` 编译 `arm64-v8a`（主力）与 `armeabi-v7a` 目标，自动将生成的 `librust_core.so` 复制到 `app/src/main/jniLibs/` 对应架构目录，并检查 `.so` 体积是否超出 10MB 预警阈值。
   - **验收标准（DoD）**：执行脚本后在 `jniLibs/arm64-v8a/` 下成功产出 `librust_core.so`。
 
-- [ ] **T04：实现防损坏原子文件写入工具（Rust & Kotlin 双端）**
+- [x] **T04：实现防损坏原子文件写入工具（Rust & Kotlin 双端）**
   - **前置依赖**：T01, T02
   - **目标路径**：`rust-core/crates/vplib-sync/src/atomic_fs.rs`、`app/src/main/java/com/vplib/util/AtomicFileWriter.kt`
   - **实现要求**：严格按照 `AGENTS.md` 实现原子写入：`写入 .tmp 临时文件 -> 校验数据长度/哈希 -> 刷盘 (fsync / FileDescriptor.sync) -> 保留 .bak 备份 -> 原子重命名覆盖原文件 (rename)`。
