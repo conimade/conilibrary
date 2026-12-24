@@ -75,7 +75,7 @@
   - **实现要求**：编写 L1 俯视着色器，渲染木地板网格、五大分区色系书架顶面、中央「常用书架」圆形台、底部「服务台」及点击高亮描边效果。
   - **验收标准（DoD）**：在 Android 设备上清晰渲染出完整 L1 俯视图书馆全景，点击任意书架组或服务台有高亮视觉反馈。
 
-- [ ] **T11：实现 L1 ↔ L2 ↔ L3 统一空间转场状态机**
+- [x] **T11：实现 L1 ↔ L2 ↔ L3 统一空间转场状态机**
   - **前置依赖**：T09, T10
   - **目标路径**：`rust-core/crates/vplib-scene/src/transition.rs`
   - **实现要求**：实现统一场景状态机 `OverviewL1 -> FlyingToShelf -> ShelfViewL2 -> BookPulledOut -> OpeningBook -> ReadingL3`；支持点击书架组飞入 L2，以及选中书脊后旋转展开书页平滑进入 L3 阅读模式，退出时反向收起回 L2。
