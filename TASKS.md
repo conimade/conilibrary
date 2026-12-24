@@ -349,3 +349,6 @@
 
 - [ ] **T45: build.cmd**
       请使用 build-cmd-gui skill，为当前项目创建根目录的 build.cmd 和 tools\build_gui.ps1。 构建目标：1 = 全部，2 = Windows，3 = Android；依赖 例如:   Rust、MSVC、JDK 17+、Android SDK, 其它依赖也采用这样处理。
+
+
+- [ ] **T46: Windows 打包支持用 NSIS 构建安装包**
