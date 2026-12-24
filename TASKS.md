@@ -41,7 +41,7 @@
   - **实现要求**：定义核心跨语言结构体（`CategoryDto`、`ShelfDto`、`BookSpineDto`、`ReaderThemeDto`、`TextSelectionDto`、`DiscoveredDeviceDto`、`SyncPolicy`、`SyncConflictDto`）、主动调用接口与 `LibraryEventCallback` 异步回调接口（含 `on_text_selected` 划词菜单回调），生成 Kotlin 绑定代码。
   - **验收标准（DoD）**：Kotlin 侧成功导入生成的 `uniffi.vplib.*` 包并调用空实现接口返回测试对象。
 
-- [ ] **T06：实现 JNI `ANativeWindow` 生命周期安全管理器**
+- [x] **T06：实现 JNI `ANativeWindow` 生命周期安全管理器**
   - **前置依赖**：T02, T03
   - **目标路径**：`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/LibrarySurfaceView.kt`
   - **实现要求**：封装 Compose `AndroidView` 托管 `SurfaceView`；在 `surfaceDestroyed` 时通过 `Mutex` + `Condvar` 同步阻塞等待渲染线程释放 `wgpu::Surface` 后再返回；转发单指拖拽、双指缩放、长按与点击坐标至 Rust。

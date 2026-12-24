@@ -89,7 +89,6 @@ tasks.register<Exec>("buildHostFfi") {
     description = "Builds the host vplib-ffi library for UniFFI JVM unit tests."
     workingDir(rootProject.layout.projectDirectory.dir("rust-core"))
     commandLine("cargo", "build", "-p", "vplib-ffi")
-    onlyIf { !hostLibFile.exists() }
 }
 
 tasks.withType<Test>().configureEach {

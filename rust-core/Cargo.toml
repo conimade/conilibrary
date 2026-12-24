@@ -52,7 +52,7 @@ rmp = "0.8"
 # Cross-language bridge
 uniffi = "0.28"
 jni = "0.21"
-ndk = "0.9"
+ndk = { version = "0.9", features = ["nativewindow"] }
 
 # Internal crates
 vplib-renderer = { path = "crates/vplib-renderer" }
