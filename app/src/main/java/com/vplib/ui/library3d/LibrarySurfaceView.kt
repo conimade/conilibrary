@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
 import android.util.AttributeSet
+import androidx.annotation.Keep
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -30,6 +31,24 @@ class LibrarySurfaceView @JvmOverloads constructor(
 
     private var nativeHandle: Long = 0L
     private var destroyed: Boolean = false
+
+    /** Invoked on the UI thread when a tap hits a 3D landmark such as `service_desk`. */
+    var onLandmarkClicked: ((String) -> Unit)? = null
+
+    /** Invoked on the UI thread when a tap hits a shelf in the 3D library. */
+    var onBookSelected: ((Long) -> Unit)? = null
+
+    /** Called from the Rust render thread when a landmark hit is resolved. */
+    @Keep
+    fun onNativeLandmarkClicked(landmarkId: String) {
+        post { onLandmarkClicked?.invoke(landmarkId) }
+    }
+
+    /** Called from the Rust render thread when a shelf hit is resolved. */
+    @Keep
+    fun onNativeBookSelected(bookId: Long) {
+        post { onBookSelected?.invoke(bookId) }
+    }
 
     private val scaleDetector = ScaleGestureDetector(
         context,

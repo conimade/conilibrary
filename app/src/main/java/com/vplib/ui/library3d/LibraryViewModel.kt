@@ -462,7 +462,17 @@ fun LibraryViewModelHost(
     debounceMillis: Long = DEFAULT_SEARCH_DEBOUNCE_MS,
     syncTransport: SyncTransport? = null,
     surfaceContent: @Composable (Modifier) -> Unit = { surfaceModifier ->
-        Library3DView(modifier = surfaceModifier)
+        Library3DView(
+            modifier = surfaceModifier,
+            onViewCreated = { view ->
+                view.onLandmarkClicked = { landmarkId ->
+                    eventBus.landmarkClicked(landmarkId)
+                }
+                view.onBookSelected = { shelfId ->
+                    eventBus.bookSelected(shelfId.toULong())
+                }
+            },
+        )
     },
     readerVisualProvider: (TextSelectionDto) -> ReaderSelectionVisual? = { null },
     readerContent: (@Composable (ReaderSession) -> Unit)? = null,

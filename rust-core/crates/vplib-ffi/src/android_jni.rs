@@ -1,4 +1,4 @@
-//! Android JNI bridge for the 3D library surface.
+﻿//! Android JNI bridge for the 3D library surface.
 //!
 //! The critical invariant is the `surfaceDestroyed` handshake: Android may destroy
 //! the `ANativeWindow` as soon as `SurfaceHolder.Callback.surfaceDestroyed` returns,
@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "android")]
+use vplib_scene::HitTarget;
 #[cfg(target_os = "android")]
 use vplib_renderer::{
     FrameOutcome, LoopControl, QualityTier, RenderCommand, RenderDelegate, RenderLoopConfig,
@@ -73,7 +75,9 @@ mod android_log {
 }
 
 #[cfg(target_os = "android")]
-use jni::objects::JObject;
+use jni::objects::{GlobalRef, JObject, JValue};
+#[cfg(target_os = "android")]
+use jni::JavaVM;
 #[cfg(target_os = "android")]
 use jni::sys::{jfloat, jint, jlong};
 #[cfg(target_os = "android")]
@@ -261,6 +265,73 @@ pub enum InputEvent {
     Viewport { width: u32, height: u32 },
 }
 
+/// Forwards a raw scene hit from the render thread back to the hosting Kotlin
+/// [LibrarySurfaceView], which translates it into UI navigation events.
+#[cfg(target_os = "android")]
+struct SceneEventTarget {
+    vm: JavaVM,
+    listener: GlobalRef,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct SceneEventSink {
+    target: Mutex<Option<SceneEventTarget>>,
+}
+
+#[cfg(target_os = "android")]
+impl SceneEventSink {
+    fn attach(&self, vm: JavaVM, listener: GlobalRef) {
+        *self
+            .target
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(SceneEventTarget { vm, listener });
+    }
+
+    fn deliver(&self, hit: vplib_scene::LayoutHit) {
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let attached = target.as_ref().map(|target| {
+            (
+                target.vm.attach_current_thread_as_daemon(),
+                target.listener.clone(),
+            )
+        });
+        let Some((env_result, listener)) = attached else {
+            return;
+        };
+        let mut env = match env_result {
+            Ok(env) => env,
+            Err(err) => {
+                log::warn!("failed to attach render thread for scene event delivery: {err}");
+                return;
+            }
+        };
+        let result = match hit.target {
+            HitTarget::Landmark(landmark_id) => match env.new_string(landmark_id) {
+                Ok(value) => env.call_method(
+                    listener.as_obj(),
+                    "onNativeLandmarkClicked",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&value)],
+                ),
+                Err(err) => Err(err),
+            },
+            HitTarget::Shelf(shelf_id) => env.call_method(
+                listener.as_obj(),
+                "onNativeBookSelected",
+                "(J)V",
+                &[JValue::Long(shelf_id as jlong)],
+            ),
+        };
+        if let Err(err) = result {
+            log::warn!("failed to deliver scene hit to Kotlin: {err}");
+        }
+    }
+}
+
 /// Per-view JNI state behind the opaque `jlong` handle returned by `nativeCreate`.
 pub struct SurfaceBridge {
     lifecycle: Arc<SurfaceLifecycle>,
@@ -268,6 +339,8 @@ pub struct SurfaceBridge {
     dropped_events: Arc<AtomicU64>,
     #[cfg(target_os = "android")]
     render_loop: Mutex<Option<RenderLoopHandle>>,
+    #[cfg(target_os = "android")]
+    scene_events: Arc<SceneEventSink>,
 }
 
 impl Default for SurfaceBridge {
@@ -284,6 +357,8 @@ impl SurfaceBridge {
             dropped_events: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "android")]
             render_loop: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            scene_events: Arc::new(SceneEventSink::default()),
         }
     }
 
@@ -291,7 +366,11 @@ impl SurfaceBridge {
     /// `nativeCreate` on Android.
     #[cfg(target_os = "android")]
     pub fn start_renderer(&self) {
-        let delegate = AndroidRenderDelegate::new(Arc::clone(&self.lifecycle), Arc::clone(&self.events));
+        let delegate = AndroidRenderDelegate::new(
+            Arc::clone(&self.lifecycle),
+            Arc::clone(&self.events),
+            Arc::clone(&self.scene_events),
+        );
         let handle = RenderLoopHandle::spawn(delegate, RenderLoopConfig::default());
         *self
             .render_loop
@@ -355,6 +434,7 @@ impl SurfaceBridge {
 struct AndroidRenderDelegate {
     lifecycle: Arc<SurfaceLifecycle>,
     events: Arc<Mutex<VecDeque<InputEvent>>>,
+    scene_events: Arc<SceneEventSink>,
     context: Option<RendererContext>,
     owns_surface: bool,
     mode: RenderMode,
@@ -366,10 +446,15 @@ struct AndroidRenderDelegate {
 
 #[cfg(target_os = "android")]
 impl AndroidRenderDelegate {
-    fn new(lifecycle: Arc<SurfaceLifecycle>, events: Arc<Mutex<VecDeque<InputEvent>>>) -> Self {
+    fn new(
+        lifecycle: Arc<SurfaceLifecycle>,
+        events: Arc<Mutex<VecDeque<InputEvent>>>,
+        scene_events: Arc<SceneEventSink>,
+    ) -> Self {
         Self {
             lifecycle,
             events,
+            scene_events,
             context: None,
             owns_surface: false,
             mode: RenderMode::Library3D,
@@ -393,10 +478,15 @@ impl AndroidRenderDelegate {
             match event {
                 InputEvent::Viewport { width, height } => self.apply_viewport(width, height),
                 InputEvent::SingleTap { x, y } => {
-                    if let Some(context) = self.context.as_mut() {
+                    let hit = self.context.as_mut().and_then(|context| {
                         if context.mode() == RenderMode::Library3D {
-                            context.handle_tap(x, y);
+                            context.handle_tap(x, y)
+                        } else {
+                            None
                         }
+                    });
+                    if let Some(hit) = hit {
+                        self.scene_events.deliver(hit);
                     }
                 }
                 InputEvent::Drag { dx, dy, .. } => {
@@ -633,11 +723,16 @@ fn bridge_from_handle<'a>(handle: jlong) -> Option<&'a SurfaceBridge> {
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeCreate(
-    _env: JNIEnv,
-    _this: JObject,
+    env: JNIEnv,
+    this: JObject,
 ) -> jlong {
     android_log::init();
     let bridge = Box::new(SurfaceBridge::new());
+    match (env.get_java_vm(), env.new_global_ref(this)) {
+        (Ok(vm), Ok(listener)) => bridge.scene_events.attach(vm, listener),
+        (Err(err), _) => log::warn!("failed to obtain JavaVM for scene events: {err}"),
+        (_, Err(err)) => log::warn!("failed to pin LibrarySurfaceView for scene events: {err}"),
+    }
     bridge.start_renderer();
     Box::into_raw(bridge) as usize as jlong
 }

@@ -246,6 +246,8 @@ fun LibraryScreen(
     }
     var showServiceDesk by remember { mutableStateOf(false) }
     var showCategoryIndex by remember { mutableStateOf(false) }
+    var showPinnedShelf by remember { mutableStateOf(false) }
+    var showReadingArea by remember { mutableStateOf(false) }
     var selectedBookId by remember { mutableStateOf<ULong?>(null) }
     var categoryOverrides by remember { mutableStateOf<Map<ULong, Int>>(emptyMap()) }
     var pinnedOverrides by remember { mutableStateOf<Map<ULong, Boolean>>(emptyMap()) }
@@ -305,14 +307,28 @@ fun LibraryScreen(
         eventBus?.events?.collect { event ->
             when (event) {
                 is LibraryUiEvent.LandmarkClicked -> when (event.landmarkId) {
-                    LANDMARK_SERVICE_DESK -> showServiceDesk = true
+                    LANDMARK_SERVICE_DESK, LANDMARK_ENTRANCE -> {
+                        showServiceDesk = true
+                        showPinnedShelf = false
+                        showReadingArea = false
+                    }
                     LANDMARK_CATEGORY_INDEX -> showCategoryIndex = true
+                    LANDMARK_PINNED_RING -> {
+                        showPinnedShelf = true
+                        showReadingArea = false
+                    }
+                    LANDMARK_READING_AREA -> {
+                        showReadingArea = true
+                        showPinnedShelf = false
+                    }
                     else -> Unit
                 }
                 is LibraryUiEvent.BookSelected -> {
                     onBookSelectedFromScene?.invoke(event.bookId)
                     showServiceDesk = false
                     showCategoryIndex = false
+                    showPinnedShelf = false
+                    showReadingArea = false
                     selectedBookId = event.bookId
                 }
                 is LibraryUiEvent.LibraryChanged,
@@ -330,6 +346,7 @@ fun LibraryScreen(
         PinnedShelfBar(
             pinnedBooks = pinnedBooks,
             onBookClick = ::navigateToBook,
+            onOpen = { showPinnedShelf = true },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
@@ -378,6 +395,28 @@ fun LibraryScreen(
             )
         }
 
+        if (showPinnedShelf) {
+            PinnedShelfSheet(
+                books = effectiveBooks,
+                onDismiss = { showPinnedShelf = false },
+                onBookSelected = { book ->
+                    showPinnedShelf = false
+                    navigateToBook(book)
+                },
+            )
+        }
+
+        if (showReadingArea) {
+            ReadingAreaSheet(
+                books = effectiveBooks,
+                onDismiss = { showReadingArea = false },
+                onBookSelected = { book ->
+                    showReadingArea = false
+                    navigateToBook(book)
+                },
+            )
+        }
+
         if (selectedBook != null) {
             BookDetailBottomSheet(
                 book = selectedBook,
@@ -398,10 +437,14 @@ fun LibraryScreen(
 private fun PinnedShelfBar(
     pinnedBooks: List<LibraryBook>,
     onBookClick: (LibraryBook) -> Unit,
+    onOpen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        modifier = modifier.testTag("pinned_shelf"),
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onOpen)
+            .testTag("pinned_shelf"),
         shape = RoundedCornerShape(16.dp),
         tonalElevation = 4.dp,
         shadowElevation = 4.dp,
@@ -537,3 +580,6 @@ private fun SyncEntryCard(
 
 const val LANDMARK_SERVICE_DESK: String = "service_desk"
 const val LANDMARK_CATEGORY_INDEX: String = "category_index"
+const val LANDMARK_PINNED_RING: String = "pinned_ring"
+const val LANDMARK_READING_AREA: String = "reading_area"
+const val LANDMARK_ENTRANCE: String = "entrance"

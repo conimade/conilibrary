@@ -230,14 +230,31 @@ impl GpuContext {
         .ok_or(RenderError::NoAdapter(attempt.backends))?;
 
         let adapter_info = adapter.get_info();
+        // 2x MSAA is only advertised when adapter-specific texture format
+        // features are enabled; request it when available so the Balanced
+        // quality tier's 2x attachment/pipeline is valid on mobile GPUs.
+        let mut required_features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        {
+            required_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        }
         let device_descriptor = wgpu::DeviceDescriptor {
             label: Some("vplib-render-device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::downlevel_defaults()
                 .using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::Performance,
         };
         let (device, queue) = block_on(adapter.request_device(&device_descriptor, None))?;
+
+        // Report uncaptured wgpu validation/device errors via logcat instead of
+        // panicking inside the JNI render thread. A panic here kills the surface
+        // lifecycle worker and makes every later surfaceDestroyed handshake time out.
+        device.on_uncaptured_error(Box::new(|err| {
+            log::error!("wgpu uncaptured error: {err}");
+        }));
 
         let active_backend = backend_label(adapter_info.backend);
         log::info!(
@@ -632,6 +649,7 @@ impl RendererContext {
         let profile = self.quality.profile();
         let (render_width, render_height) = profile.render_extent(width, height);
         let sample_count = supported_msaa_samples(
+            &self.gpu.device,
             &self.gpu.adapter,
             format,
             DEPTH_FORMAT,
@@ -710,12 +728,12 @@ impl RendererContext {
         let profile = self.quality.profile();
         let (render_width, render_height) = profile.render_extent(width, height);
         let desired_samples = supported_msaa_samples(
+            &self.gpu.device,
             &self.gpu.adapter,
             format,
             DEPTH_FORMAT,
             profile.msaa_samples,
         );
-
         let mut reconfigured = false;
         let samples_changed = {
             let state = self.surface.as_mut().expect("surface checked above");
@@ -808,6 +826,7 @@ impl RendererContext {
             .unwrap_or((1, 1));
         let (render_width, render_height) = profile.render_extent(logical_width, logical_height);
         let desired_samples = supported_msaa_samples(
+            &self.gpu.device,
             &self.gpu.adapter,
             format,
             DEPTH_FORMAT,
@@ -1062,6 +1081,7 @@ fn create_msaa_color(
 /// Picks the highest MSAA sample count up to `requested` supported by both the
 /// swapchain color format (with resolve support) and the depth format.
 fn supported_msaa_samples(
+    device: &wgpu::Device,
     adapter: &wgpu::Adapter,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
@@ -1069,9 +1089,17 @@ fn supported_msaa_samples(
 ) -> u32 {
     let color = adapter.get_texture_format_features(color_format);
     let depth = adapter.get_texture_format_features(depth_format);
+    let adapter_specific = device
+        .features()
+        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
     effective_sample_count(requested, |count| {
         if count <= 1 {
             return true;
+        }
+        // WebGPU only guarantees 1x and 4x; counts such as 2x require the
+        // adapter-specific format feature to be enabled on the device.
+        if count != 4 && !adapter_specific {
+            return false;
         }
         color.flags.sample_count_supported(count)
             && color
