@@ -7,6 +7,14 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+cli = ["uniffi/cli"]
+
 [dependencies]
 uniffi.workspace = true
 serde.workspace = true
@@ -21,6 +29,9 @@ vplib-sync.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
 ndk.workspace = true
+
+[build-dependencies]
+uniffi = { workspace = true, features = ["build"] }
 
 [lints]
 workspace = true

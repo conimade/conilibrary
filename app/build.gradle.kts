@@ -68,5 +68,55 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    implementation("net.java.dev.jna:jna:5.13.0@aar")
+    testImplementation("net.java.dev.jna:jna:5.13.0")
+
     testImplementation("junit:junit:4.13.2")
 }
+
+// Build the host cdylib once so JVM unit tests can exercise the generated
+// UniFFI Kotlin bindings against the Rust stub implementation.
+val hostLibSuffix = when {
+    System.getProperty("os.name").startsWith("Windows", ignoreCase = true) -> "dll"
+    System.getProperty("os.name").startsWith("Mac", ignoreCase = true) -> "dylib"
+    else -> "so"
+}
+val hostLibDir = rootProject.layout.projectDirectory.dir("rust-core/target/debug")
+val hostLibFile = hostLibDir.file("vplib_ffi.$hostLibSuffix").asFile
+
+tasks.register<Exec>("buildHostFfi") {
+    group = "verification"
+    description = "Builds the host vplib-ffi library for UniFFI JVM unit tests."
+    workingDir(rootProject.layout.projectDirectory.dir("rust-core"))
+    commandLine("cargo", "build", "-p", "vplib-ffi")
+    onlyIf { !hostLibFile.exists() }
+}
+
+tasks.withType<Test>().configureEach {
+    dependsOn("buildHostFfi")
+    systemProperty("vplib.hostLibrary", hostLibFile.absolutePath)
+}
+
+// Keep the gitignored UniFFI Kotlin bindings in sync with the UDL contract.
+val uniffiUdlFile = rootProject.layout.projectDirectory
+    .file("rust-core/crates/vplib-ffi/src/vplib.udl").asFile
+val uniffiKotlinDir = rootProject.layout.projectDirectory
+    .dir("app/src/main/java/uniffi/vplib")
+val uniffiKotlinFile = uniffiKotlinDir.file("vplib.kt").asFile
+
+val generateUniffiBindings = tasks.register<Exec>("generateUniffiBindings") {
+    group = "build"
+    description = "Generates Kotlin bindings from rust-core/crates/vplib-ffi/src/vplib.udl."
+    workingDir(rootProject.layout.projectDirectory.dir("rust-core"))
+    commandLine(
+        "cargo", "run", "-p", "vplib-ffi", "--features", "cli", "--bin", "uniffi-bindgen",
+        "--", "generate", "crates/vplib-ffi/src/vplib.udl", "--language", "kotlin",
+        "--out-dir", "../app/src/main/java", "--no-format",
+    )
+    onlyIf { !uniffiKotlinFile.exists() || uniffiKotlinFile.lastModified() < uniffiUdlFile.lastModified() }
+}
+
+tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach {
+    dependsOn(generateUniffiBindings)
+}
+

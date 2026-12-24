@@ -1,0 +1,126 @@
+// UniFFI contract for the Virtual Personal Library core.
+// Namespace "vplib" maps to the generated Kotlin package `uniffi.vplib`.
+
+namespace vplib {};
+
+// ---------------------------------------------------------------------------
+// Core DTOs
+// ---------------------------------------------------------------------------
+
+dictionary CategoryDto {
+    u32 id;
+    string name;
+    string zone;            // A~E spatial color zone
+    string color_hex;
+    u32 book_count;
+};
+
+dictionary BookSpineDto {
+    u64 id;
+    string title;
+    string author;
+    u32 category_id;
+    string category_color_hex;
+    u32 spine_width_mm;     // 18..55 mm visual thickness
+    u32 spine_height_mm;
+    string status;          // UNREAD / READING / FINISHED
+    double progress;        // 0.0..=100.0
+    boolean is_pinned;
+    u32 chapter_index;
+    u32 char_offset;
+    string content_hash;
+    string source_device;
+};
+
+dictionary ShelfDto {
+    u64 id;
+    u32 category_id;
+    string title;
+    string zone;
+    u32 slot_index;
+    sequence<BookSpineDto> books;
+};
+
+dictionary LibrarySnapshotDto {
+    string device_name;
+    u64 generated_at_ms;
+    sequence<CategoryDto> categories;
+    sequence<ShelfDto> shelves;
+    sequence<BookSpineDto> pinned_books;
+};
+
+dictionary ReaderThemeDto {
+    string id;
+    string name;
+    string background_hex;
+    string foreground_hex;
+    string accent_hex;
+    double font_size_sp;
+    double line_height;
+};
+
+dictionary TextSelectionDto {
+    u64 book_id;
+    u32 chapter_index;
+    u32 start_char_offset;
+    u32 end_char_offset;
+    string selected_text;
+    string paragraph_text;
+};
+
+dictionary DiscoveredDeviceDto {
+    string device_id;
+    string device_name;
+    string device_type;
+    string ip_address;
+    u16 port;
+    string cert_fp;
+    boolean trusted;
+};
+
+enum SyncPolicy {
+    "FullSync",
+    "MetadataOnly",
+    "ManualSelection",
+};
+
+dictionary SyncConflictDto {
+    u64 book_id;
+    string book_title;
+    string field_name;
+    string local_value;
+    string remote_value;
+    string local_device;
+    string remote_device;
+    i64 local_updated_at;
+    i64 remote_updated_at;
+};
+
+// ---------------------------------------------------------------------------
+// Event callback interface (active calls from Rust -> Kotlin)
+// ---------------------------------------------------------------------------
+
+callback interface LibraryEventCallback {
+    void on_library_changed();
+    void on_book_selected(u64 book_id);
+    void on_landmark_clicked(string landmark_id);
+    void on_text_selected(TextSelectionDto selection);
+    void on_sync_state_changed(string state, double progress);
+};
+
+// ---------------------------------------------------------------------------
+// Runtime interface (active calls from Kotlin -> Rust)
+// ---------------------------------------------------------------------------
+
+interface VplibRuntime {
+    constructor();
+    string api_version();
+    LibrarySnapshotDto test_snapshot();
+    void navigate_to_shelf(u64 shelf_id, u64? book_id);
+    void open_book_in_reader(u64 book_id);
+    void apply_incremental_sync(sequence<u64> book_ids);
+    void set_reader_theme(ReaderThemeDto theme);
+    ReaderThemeDto current_reader_theme();
+    u64 register_event_callback(LibraryEventCallback callback);
+    void unregister_event_callback(u64 handle);
+};

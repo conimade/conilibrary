@@ -35,7 +35,7 @@
 
 ## 阶段二：跨语言桥接与 3D 渲染底座（M1-Part2）
 
-- [ ] **T05：定义 UniFFI 跨语言接口契约（`.udl`）与 DTO 映射**
+- [x] **T05：定义 UniFFI 跨语言接口契约（`.udl`）与 DTO 映射**
   - **前置依赖**：T02
   - **目标路径**：`rust-core/crates/vplib-ffi/src/vplib.udl`、`rust-core/crates/vplib-ffi/src/dto.rs`
   - **实现要求**：定义核心跨语言结构体（`CategoryDto`、`ShelfDto`、`BookSpineDto`、`ReaderThemeDto`、`TextSelectionDto`、`DiscoveredDeviceDto`、`SyncPolicy`、`SyncConflictDto`）、主动调用接口与 `LibraryEventCallback` 异步回调接口（含 `on_text_selected` 划词菜单回调），生成 Kotlin 绑定代码。
