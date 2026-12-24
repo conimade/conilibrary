@@ -35,6 +35,7 @@ mock-library/
 # ==============================================================================
 /rust-core/target/
 **/target/
+/dist/
 **/*.rs.bk
 *.pdb
 Cargo.lock

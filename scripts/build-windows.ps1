@@ -6,15 +6,19 @@
 .DESCRIPTION
     Compiles the pure-Rust Windows desktop binary with Cargo's standard release
     profile. No custom LTO, symbol stripping, optimization overrides or size
-    limit are applied.
+    limit are applied. Unless -SkipInstaller is passed, packages the built
+    executable into dist\ConiLibrary-Setup-<version>.exe with NSIS.
 
 .EXAMPLE
     ./scripts/build-windows.ps1
+    ./scripts/build-windows.ps1 -SkipInstaller
 #>
 [CmdletBinding()]
 param(
     [ValidateSet("x86_64-pc-windows-msvc")]
-    [string]$Target = "x86_64-pc-windows-msvc"
+    [string]$Target = "x86_64-pc-windows-msvc",
+
+    [switch]$SkipInstaller
 )
 
 Set-StrictMode -Version Latest
@@ -36,6 +40,32 @@ function Invoke-Native {
         $ErrorActionPreference = $prev
     }
     return $code
+}
+
+function Find-Makensis {
+    $candidates = @()
+    if ($env:NSIS_MAKENSIS) { $candidates += $env:NSIS_MAKENSIS }
+    $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
+    $candidates += "D:\soft\NSIS\makensis.exe"
+    $candidates += "C:\Program Files (x86)\NSIS\makensis.exe"
+    $candidates += "C:\Program Files\NSIS\makensis.exe"
+    $candidates += (Join-Path $env:LOCALAPPDATA "Programs\NSIS\makensis.exe")
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
+    return $null
+}
+
+function Get-AppVersion {
+    $cargoToml = Join-Path $RepoRoot "rust-core\Cargo.toml"
+    if (Test-Path -LiteralPath $cargoToml) {
+        $text = [System.IO.File]::ReadAllText($cargoToml)
+        if ($text -match '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    return "0.1.0"
 }
 
 Write-Host "[build-windows] Repo root : $RepoRoot"
@@ -78,5 +108,28 @@ if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
 }
 
 Write-Host "[build-windows] Built $exePath"
+
+if (-not $SkipInstaller) {
+    $makensis = Find-Makensis
+    if (-not $makensis) {
+        throw "makensis.exe not found. Install NSIS or set NSIS_MAKENSIS to its full path."
+    }
+    $nsiScript = Join-Path $RepoRoot "installer\ConiLibrary.nsi"
+    if (-not (Test-Path -LiteralPath $nsiScript -PathType Leaf)) {
+        throw "NSIS script not found: $nsiScript"
+    }
+    $version = Get-AppVersion
+    $distDir = Join-Path $RepoRoot "dist"
+    New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+    Write-Host "[build-windows] Packaging NSIS installer (version $version) with $makensis ..."
+    $nsisCode = Invoke-Native $makensis @("/DAPP_VERSION=$version", $nsiScript)
+    if ($nsisCode -ne 0) { throw "makensis failed with exit code $nsisCode" }
+    $installerPath = Join-Path $distDir "ConiLibrary-Setup-$version.exe"
+    if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+        throw "Expected NSIS installer not found: $installerPath"
+    }
+    Write-Host "[build-windows] Built $installerPath"
+}
+
 Write-Host "[build-windows] Done."
 exit 0

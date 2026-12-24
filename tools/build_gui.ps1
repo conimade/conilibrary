@@ -718,6 +718,38 @@ function Test-MsvcBuildTools {
     return @{ Ok = $false; Detail = '未找到 Visual Studio Build Tools 的 MSVC C++ 生成工具（link.exe）' }
 }
 
+function Get-NsisExe {
+    $candidates = @()
+    if ($env:NSIS_MAKENSIS) { $candidates += $env:NSIS_MAKENSIS }
+    $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
+    $candidates += 'D:\soft\NSIS\makensis.exe'
+    $candidates += 'C:\Program Files (x86)\NSIS\makensis.exe'
+    $candidates += 'C:\Program Files\NSIS\makensis.exe'
+    $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\NSIS\makensis.exe')
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
+    return $null
+}
+
+function Test-Nsis {
+    $nsis = Get-NsisExe
+    if ($nsis) { return @{ Ok = $true; Detail = ('已找到 NSIS：' + $nsis) } }
+    return @{ Ok = $false; Detail = '未找到 NSIS（makensis.exe），无法生成 ConiLibrary-Setup-*.exe' }
+}
+
+function Get-AppVersion {
+    $toml = Join-Path $script:Root 'rust-core\Cargo.toml'
+    if (Test-Path -LiteralPath $toml) {
+        $text = [System.IO.File]::ReadAllText($toml)
+        if ($text -match '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    return '0.1.0'
+}
+
 function Get-JavaMajorVersion {
     param([string]$JavaExe)
     $res = Invoke-QuickCapture -FilePath $JavaExe -Arguments '-version'
@@ -947,6 +979,13 @@ function Install-MsvcBuildTools {
     Invoke-WithProgress -FilePath $installer -ArgumentLine $args -Ui $Ui -Status '正在安装 MSVC Build Tools（可能需要 5–20 分钟，请耐心等待）...' -SuccessCodes @(0, 3010, 1641) -Elevated
 }
 
+function Install-Nsis {
+    param($Ui)
+    $installer = Join-Path $script:TempDir 'nsis-3.10-setup.exe'
+    Invoke-DownloadWithProgress -Url 'https://prdownloads.sourceforge.net/nsis/nsis-3.10-setup.exe' -Destination $installer -Ui $Ui -DisplayName 'NSIS 3.10 安装程序'
+    Invoke-WithProgress -FilePath $installer -ArgumentLine '/S' -Ui $Ui -Status '正在静默安装 NSIS（生成 Windows 安装包）...' -SuccessCodes @(0) -Elevated
+}
+
 function Install-JavaJdk {
     param($Ui)
     $msi = Join-Path $script:TempDir 'Temurin17-jdk.msi'
@@ -1080,6 +1119,20 @@ function Get-RequiredDependencies {
     }
 
     if ($IncludeWindows) {
+        $deps += @{
+            Id = 'nsis'
+            Name = 'NSIS（makensis.exe，Windows 安装包打包工具）'
+            Reason = 'Windows 构建完成后会调用 makensis 打包 dist\ConiLibrary-Setup-*.exe 安装包。'
+            InstallDescription = '下载官方 NSIS 3.10 安装程序，以管理员权限静默安装（/S）。'
+            Estimate = '约 30–90 秒'
+            RequiresAdmin = $true
+            Manual = '运行 winget install NSIS.NSIS，或从 https://nsis.sourceforge.io/Download 安装 NSIS，并确保 makensis.exe 在 PATH（或设置 NSIS_MAKENSIS）中。'
+            Check = { Test-Nsis }
+            Install = {
+                param($ui)
+                Install-Nsis -Ui $ui
+            }
+        }
         $deps += @{
             Id = 'rust-target-windows'
             Name = 'Rust 目标 x86_64-pc-windows-msvc'
@@ -1282,7 +1335,7 @@ function Get-BuildJobs {
         $buildWindows = Join-Path $script:Root 'scripts\build-windows.ps1'
         $jobs += @{
             Id = 'windows'
-            Title = 'Windows（Release 构建）'
+            Title = 'Windows（Release 构建 + NSIS 安装包）'
             Steps = @(
                 @{
                     FilePath = $ps
@@ -1362,6 +1415,7 @@ function Get-ExpectedArtifacts {
     foreach ($job in $Jobs) {
         if ($job.Id -eq 'windows') {
             $artifacts += (Join-Path $script:Root 'rust-core\target\x86_64-pc-windows-msvc\release\ConiLibrary.exe')
+            $artifacts += (Join-Path $script:Root ('dist\ConiLibrary-Setup-' + (Get-AppVersion) + '.exe'))
         } elseif ($job.Id -eq 'android') {
             $artifacts += (Join-Path $script:Root 'app\build\outputs\apk\debug\app-debug.apk')
             $artifacts += (Join-Path $script:Root 'app\src\main\jniLibs\arm64-v8a\librust_core.so')
@@ -1408,6 +1462,8 @@ function Get-BuildTargetFolders {
         if ($job.Id -eq 'windows') {
             $dir = Join-Path $script:Root 'rust-core\target\x86_64-pc-windows-msvc\release'
             if (Test-Path -LiteralPath $dir) { $folders += $dir }
+            $dist = Join-Path $script:Root 'dist'
+            if (Test-Path -LiteralPath $dist) { $folders += $dist }
         } elseif ($job.Id -eq 'android') {
             $apkDir = Join-Path $script:Root 'app\build\outputs\apk\debug'
             $apkRoot = Join-Path $script:Root 'app\build\outputs\apk'
