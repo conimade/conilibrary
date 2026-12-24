@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 use vplib_renderer::{
-    FrameOutcome, LoopControl, RenderCommand, RenderDelegate, RenderLoopConfig, RenderLoopHandle,
-    RenderMode, RendererContext,
+    FrameOutcome, LoopControl, QualityTier, RenderCommand, RenderDelegate, RenderLoopConfig,
+    RenderLoopHandle, RenderMode, RendererContext,
 };
 
 /// Lightweight Android Logcat logger for the `log` facade used by the
@@ -361,6 +361,7 @@ struct AndroidRenderDelegate {
     width: u32,
     height: u32,
     surface_frames: u64,
+    quality_tier: QualityTier,
 }
 
 #[cfg(target_os = "android")]
@@ -375,6 +376,7 @@ impl AndroidRenderDelegate {
             width: 0,
             height: 0,
             surface_frames: 0,
+            quality_tier: QualityTier::default(),
         }
     }
 
@@ -386,6 +388,7 @@ impl AndroidRenderDelegate {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue.drain(..).collect()
         };
+        let had_input = !incoming.is_empty();
         for event in incoming {
             match event {
                 InputEvent::Viewport { width, height } => self.apply_viewport(width, height),
@@ -417,6 +420,11 @@ impl AndroidRenderDelegate {
                 InputEvent::LongPress { .. } => {}
             }
         }
+        if had_input {
+            if let Some(context) = self.context.as_mut() {
+                context.notify_activity();
+            }
+        }
     }
 
     fn apply_viewport(&mut self, width: u32, height: u32) {
@@ -439,10 +447,13 @@ impl AndroidRenderDelegate {
         match RendererContext::new() {
             Ok(mut context) => {
                 context.set_mode(self.mode);
+                let change = context.set_quality_tier(self.quality_tier);
                 log::info!(
-                    "wgpu renderer initialized: backend={} adapter={}",
+                    "wgpu renderer initialized: backend={} adapter={} quality={} (changed={})",
                     context.backend_name(),
-                    context.gpu().adapter_info().name
+                    context.gpu().adapter_info().name,
+                    change.current.slug(),
+                    change.changed
                 );
                 self.context = Some(context);
                 true
@@ -544,6 +555,18 @@ impl RenderDelegate for AndroidRenderDelegate {
             }
             RenderCommand::Resize { width, height } => self.apply_viewport(width, height),
             RenderCommand::RequestRedraw => {}
+            RenderCommand::SetQuality(tier) => {
+                self.quality_tier = tier;
+                if let Some(context) = self.context.as_mut() {
+                    let change = context.set_quality_tier(tier);
+                    log::info!(
+                        "render quality command: {} -> {} (changed={})",
+                        change.previous.slug(),
+                        change.current.slug(),
+                        change.changed
+                    );
+                }
+            }
         }
     }
 
@@ -576,6 +599,16 @@ impl RenderDelegate for AndroidRenderDelegate {
         }
 
         LoopControl::Continue
+    }
+
+    fn target_fps(&self) -> Option<u32> {
+        if self.owns_surface {
+            self.context
+                .as_ref()
+                .map(|context| context.quality_target_fps())
+        } else {
+            None
+        }
     }
 
     fn on_exit(&mut self) {

@@ -15,6 +15,11 @@ use std::time::Instant;
 use vplib_scene::{HitTarget, L1Camera, LayoutHit, LibraryTopology};
 
 use crate::l1_pass::{screen_point_to_ray, L1Pass};
+use crate::quality::{
+    effective_sample_count, AdaptiveQuality, QualityChange, QualityProfile, QualityTier,
+};
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Warm wood base colour used for the L1 3D library clear frame (sRGB bytes).
 pub const LIBRARY_WARM_WOOD_SRGB: [u8; 3] = [166, 112, 71];
@@ -351,6 +356,11 @@ struct SurfaceState {
     // ANativeWindow is released.
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    logical_width: u32,
+    logical_height: u32,
+    sample_count: u32,
+    msaa_texture: Option<wgpu::Texture>,
+    msaa_view: Option<wgpu::TextureView>,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
     _window: SurfaceWindow,
@@ -371,6 +381,8 @@ pub struct RendererContext {
     selected: Option<HitTarget>,
     l1_pass: Option<L1Pass>,
     l1_format: Option<wgpu::TextureFormat>,
+    l1_samples: u32,
+    quality: AdaptiveQuality,
     last_frame: Instant,
 }
 
@@ -392,6 +404,8 @@ impl RendererContext {
             selected: None,
             l1_pass: None,
             l1_format: None,
+            l1_samples: 0,
+            quality: AdaptiveQuality::default(),
             last_frame: Instant::now(),
         })
     }
@@ -410,10 +424,53 @@ impl RendererContext {
 
     /// Switches between the 3D library and L3 reader pipeline slots.
     pub fn set_mode(&mut self, mode: RenderMode) {
+        self.notify_activity();
         if self.mode != mode {
             log::info!("render mode switched: {} -> {}", self.mode, mode);
             self.mode = mode;
         }
+    }
+
+    /// Active quality tier (extremely high / balanced / power saver).
+    pub fn quality_tier(&self) -> QualityTier {
+        self.quality.tier()
+    }
+
+    /// Concrete profile for the active tier.
+    pub fn quality_profile(&self) -> QualityProfile {
+        self.quality.profile()
+    }
+
+    /// Target FPS for the next frame: 60 while active, 10 while idle.
+    pub fn quality_target_fps(&self) -> u32 {
+        self.quality.target_fps(Instant::now())
+    }
+
+    /// True when no camera/page gesture has happened for the idle timeout.
+    pub fn quality_is_idle(&self) -> bool {
+        self.quality.is_idle(Instant::now())
+    }
+
+    /// Records discrete interaction (tap, pinch, resize, mode change, page
+    /// flip) and wakes the render loop from any idle throttle.
+    pub fn notify_activity(&mut self) {
+        let _ = self.quality.notify_activity(Instant::now());
+    }
+
+    /// Keeps the renderer at the active frame rate while the camera moves.
+    pub fn set_camera_dragging(&mut self, dragging: bool) {
+        self.quality.set_camera_moving(dragging, Instant::now());
+    }
+
+    /// Keeps the renderer at the active frame rate while the reader page is
+    /// being dragged or its flip animation is running.
+    pub fn set_page_dragging(&mut self, dragging: bool) {
+        self.quality.set_page_dragging(dragging, Instant::now());
+    }
+
+    /// Signals one reader page-flip animation tick.
+    pub fn notify_page_flip(&mut self) {
+        let _ = self.quality.notify_page_flip(Instant::now());
     }
 
     pub fn topology(&self) -> &LibraryTopology {
@@ -452,14 +509,10 @@ impl RendererContext {
     }
 
     fn current_viewport(&self) -> (f32, f32) {
-        if let Some((width, height)) = self.configured_size() {
-            (width as f32, height as f32)
-        } else {
-            (
-                self.viewport_width as f32,
-                self.viewport_height as f32,
-            )
-        }
+        // Touch coordinates arrive in logical view pixels, so raycasting and
+        // camera gestures always use the logical viewport, never the possibly
+        // downscaled (0.75x) swapchain extent.
+        (self.viewport_width as f32, self.viewport_height as f32)
     }
 
     fn refresh_l1_highlight(&mut self) {
@@ -471,6 +524,7 @@ impl RendererContext {
     /// Picks the nearest L1 shelf group or landmark under a viewport tap and
     /// updates the gold selection outline. Returns the hit for callers/tests.
     pub fn handle_tap(&mut self, screen_x: f32, screen_y: f32) -> Option<LayoutHit> {
+        self.notify_activity();
         let (width, height) = self.current_viewport();
         let Some(ray) = screen_point_to_ray(&self.camera, width, height, screen_x, screen_y)
         else {
@@ -502,16 +556,19 @@ impl RendererContext {
     }
 
     pub fn handle_drag(&mut self, dx: f32, dy: f32) {
+        self.notify_activity();
         let (_, height) = self.current_viewport();
         self.camera.pan_screen_delta(dx, dy, height, 1.0 / 60.0);
     }
 
     pub fn handle_pinch(&mut self, scale: f32, focus_x: f32, focus_y: f32) {
+        self.notify_activity();
         let (width, height) = self.current_viewport();
         self.camera.pinch(scale, focus_x, focus_y, width, height);
     }
 
     pub fn reset_camera(&mut self) {
+        self.notify_activity();
         self.camera.reset_north();
         if let Some(aspect) = self.last_aspect {
             self.camera.fit_overview(&self.topology.bounds, aspect);
@@ -540,6 +597,11 @@ impl RendererContext {
         self.surface.as_ref().map(|state| state.config.format)
     }
 
+    /// Logical view size in platform pixels (before any quality render scale).
+    pub fn logical_viewport_size(&self) -> (u32, u32) {
+        (self.viewport_width, self.viewport_height)
+    }
+
     /// Creates the swapchain and matching depth buffer from a platform window.
     pub fn attach_surface(
         &mut self,
@@ -554,6 +616,7 @@ impl RendererContext {
 
         let width = width.max(1);
         let height = height.max(1);
+        self.notify_activity();
         self.set_viewport_size(width, height);
         let surface = create_wgpu_surface(&self.gpu.instance, &window)?;
         let capabilities = surface.get_capabilities(&self.gpu.adapter);
@@ -566,39 +629,67 @@ impl RendererContext {
             .copied()
             .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
 
+        let profile = self.quality.profile();
+        let (render_width, render_height) = profile.render_extent(width, height);
+        let sample_count = supported_msaa_samples(
+            &self.gpu.adapter,
+            format,
+            DEPTH_FORMAT,
+            profile.msaa_samples,
+        );
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width,
-            height,
+            width: render_width,
+            height: render_height,
             present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: Vec::new(),
         };
         surface.configure(&self.gpu.device, &config);
+        let (msaa_texture, msaa_view) =
+            create_msaa_color(&self.gpu.device, format, render_width, render_height, sample_count);
         let (depth_texture, depth_view) =
-            create_depth_buffer(&self.gpu.device, width, height);
+            create_depth_buffer(&self.gpu.device, render_width, render_height, sample_count);
 
-        if self.l1_format != Some(format) || self.l1_pass.is_none() {
-            self.l1_pass = Some(L1Pass::new(&self.gpu.device, format, &self.topology));
+        if self.l1_format != Some(format)
+            || self.l1_pass.is_none()
+            || self.l1_samples != sample_count
+        {
+            self.l1_pass = Some(L1Pass::new_with_samples(
+                &self.gpu.device,
+                format,
+                &self.topology,
+                sample_count,
+            ));
             self.l1_format = Some(format);
+            self.l1_samples = sample_count;
         }
         self.refresh_l1_highlight();
 
         self.surface = Some(SurfaceState {
             surface,
             config,
+            logical_width: width,
+            logical_height: height,
+            sample_count,
+            msaa_texture,
+            msaa_view,
             depth_texture,
             depth_view,
             _window: window,
         });
         self.surface_generation = self.surface_generation.wrapping_add(1);
         log::info!(
-            "wgpu surface attached (#{}) {}x{} format={:?} present={:?} backend={}",
+            "wgpu surface attached (#{}) logical={}x{} render={}x{} msaa={} format={:?} present={:?} backend={}",
             self.surface_generation,
             width,
             height,
+            render_width,
+            render_height,
+            sample_count,
             format,
             present_mode,
             self.backend_name(),
@@ -611,27 +702,174 @@ impl RendererContext {
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         let width = width.max(1);
         let height = height.max(1);
+        self.notify_activity();
         self.set_viewport_size(width, height);
-        let Some(state) = self.surface.as_mut() else {
+        let Some(format) = self.surface.as_ref().map(|state| state.config.format) else {
             return Ok(());
         };
-        if state.config.width == width && state.config.height == height {
-            return Ok(());
-        }
-        state.config.width = width;
-        state.config.height = height;
-        state.surface.configure(&self.gpu.device, &state.config);
-        let (depth_texture, depth_view) =
-            create_depth_buffer(&self.gpu.device, width, height);
-        state.depth_texture = depth_texture;
-        state.depth_view = depth_view;
-        log::info!(
-            "wgpu swapchain resized to {}x{} format={:?}",
-            width,
-            height,
-            state.config.format
+        let profile = self.quality.profile();
+        let (render_width, render_height) = profile.render_extent(width, height);
+        let desired_samples = supported_msaa_samples(
+            &self.gpu.adapter,
+            format,
+            DEPTH_FORMAT,
+            profile.msaa_samples,
         );
+
+        let mut reconfigured = false;
+        let samples_changed = {
+            let state = self.surface.as_mut().expect("surface checked above");
+            state.logical_width = width;
+            state.logical_height = height;
+            let extent_changed =
+                state.config.width != render_width || state.config.height != render_height;
+            let samples_changed = state.sample_count != desired_samples;
+            if extent_changed {
+                state.config.width = render_width;
+                state.config.height = render_height;
+                state.surface.configure(&self.gpu.device, &state.config);
+                reconfigured = true;
+            }
+            if extent_changed || samples_changed {
+                state.sample_count = desired_samples;
+                let (msaa_texture, msaa_view) = create_msaa_color(
+                    &self.gpu.device,
+                    format,
+                    render_width,
+                    render_height,
+                    desired_samples,
+                );
+                state.msaa_texture = msaa_texture;
+                state.msaa_view = msaa_view;
+                let (depth_texture, depth_view) = create_depth_buffer(
+                    &self.gpu.device,
+                    render_width,
+                    render_height,
+                    desired_samples,
+                );
+                state.depth_texture = depth_texture;
+                state.depth_view = depth_view;
+            }
+            samples_changed
+        };
+
+        if samples_changed
+            || self.l1_format != Some(format)
+            || self.l1_pass.is_none()
+            || self.l1_samples != desired_samples
+        {
+            self.l1_pass = Some(L1Pass::new_with_samples(
+                &self.gpu.device,
+                format,
+                &self.topology,
+                desired_samples,
+            ));
+            self.l1_format = Some(format);
+            self.l1_samples = desired_samples;
+            self.refresh_l1_highlight();
+        }
+        if reconfigured {
+            log::info!(
+                "wgpu swapchain resized: logical={}x{} render={}x{} msaa={} format={:?}",
+                width,
+                height,
+                render_width,
+                render_height,
+                desired_samples,
+                format
+            );
+        }
         Ok(())
+    }
+
+    /// Switches quality tiers in place. The swapchain is never detached, so
+    /// the next frame presents immediately without a black screen.
+    pub fn set_quality_tier(&mut self, tier: QualityTier) -> QualityChange {
+        let change = self.quality.set_tier(tier);
+        if !change.changed {
+            return change;
+        }
+        let profile = self.quality.profile();
+        log::info!(
+            "quality tier switched: {} -> {} (scale={:.2} msaa={} atlas={})",
+            change.previous.slug(),
+            change.current.slug(),
+            profile.render_scale,
+            profile.msaa_samples,
+            profile.atlas_size
+        );
+        let Some(format) = self.surface.as_ref().map(|state| state.config.format) else {
+            return change;
+        };
+        let (logical_width, logical_height) = self
+            .surface
+            .as_ref()
+            .map(|state| (state.logical_width, state.logical_height))
+            .unwrap_or((1, 1));
+        let (render_width, render_height) = profile.render_extent(logical_width, logical_height);
+        let desired_samples = supported_msaa_samples(
+            &self.gpu.adapter,
+            format,
+            DEPTH_FORMAT,
+            profile.msaa_samples,
+        );
+        let (extent_changed, samples_changed) = {
+            let state = self.surface.as_mut().expect("surface checked above");
+            let extent_changed =
+                state.config.width != render_width || state.config.height != render_height;
+            let samples_changed = state.sample_count != desired_samples;
+            if extent_changed {
+                state.config.width = render_width;
+                state.config.height = render_height;
+                state.surface.configure(&self.gpu.device, &state.config);
+            }
+            if extent_changed || samples_changed {
+                state.sample_count = desired_samples;
+                let (msaa_texture, msaa_view) = create_msaa_color(
+                    &self.gpu.device,
+                    format,
+                    render_width,
+                    render_height,
+                    desired_samples,
+                );
+                state.msaa_texture = msaa_texture;
+                state.msaa_view = msaa_view;
+                let (depth_texture, depth_view) = create_depth_buffer(
+                    &self.gpu.device,
+                    render_width,
+                    render_height,
+                    desired_samples,
+                );
+                state.depth_texture = depth_texture;
+                state.depth_view = depth_view;
+            }
+            (extent_changed, samples_changed)
+        };
+        if samples_changed
+            || self.l1_format != Some(format)
+            || self.l1_pass.is_none()
+            || self.l1_samples != desired_samples
+        {
+            self.l1_pass = Some(L1Pass::new_with_samples(
+                &self.gpu.device,
+                format,
+                &self.topology,
+                desired_samples,
+            ));
+            self.l1_format = Some(format);
+            self.l1_samples = desired_samples;
+            self.refresh_l1_highlight();
+        }
+        if extent_changed || samples_changed {
+            log::info!(
+                "wgpu surface reconfigured in place: render={}x{} msaa={} format={:?}",
+                render_width,
+                render_height,
+                desired_samples,
+                format
+            );
+        }
+        change
     }
 
     /// Drops the swapchain before the Android surface is destroyed.
@@ -715,6 +953,19 @@ impl RendererContext {
         } else {
             None
         };
+        let (color_view, resolve_target, color_store_op): (
+            &wgpu::TextureView,
+            Option<&wgpu::TextureView>,
+            wgpu::StoreOp,
+        ) = if state.sample_count > 1 {
+            let msaa_view = state
+                .msaa_view
+                .as_ref()
+                .expect("multisampled surface must own an MSAA color view");
+            (msaa_view, Some(&view), wgpu::StoreOp::Discard)
+        } else {
+            (&view, None, wgpu::StoreOp::Store)
+        };
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -727,11 +978,11 @@ impl RendererContext {
                     RenderMode::ReaderL3 => "vplib-reader-l3-clear-pass",
                 }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
+                    view: color_view,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
+                        store: color_store_op,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -760,6 +1011,7 @@ fn create_depth_buffer(
     device: &wgpu::Device,
     width: u32,
     height: u32,
+    sample_count: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("vplib-depth-buffer"),
@@ -769,14 +1021,64 @@ fn create_depth_buffer(
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: sample_count.max(1),
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
+        format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+fn create_msaa_color(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> (Option<wgpu::Texture>, Option<wgpu::TextureView>) {
+    if sample_count <= 1 {
+        return (None, None);
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vplib-msaa-color"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (Some(texture), Some(view))
+}
+
+/// Picks the highest MSAA sample count up to `requested` supported by both the
+/// swapchain color format (with resolve support) and the depth format.
+fn supported_msaa_samples(
+    adapter: &wgpu::Adapter,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    requested: u32,
+) -> u32 {
+    let color = adapter.get_texture_format_features(color_format);
+    let depth = adapter.get_texture_format_features(depth_format);
+    effective_sample_count(requested, |count| {
+        if count <= 1 {
+            return true;
+        }
+        color.flags.sample_count_supported(count)
+            && color
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+            && depth.flags.sample_count_supported(count)
+    })
 }
 
 #[cfg(target_os = "android")]

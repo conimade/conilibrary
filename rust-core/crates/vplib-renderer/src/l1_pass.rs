@@ -724,8 +724,24 @@ impl L1Pass {
         target_format: wgpu::TextureFormat,
         topology: &LibraryTopology,
     ) -> Self {
+        Self::new_with_samples(device, target_format, topology, 1)
+    }
+
+    /// Builds the L1 overview pipeline against attachments that use
+    /// `sample_count` samples. `1` disables MSAA; `2`/`4` match the quality
+    /// tiers. Unsupported counts fall back to single-sampling.
+    pub fn new_with_samples(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        topology: &LibraryTopology,
+        sample_count: u32,
+    ) -> Self {
         use wgpu::util::DeviceExt;
 
+        let sample_count = match sample_count {
+            2 | 4 => sample_count,
+            _ => 1,
+        };
         let target_is_srgb = target_format.is_srgb();
         let static_vertices = build_l1_geometry(topology, target_is_srgb);
         assert!(
@@ -798,7 +814,11 @@ impl L1Pass {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview: None,
             cache: None,
         });

@@ -8,6 +8,7 @@ pub mod instancing;
 pub mod l1_pass;
 pub mod loop_runner;
 pub mod mesh;
+pub mod quality;
 
 pub use atlas::{
     AtlasError, AtlasRect, FontdueRasterizer, RasterizedLabel, ShelfAtlasJob, SpineAtlas,
@@ -40,6 +41,11 @@ pub use mesh::{
     MeshVertex, BOOK_SPINE_BEVEL, SHELF_BACK_PANEL_SRGB, SHELF_BACK_THICKNESS,
     SHELF_BOARD_THICKNESS, SHELF_COLUMNS, SHELF_FRAME_DEPTH, SHELF_FRAME_HEIGHT,
     SHELF_FRAME_WIDTH, SHELF_ROWS, SHELF_WOOD_SRGB,
+};
+pub use quality::{
+    effective_sample_count, frame_interval_for_fps, AdaptiveQuality, QualityChange,
+    QualityProfile, QualityTier, ACTIVE_FPS, DEFAULT_ATLAS_SIZE, DEFAULT_IDLE_TIMEOUT,
+    FULL_RENDER_SCALE, IDLE_FPS, POWER_SAVER_ATLAS_SIZE, POWER_SAVER_RENDER_SCALE,
 };
 
 pub fn crate_ready() -> bool {

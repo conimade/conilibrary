@@ -6,6 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::context::RenderMode;
+use crate::quality::QualityTier;
 
 /// Commands delivered to the render thread from the UI / bridge layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub enum RenderCommand {
     SetMode(RenderMode),
     Resize { width: u32, height: u32 },
     RequestRedraw,
+    /// Switches the adaptive quality tier without recreating the surface.
+    SetQuality(QualityTier),
 }
 
 /// Returned by the delegate after each frame tick.
@@ -30,6 +33,13 @@ pub trait RenderDelegate: Send + 'static {
     fn on_command(&mut self, command: RenderCommand);
     fn on_frame(&mut self) -> LoopControl;
     fn on_exit(&mut self) {}
+
+    /// Optional dynamic frame-rate target. When `Some`, overrides
+    /// [`RenderLoopConfig::target_fps`] for the next pacing interval, allowing
+    /// idle throttling and immediate wake-up without restarting the thread.
+    fn target_fps(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Render loop pacing and thread naming.
@@ -74,7 +84,7 @@ impl RenderLoopHandle {
         D: RenderDelegate,
     {
         let (sender, receiver) = mpsc::channel::<LoopMessage>();
-        let frame_interval = config.frame_interval();
+        let default_interval = config.frame_interval();
         let thread_name = config.thread_name;
         let join = thread::Builder::new()
             .name(thread_name)
@@ -89,16 +99,27 @@ impl RenderLoopHandle {
                             LoopControl::Continue => {}
                             LoopControl::Exit => break 'outer,
                         }
-                        next_frame = Instant::now() + frame_interval;
+                        let interval = delegate
+                            .target_fps()
+                            .map(crate::quality::frame_interval_for_fps)
+                            .unwrap_or(default_interval);
+                        next_frame = Instant::now() + interval;
 
+                        let mut wake = false;
                         while let Ok(message) = receiver.try_recv() {
                             match message {
-                                LoopMessage::Command(command) => delegate.on_command(command),
+                                LoopMessage::Command(command) => {
+                                    delegate.on_command(command);
+                                    wake = true;
+                                }
                                 LoopMessage::Shutdown(ack) => {
                                     shutdown_ack = Some(ack);
                                     break 'outer;
                                 }
                             }
+                        }
+                        if wake {
+                            next_frame = Instant::now();
                         }
                         continue;
                     }
@@ -117,6 +138,10 @@ impl RenderLoopHandle {
                                     }
                                 }
                             }
+                            // Commands such as RequestRedraw / Resize / quality
+                            // changes require an immediate frame, bypassing any
+                            // active idle-throttle interval.
+                            next_frame = Instant::now();
                         }
                         Ok(LoopMessage::Shutdown(ack)) => {
                             shutdown_ack = Some(ack);
@@ -319,5 +344,89 @@ mod tests {
             thread_name: String::new(),
         };
         assert!(high.frame_interval() <= Duration::from_nanos(1_000_000_000 / 240));
+    }
+
+    #[test]
+    fn delegate_target_fps_throttles_idle_pacing() {
+        struct IdleDelegate {
+            frames: Sender<Instant>,
+        }
+        impl RenderDelegate for IdleDelegate {
+            fn on_command(&mut self, _command: RenderCommand) {}
+            fn on_frame(&mut self) -> LoopControl {
+                let _ = self.frames.send(Instant::now());
+                LoopControl::Continue
+            }
+            fn target_fps(&self) -> Option<u32> {
+                Some(10)
+            }
+        }
+
+        let (frame_tx, frame_rx) = mpsc::channel();
+        let handle = RenderLoopHandle::spawn(
+            IdleDelegate { frames: frame_tx },
+            RenderLoopConfig {
+                target_fps: 240,
+                thread_name: "test-idle".to_string(),
+            },
+        );
+        thread::sleep(Duration::from_millis(260));
+        let mut times = Vec::new();
+        while let Ok(time) = frame_rx.try_recv() {
+            times.push(time);
+        }
+        assert!(handle.shutdown(Duration::from_secs(1)));
+        assert!(!times.is_empty(), "render loop should produce idle frames");
+        // At 10 fps only 2-4 frames fit in 260 ms; an unthrottled 240 fps loop
+        // would produce roughly 60.
+        assert!(
+            times.len() <= 5,
+            "idle loop rendered too many frames: {}",
+            times.len()
+        );
+        if times.len() >= 2 {
+            let gap = times[1].saturating_duration_since(times[0]);
+            assert!(
+                gap >= Duration::from_millis(60),
+                "idle frame gap too short: {gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_redraw_wakes_a_throttled_loop_immediately() {
+        struct SlowIdleDelegate {
+            frames: Sender<Instant>,
+        }
+        impl RenderDelegate for SlowIdleDelegate {
+            fn on_command(&mut self, _command: RenderCommand) {}
+            fn on_frame(&mut self) -> LoopControl {
+                let _ = self.frames.send(Instant::now());
+                LoopControl::Continue
+            }
+            fn target_fps(&self) -> Option<u32> {
+                Some(1)
+            }
+        }
+
+        let (frame_tx, frame_rx) = mpsc::channel();
+        let handle = RenderLoopHandle::spawn(
+            SlowIdleDelegate { frames: frame_tx },
+            RenderLoopConfig {
+                target_fps: 60,
+                thread_name: "test-wake".to_string(),
+            },
+        );
+        frame_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first frame should render immediately");
+        thread::sleep(Duration::from_millis(30));
+        let sent_at = Instant::now();
+        assert!(handle.submit(RenderCommand::RequestRedraw));
+        let second = frame_rx
+            .recv_timeout(Duration::from_millis(400))
+            .expect("RequestRedraw must bypass the 1 s idle interval");
+        assert!(second.saturating_duration_since(sent_at) < Duration::from_millis(350));
+        assert!(handle.shutdown(Duration::from_secs(1)));
     }
 }
