@@ -85,3 +85,4 @@ $RECYCLE.BIN/
 ._*
 /rust-core/cargo-check.log
 *.log
+*.salive
