@@ -84,3 +84,4 @@ $RECYCLE.BIN/
 .LSOverride
 ._*
 /rust-core/cargo-check.log
+*.log
