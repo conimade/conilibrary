@@ -1,0 +1,29 @@
+[package]
+name = "vplib-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ConiLibrary"
+path = "src/main.rs"
+
+[dependencies]
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+rusqlite.workspace = true
+rfd.workspace = true
+fontdb.workspace = true
+windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vplib-sync.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

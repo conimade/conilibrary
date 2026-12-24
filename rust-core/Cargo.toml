@@ -6,6 +6,7 @@ members = [
     "crates/vplib-reader",
     "crates/vplib-sync",
     "crates/vplib-ffi",
+    "crates/vplib-desktop",
 ]
 
 [workspace.lints.cargo]
@@ -55,6 +56,16 @@ rmp = "0.8"
 uniffi = "0.28"
 jni = "0.21"
 ndk = { version = "0.9", features = ["nativewindow"] }
+
+# Windows desktop host (vplib-desktop only)
+winit = "0.30"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rfd = "0.15"
+fontdb = "0.16"
+windows = { version = "0.58", features = ["Foundation", "Data_Pdf", "Storage_Streams", "Graphics_Imaging"] }
 
 # Internal crates
 vplib-renderer = { path = "crates/vplib-renderer" }

@@ -255,7 +255,7 @@
 
 > **本阶段必读基准文档**：执行 T35–T44 前，Agent 必须先完整阅读 **`docs/WINDOWS_DESKTOP_SPEC.md`** 与 **`docs/PRD_V1.1.md`**，严格遵守 `AGENTS.md` 数据安全规范（严禁引入 Electron / WebView；严格执行原子写入与无损 SQLite 迁移）。
 
-- [ ] **T35：初始化 `vplib-desktop` Crate、`1360 × 910` 默认窗口与 `F11` 全屏状态机**
+- [x] **T35：初始化 `vplib-desktop` Crate、`1360 × 910` 默认窗口与 `F11` 全屏状态机**
   - **前置依赖**：T02, T04
   - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、3 节）
   - **目标路径**：`rust-core/Cargo.toml`、`rust-core/crates/vplib-desktop/{Cargo.toml,src/main.rs,src/window_state.rs}`
