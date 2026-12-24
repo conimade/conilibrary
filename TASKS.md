@@ -246,3 +246,102 @@
   - **目标路径**：`scripts/release-check.sh`、`rust-core/crates/vplib-scene/benches/library_bench.rs`
   - **实现要求**：编写压测用例注入 5,000 册模拟书籍数据与 10MB 级长篇小说，验证冷启动进入 L1 场景耗时 `≤ 2.5s`、开书首屏分页 `≤ 150ms`、Release `.so` 体积 `≤ 10MB` 及全套 Room Migration 无损测试通过。
   - **验收标准（DoD）**：运行 `scripts/release-check.sh` 全部检查项输出 `[PASS]`，生成签名可安装的 Release APK。
+
+
+
+---
+
+## 阶段九：Windows 桌面端应用（`vplib-desktop` · 3:2 双页比例与全屏扩展）
+
+> **本阶段必读基准文档**：执行 T35–T44 前，Agent 必须先完整阅读 **`docs/WINDOWS_DESKTOP_SPEC.md`** 与 **`docs/PRD_V1.1.md`**，严格遵守 `AGENTS.md` 数据安全规范（严禁引入 Electron / WebView；严格执行原子写入与无损 SQLite 迁移）。
+
+- [ ] **T35：初始化 `vplib-desktop` Crate、`1360 × 910` 默认窗口与 `F11` 全屏状态机**
+  - **前置依赖**：T02, T04
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、3 节）
+  - **目标路径**：`rust-core/Cargo.toml`、`rust-core/crates/vplib-desktop/{Cargo.toml,src/main.rs,src/window_state.rs}`
+  - **实现要求**：
+    1. 在 Workspace 中新增二进制 crate `vplib-desktop`，集成 `winit`、`egui`、`egui-wgpu`、`egui-winit`、`rusqlite`、`rfd`、`fontdb` 与 `windows`（WinRT）。
+    2. 创建主窗口，默认逻辑尺寸严格设为 **`1360 × 910`（3:2 比例，对齐 Surface Duo 展开比例）**，最小尺寸限制 `960 × 640`，启动自动居中。
+    3. 实现 `F11` 与右上角全屏按钮切换无边框沉浸全屏（`Fullscreen::Borderless`），退出前通过 `atomic_fs` 将窗口位置、尺寸及全屏状态原子写入 `%APPDATA%\ConiLibrary\window_state.json`。
+  - **验收标准（DoD）**：在 `rust-core/` 下执行 `cargo check -p vplib-desktop` 零错误通过，启动窗口默认逻辑尺寸与比例校验通过。
+
+- [ ] **T36：初始化 Windows `wgpu`（DX12/Vulkan）上下文与 `egui` 悬浮交互层**
+  - **前置依赖**：T07, T35
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、7 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/{gpu_host.rs,ui_overlay.rs}`
+  - **实现要求**：
+    1. 基于 `winit` 窗口句柄初始化共享 `wgpu` 上下文（优先请求 `Backends::DX12`，自动降级 `VULKAN` / `GL`），处理高 DPI `ScaleFactorChanged` 与 `Resized` 交换链重建。
+    2. 挂载 `egui-wgpu` 作为顶层透明 RenderPass，实现全局快捷键路由（`F11` 全屏、`Ctrl+F` 搜索、`Esc` 逐级返回）与顶部窗口控制栏（全屏切换、附近设备状态角标、导入按钮）。
+  - **验收标准（DoD）**：窗口内成功渲染 3D 图书馆暖木底色与清晰无锯齿的高 DPI 悬浮工具条，连续拖拽缩放窗口 20 次无 SwapChain 崩溃。
+
+- [ ] **T37：适配桌面端鼠标滚轮缩放、键鼠平移与键盘快捷键导航**
+  - **前置依赖**：T09, T15, T36
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 5 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/input_mapper.rs`
+  - **实现要求**：
+    1. 将桌面键鼠与触控板事件映射至 `vplib-scene` 状态机：L1 俯视图下支持鼠标滚轮以指针为中心平滑缩放、左键拖拽/方向键平移；L2 书架下支持 `A`/`D` 或左右方向键切换相邻书架、鼠标悬停书脊微高亮、左键点击触发抽书动画。
+    2. 实现 `Esc` 键分级返回逻辑：`关闭悬浮弹窗 -> 退出 L3 阅读回 L2 -> 退出 L2 回 L1 -> 退出全屏`。
+  - **验收标准（DoD）**：单元测试覆盖全部快捷键与 `Esc` 分级返回状态流转路径，验证行为与规范表 100% 一致。
+
+- [ ] **T38：构建桌面端 `rusqlite` 数据库与跨端一致无损迁移基座**
+  - **前置依赖**：T04, T16, T35
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 6 节）、`AGENTS.md`（第 1 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/db/{mod.rs,schema.rs,migrations.rs,sync_dao.rs}`
+  - **实现要求**：
+    1. 在 `%LOCALAPPDATA%\ConiLibrary\library.db` 初始化 SQLite 数据库（启用 WAL 模式），建表语句（`books`、`bookmarks`、`notes`、`devices`、`sync_log`）的列名、类型、Unix 毫秒时间戳及 `MessagePack` 载荷格式必须与 Android Room 100% 同构。
+    2. 严格禁止 `DROP TABLE` 或直接覆盖；实现基于 `PRAGMA user_version` 的增量无损迁移脚本，所有删除操作强制走 `is_deleted = 1` 软删除与 `tombstone` 日志。
+  - **验收标准（DoD）**：使用 `TempDir` 编写数据库迁移与 `sync_log` 序列化兼容性测试，验证生成的 `MessagePack` 载荷可被 `vplib-sync` 无损反序列化。
+
+- [ ] **T39：实现桌面文件选择对话框（`rfd`）、拖拽导书与 21 大分类归类**
+  - **前置依赖**：T17, T18, T38
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、5 节）、`docs/PRD_V1.1.md`（第 3.2、4.2 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/importer/{mod.rs,classifier.rs}`
+  - **实现要求**：
+    1. 复用 `app/src/main/assets/category_rules.json` 规则词典（嵌入或共享资产），在 Rust 侧实现 21 大图书分类自动映射引擎及 BLAKE3 哈希去重。
+    2. 支持通过 `rfd` 唤起 Windows 原生文件/文件夹选择对话框，以及监听 `winit` 的 `WindowEvent::DroppedFile` 实现从资源管理器直接拖入单本、多本或整个文件夹批量上架。
+  - **验收标准（DoD）**：单元测试覆盖全部 21 个分类关键词命中率 100%；后台线程批量导入 50 本电子书不阻塞主渲染循环。
+
+- [ ] **T40：开发桌面端「服务台检索」、「21 分类索引侧栏」与「书籍详情浮层」**
+  - **前置依赖**：T37, T39
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、5 节）、`docs/PRD_V1.1.md`（第 4.4 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/ui/{service_desk.rs,category_panel.rs,book_detail.rs}`
+  - **实现要求**：
+    1. 使用 `egui` 实现桌面版「服务台」全局搜索浮层（支持点击 L1 服务台地标或按 `Ctrl+F` 唤起，按书名/作者/ISBN/笔记实时过滤，点击结果触发镜头飞入定位并高亮书脊）。
+    2. 实现右下角「图书分类索引」图例与可折叠 21 分类统计侧栏、中央「常用书架」快捷列表，以及 L2 抽书后的「书籍详情与修改分类」浮层。
+  - **验收标准（DoD）**：完成从“点击服务台 / `Ctrl+F` 搜索 -> 镜头飞入 L2 书架 -> 抽书弹出详情 -> 点击开始阅读进入 L3”的全链路交互验证。
+
+- [ ] **T41：实现宽屏双页对开阅读排版（Dual-Page Spread）与中缝书脊渲染**
+  - **前置依赖**：T22, T23, T36
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 4 节）
+  - **目标路径**：`rust-core/crates/vplib-reader/src/dual_page.rs`、`rust-core/crates/vplib-reader/shaders/page_curl.wgsl`
+  - **实现要求**：
+    1. 在 `vplib-reader` 中新增视口宽高比自适应逻辑：当 `aspect_ratio >= 1.25`（包括默认 `1360 × 910` 窗口及全屏模式）时自动切换为**左右双页对开排版**（左页显示偶数页 `2N`，右页显示奇数页 `2N+1`）；窗口拉窄至竖屏比例时平滑回退为单页模式。
+    2. 在屏幕中缝（`x = 0.5`）渲染柔和的纸质书脊装订线渐变阴影，左右两页独立绘制页眉章节名与页脚页码；扩展 `page_curl.wgsl` 支持双页整页向左翻折的物理卷曲动画。
+  - **验收标准（DoD）**：单元测试验证单页与双页模式切换时当前阅读段落的 `char_offset` 锚点精确保持在可见视口内；双页翻页动画帧率稳定 `≥ 60fps`。
+
+- [ ] **T42：集成 Windows 原生 `Windows.Data.Pdf` 纹理桥接与系统字体加载**
+  - **前置依赖**：T23, T35
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/platform/{win_pdf.rs,win_fonts.rs}`
+  - **实现要求**：
+    1. 调用 Windows WinRT API `Windows::Data::Pdf::PdfDocument` 在后台线程硬件加速光栅化 PDF 单页（双页模式下并发渲染左右两页）为 RGBA8 缓冲区，上传至 `wgpu::Texture` 供 `vplib-reader` 统一渲染与仿真翻页。
+    2. 集成 `fontdb` 自动扫描 `C:\Windows\Fonts\` 加载系统自带中文字体（微软雅黑、宋体、思源黑体等），无需在安装包内捆绑大体积字体文件。
+  - **验收标准（DoD）**：在 Windows 上打开多页图文 PDF 与 EPUB 均能正常加载中文字体与高清页面纹理，无内存泄漏。
+
+- [ ] **T43：适配桌面端鼠标拖拽翻页、划词悬浮工具条与阅读状态闭环**
+  - **前置依赖**：T24, T38, T41, T42
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 5 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/ui/reader_hud.rs`
+  - **实现要求**：
+    1. 支持在 L3 阅读视图下通过键盘方向键/`Space`/滚轮翻页，以及鼠标左键按住拖选文本（触发 `vplib-reader` 选区高亮并弹出 `egui` 悬浮工具条：复制 / 荧光划线 / 波浪线 / 写想法 / `Ctrl+B` 书签），按 `(chapter_index, start_char_offset, end_char_offset)` 持久化至 SQLite `notes` 表。
+    2. 退出 L3 阅读返回 L2 书架时，写入 `sync_log` 并实时刷新目标书脊的红/金书签丝带与中央「常用书架」排序。
+  - **验收标准（DoD）**：端到端验证桌面端划词批注后切换单/双页模式或调整字号，高亮与波浪线仍 100% 精准对齐原文字。
+
+- [ ] **T44：打通 Windows ↔ Android 局域网双向同步 UI 与桌面端发布打包脚本**
+  - **前置依赖**：T31, T38, T40, T43
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 6、7 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/ui/sync_dialog.rs`、`scripts/build-windows.ps1`
+  - **实现要求**：
+    1. 在 `egui` 中开发桌面端「附近设备与多端同步」面板，展示局域网内发现的 Android 手机/平板与电脑节点，支持显示配对二维码/6位配对码、输入对端配对码、选择同步策略及冲突裁决弹窗；同步完成后局部刷新受影响的 3D 书架。
+    2. 编写 `scripts/build-windows.ps1` 编译 `x86_64-pc-windows-msvc` Release 版本（开启 LTO 与符号剥离），验证输出 `ConiLibrary.exe` 体积 `≤ 15MB`。
+  - **验收标准（DoD）**：Windows 桌面端与 Android 设备在同一局域网内完成配对，双向互传电子书、阅读进度与划线笔记零丢失，且双方 3D 书架实时更新。
