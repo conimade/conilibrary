@@ -3444,6 +3444,7 @@ dependencies = [
  "fontdue",
  "glam",
  "log",
+ "ndk",
  "serde",
  "vplib-scene",
  "wgpu",

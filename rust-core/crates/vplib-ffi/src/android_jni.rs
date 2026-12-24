@@ -12,6 +12,67 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
+use vplib_renderer::{
+    FrameOutcome, LoopControl, RenderCommand, RenderDelegate, RenderLoopConfig, RenderLoopHandle,
+    RenderMode, RendererContext,
+};
+
+/// Lightweight Android Logcat logger for the `log` facade used by the
+/// renderer and JNI bridge.
+#[cfg(target_os = "android")]
+mod android_log {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+    use std::sync::Once;
+
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    struct AndroidLogger;
+
+    impl log::Log for AndroidLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::max_level()
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            let priority: c_int = match record.level() {
+                log::Level::Error => 6,
+                log::Level::Warn => 5,
+                log::Level::Info => 4,
+                log::Level::Debug => 3,
+                log::Level::Trace => 2,
+            };
+            let tag = CString::new("VplibRender").expect("static tag has no NUL");
+            let line = format!("{}: {}", record.target(), record.args()).replace('\0', " ");
+            if let Ok(message) = CString::new(line) {
+                // SAFETY: pointers are valid NUL-terminated strings for this call.
+                unsafe {
+                    __android_log_write(priority, tag.as_ptr(), message.as_ptr());
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOGGER: AndroidLogger = AndroidLogger;
+    static INIT: Once = Once::new();
+
+    pub fn init() {
+        INIT.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(log::LevelFilter::Info);
+        });
+    }
+}
+
+#[cfg(target_os = "android")]
 use jni::objects::JObject;
 #[cfg(target_os = "android")]
 use jni::sys::{jfloat, jint, jlong};
@@ -171,6 +232,12 @@ impl SurfaceLifecycle {
         released
     }
 
+    /// Returns true while `surfaceDestroyed` is waiting for the render thread
+    /// to release its surface.
+    pub fn is_destroying(&self) -> bool {
+        self.lock_state().destroying
+    }
+
     pub fn stats(&self) -> SurfaceStats {
         let state = self.lock_state();
         SurfaceStats {
@@ -197,8 +264,10 @@ pub enum InputEvent {
 /// Per-view JNI state behind the opaque `jlong` handle returned by `nativeCreate`.
 pub struct SurfaceBridge {
     lifecycle: Arc<SurfaceLifecycle>,
-    events: Mutex<VecDeque<InputEvent>>,
-    dropped_events: AtomicU64,
+    events: Arc<Mutex<VecDeque<InputEvent>>>,
+    dropped_events: Arc<AtomicU64>,
+    #[cfg(target_os = "android")]
+    render_loop: Mutex<Option<RenderLoopHandle>>,
 }
 
 impl Default for SurfaceBridge {
@@ -211,8 +280,42 @@ impl SurfaceBridge {
     pub fn new() -> Self {
         Self {
             lifecycle: Arc::new(SurfaceLifecycle::new()),
-            events: Mutex::new(VecDeque::with_capacity(MAX_INPUT_EVENTS)),
-            dropped_events: AtomicU64::new(0),
+            events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_INPUT_EVENTS))),
+            dropped_events: Arc::new(AtomicU64::new(0)),
+            #[cfg(target_os = "android")]
+            render_loop: Mutex::new(None),
+        }
+    }
+
+    /// Starts the dedicated wgpu render thread for this view. Called from
+    /// `nativeCreate` on Android.
+    #[cfg(target_os = "android")]
+    pub fn start_renderer(&self) {
+        let delegate = AndroidRenderDelegate::new(Arc::clone(&self.lifecycle), Arc::clone(&self.events));
+        let handle = RenderLoopHandle::spawn(delegate, RenderLoopConfig::default());
+        *self
+            .render_loop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        log::info!("render thread started for LibrarySurfaceView");
+    }
+
+    /// Stops the render thread gracefully so it detaches its wgpu surface
+    /// before the JNI handle is freed.
+    #[cfg(target_os = "android")]
+    pub fn stop_renderer(&self) {
+        let handle = self
+            .render_loop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let stopped = handle.shutdown(Duration::from_secs(2));
+            if stopped {
+                log::info!("render thread stopped cleanly");
+            } else {
+                log::error!("render thread did not stop before nativeDestroy timeout");
+            }
         }
     }
 
@@ -246,6 +349,225 @@ impl SurfaceBridge {
     }
 }
 
+/// Render thread delegate that bridges the Android surface lifecycle and
+/// queued touch events into the wgpu renderer.
+#[cfg(target_os = "android")]
+struct AndroidRenderDelegate {
+    lifecycle: Arc<SurfaceLifecycle>,
+    events: Arc<Mutex<VecDeque<InputEvent>>>,
+    context: Option<RendererContext>,
+    owns_surface: bool,
+    mode: RenderMode,
+    width: u32,
+    height: u32,
+    surface_frames: u64,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidRenderDelegate {
+    fn new(lifecycle: Arc<SurfaceLifecycle>, events: Arc<Mutex<VecDeque<InputEvent>>>) -> Self {
+        Self {
+            lifecycle,
+            events,
+            context: None,
+            owns_surface: false,
+            mode: RenderMode::Library3D,
+            width: 0,
+            height: 0,
+            surface_frames: 0,
+        }
+    }
+
+    fn drain_input(&mut self) {
+        let incoming: Vec<InputEvent> = {
+            let mut queue = self
+                .events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.drain(..).collect()
+        };
+        for event in incoming {
+            match event {
+                InputEvent::Viewport { width, height } => self.apply_viewport(width, height),
+                InputEvent::SingleTap { .. }
+                | InputEvent::LongPress { .. }
+                | InputEvent::Drag { .. }
+                | InputEvent::Pinch { .. } => {
+                    // Scene/camera consumers attach to these events in T08+.
+                }
+            }
+        }
+    }
+
+    fn apply_viewport(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        if let Some(context) = self.context.as_mut() {
+            if context.is_surface_attached() {
+                if let Err(err) = context.resize(width, height) {
+                    log::warn!("wgpu resize failed: {err}");
+                }
+            }
+        }
+    }
+
+    fn ensure_context(&mut self) -> bool {
+        if self.context.is_some() {
+            return true;
+        }
+        match RendererContext::new() {
+            Ok(mut context) => {
+                context.set_mode(self.mode);
+                log::info!(
+                    "wgpu renderer initialized: backend={} adapter={}",
+                    context.backend_name(),
+                    context.gpu().adapter_info().name
+                );
+                self.context = Some(context);
+                true
+            }
+            Err(err) => {
+                log::error!("failed to initialize wgpu renderer: {err}");
+                false
+            }
+        }
+    }
+
+    fn attach_window(&mut self, window: PlatformWindow) {
+        self.owns_surface = true;
+        self.surface_frames = 0;
+
+        let window_width = u32::try_from(window.width()).unwrap_or(1).max(1);
+        let window_height = u32::try_from(window.height()).unwrap_or(1).max(1);
+        let width = if self.width > 0 { self.width } else { window_width };
+        let height = if self.height > 0 { self.height } else { window_height };
+
+        if !self.ensure_context() {
+            self.release_owned_surface("wgpu initialization failed");
+            return;
+        }
+        if self.lifecycle.is_destroying() {
+            self.release_owned_surface("destroy requested before surface attach");
+            return;
+        }
+        let Some(context) = self.context.as_mut() else {
+            self.release_owned_surface("renderer context missing");
+            return;
+        };
+        match context.attach_surface(window, width, height) {
+            Ok(()) => {
+                log::info!(
+                    "render surface ready {}x{} on {} ({})",
+                    width,
+                    height,
+                    context.backend_name(),
+                    context
+                        .surface_format()
+                        .map(|format| format!("{format:?}"))
+                        .unwrap_or_else(|| "unknown".to_string())
+                );
+            }
+            Err(err) => {
+                log::error!("failed to attach wgpu surface: {err}");
+                self.release_owned_surface("surface attach failed");
+            }
+        }
+    }
+
+    fn release_owned_surface(&mut self, reason: &str) {
+        if let Some(context) = self.context.as_mut() {
+            context.detach_surface();
+        }
+        self.lifecycle.release_surface();
+        self.owns_surface = false;
+        self.surface_frames = 0;
+        log::info!("render surface released: {reason}");
+    }
+
+    fn record_frame(
+        &mut self,
+        outcome: FrameOutcome,
+        mode: RenderMode,
+        backend: &'static str,
+        size: Option<(u32, u32)>,
+    ) {
+        match outcome {
+            FrameOutcome::Presented => {
+                if self.surface_frames == 0 {
+                    let dimensions = size
+                        .map(|(width, height)| format!("{width}x{height}"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    log::info!(
+                        "presented first clear frame ({mode} mode, {dimensions}) on {backend}"
+                    );
+                }
+                self.surface_frames = self.surface_frames.saturating_add(1);
+            }
+            FrameOutcome::Reconfigured | FrameOutcome::Timeout | FrameOutcome::NoSurface => {}
+            FrameOutcome::OutOfMemory | FrameOutcome::Other => {
+                log::error!("wgpu frame presentation failed: {outcome:?}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl RenderDelegate for AndroidRenderDelegate {
+    fn on_command(&mut self, command: RenderCommand) {
+        match command {
+            RenderCommand::SetMode(mode) => {
+                self.mode = mode;
+                if let Some(context) = self.context.as_mut() {
+                    context.set_mode(mode);
+                }
+            }
+            RenderCommand::Resize { width, height } => self.apply_viewport(width, height),
+            RenderCommand::RequestRedraw => {}
+        }
+    }
+
+    fn on_frame(&mut self) -> LoopControl {
+        self.drain_input();
+
+        if self.owns_surface && self.lifecycle.is_destroying() {
+            self.release_owned_surface("surfaceDestroyed");
+        }
+
+        if !self.owns_surface {
+            if let Some(window) = self.lifecycle.take_pending_window() {
+                self.attach_window(window);
+            }
+        }
+
+        if self.owns_surface && !self.lifecycle.is_destroying() {
+            let frame_info = self.context.as_mut().map(|context| {
+                let outcome = context.render_frame();
+                (
+                    outcome,
+                    context.mode(),
+                    context.backend_name(),
+                    context.configured_size(),
+                )
+            });
+            if let Some((outcome, mode, backend, size)) = frame_info {
+                self.record_frame(outcome, mode, backend, size);
+            }
+        }
+
+        LoopControl::Continue
+    }
+
+    fn on_exit(&mut self) {
+        if self.owns_surface {
+            self.release_owned_surface("render loop exit");
+        }
+        log::info!("render thread exited");
+    }
+}
+
 #[cfg(target_os = "android")]
 fn bridge_from_handle<'a>(handle: jlong) -> Option<&'a SurfaceBridge> {
     if handle == 0 {
@@ -263,7 +585,10 @@ pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeCrea
     _env: JNIEnv,
     _this: JObject,
 ) -> jlong {
-    Box::into_raw(Box::new(SurfaceBridge::new())) as usize as jlong
+    android_log::init();
+    let bridge = Box::new(SurfaceBridge::new());
+    bridge.start_renderer();
+    Box::into_raw(bridge) as usize as jlong
 }
 
 #[cfg(target_os = "android")]
@@ -278,6 +603,7 @@ pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeDest
     }
     // SAFETY: handle is the pointer returned by `nativeCreate` and is destroyed once.
     let bridge = unsafe { Box::from_raw(handle as usize as *mut SurfaceBridge) };
+    bridge.stop_renderer();
     let _ = bridge.lifecycle.destroy_surface();
 }
 

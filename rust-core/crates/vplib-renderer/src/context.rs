@@ -1,0 +1,713 @@
+//! `wgpu` device, surface and pipeline-mode context for the 3D library.
+//!
+//! The renderer prefers Vulkan and automatically falls back to OpenGL ES 3.2
+//! when Vulkan is unavailable or fails to initialize. Each swapchain always
+//! has a matching depth buffer so later 3D scene passes can enable depth
+//! testing without rebuilding the surface.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+/// Warm wood base colour used for the L1 3D library clear frame (sRGB bytes).
+pub const LIBRARY_WARM_WOOD_SRGB: [u8; 3] = [166, 112, 71];
+
+/// Parchment base colour used while the L3 reader pipeline is active.
+pub const READER_PARCHMENT_SRGB: [u8; 3] = [243, 231, 211];
+
+/// Platform window consumed by a wgpu surface.
+#[cfg(target_os = "android")]
+pub type SurfaceWindow = ndk::native_window::NativeWindow;
+
+/// Placeholder surface window on non-Android targets where tests do not create
+/// real swapchains.
+#[cfg(not(target_os = "android"))]
+#[derive(Debug)]
+pub struct SurfaceWindow;
+
+/// High-level rendering pipeline selection.
+///
+/// T07 only switches the clear presets; the actual L1 / L3 pipelines attach to
+/// these slots in T10 and T23.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    #[default]
+    Library3D,
+    ReaderL3,
+}
+
+impl RenderMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Library3D => "Library3D",
+            Self::ReaderL3 => "ReaderL3",
+        }
+    }
+
+    fn srgb_bytes(self) -> [u8; 3] {
+        match self {
+            Self::Library3D => LIBRARY_WARM_WOOD_SRGB,
+            Self::ReaderL3 => READER_PARCHMENT_SRGB,
+        }
+    }
+
+    /// Clear colour converted for the swapchain format (linear for sRGB
+    /// targets, raw normalized values for UNORM targets).
+    pub fn clear_color(self, target_is_srgb: bool) -> wgpu::Color {
+        color_from_srgb(self.srgb_bytes(), target_is_srgb)
+    }
+}
+
+impl fmt::Display for RenderMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// One backend attempt in the preference order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendAttempt {
+    pub backends: wgpu::Backends,
+    pub gles3_minor: wgpu::Gles3MinorVersion,
+}
+
+/// Backend preference: Vulkan first, then GLES 3.2.
+pub fn backend_attempts() -> [BackendAttempt; 2] {
+    [
+        BackendAttempt {
+            backends: wgpu::Backends::VULKAN,
+            gles3_minor: wgpu::Gles3MinorVersion::Automatic,
+        },
+        BackendAttempt {
+            backends: wgpu::Backends::GL,
+            gles3_minor: wgpu::Gles3MinorVersion::Version2,
+        },
+    ]
+}
+
+/// Errors raised while bringing up the wgpu device or surface.
+#[derive(Debug)]
+pub enum RenderError {
+    NoAdapter(wgpu::Backends),
+    RequestDevice(wgpu::RequestDeviceError),
+    CreateSurface(wgpu::CreateSurfaceError),
+    UnsupportedSurface,
+    UnsupportedPlatform,
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAdapter(backends) => write!(f, "no GPU adapter for backends {backends:?}"),
+            Self::RequestDevice(err) => write!(f, "failed to request wgpu device: {err}"),
+            Self::CreateSurface(err) => write!(f, "failed to create wgpu surface: {err}"),
+            Self::UnsupportedSurface => f.write_str("adapter does not support the Android surface"),
+            Self::UnsupportedPlatform => f.write_str("surface creation is only implemented on Android"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+impl From<wgpu::CreateSurfaceError> for RenderError {
+    fn from(err: wgpu::CreateSurfaceError) -> Self {
+        Self::CreateSurface(err)
+    }
+}
+
+impl From<wgpu::RequestDeviceError> for RenderError {
+    fn from(err: wgpu::RequestDeviceError) -> Self {
+        Self::RequestDevice(err)
+    }
+}
+
+/// Outcome of attempting to present one clear frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOutcome {
+    NoSurface,
+    Presented,
+    Reconfigured,
+    Timeout,
+    OutOfMemory,
+    Other,
+}
+
+/// Minimal block_on for wgpu's native setup futures.
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut task_cx = TaskContext::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut task_cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+/// GPU backend, adapter and logical device shared by every surface and render
+/// mode in the process.
+pub struct GpuContext {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_info: wgpu::AdapterInfo,
+    used_gles_fallback: bool,
+}
+
+impl GpuContext {
+    /// Initializes Vulkan, falling back to GLES 3.2 if Vulkan fails.
+    pub fn new() -> Result<Self, RenderError> {
+        let mut attempts = backend_attempts().into_iter();
+        let first = attempts
+            .next()
+            .expect("backend attempt list must not be empty");
+        match Self::try_init(first) {
+            Ok(context) => Ok(context),
+            Err(first_error) => {
+                log::warn!(
+                    "wgpu backend {:?} initialization failed ({}); falling back to GLES 3.2",
+                    first.backends,
+                    first_error
+                );
+                let fallback = attempts
+                    .next()
+                    .expect("backend attempt list must contain GLES fallback");
+                match Self::try_init(fallback) {
+                    Ok(context) => Ok(context),
+                    Err(fallback_error) => {
+                        log::error!(
+                            "all wgpu backends failed: primary={first_error}; fallback={fallback_error}"
+                        );
+                        Err(fallback_error)
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_init(attempt: BackendAttempt) -> Result<Self, RenderError> {
+        let descriptor = wgpu::InstanceDescriptor {
+            backends: attempt.backends,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions {
+                gl: wgpu::GlBackendOptions {
+                    gles_minor_version: attempt.gles3_minor,
+                },
+                ..Default::default()
+            },
+        };
+        let instance = wgpu::Instance::new(&descriptor);
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .ok_or(RenderError::NoAdapter(attempt.backends))?;
+
+        let adapter_info = adapter.get_info();
+        let device_descriptor = wgpu::DeviceDescriptor {
+            label: Some("vplib-render-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::Performance,
+        };
+        let (device, queue) = block_on(adapter.request_device(&device_descriptor, None))?;
+
+        let active_backend = backend_label(adapter_info.backend);
+        log::info!(
+            "wgpu GPU backend active: {} ({:?}) | adapter={} | device_type={:?} | driver={} {}",
+            active_backend,
+            adapter_info.backend,
+            adapter_info.name,
+            adapter_info.device_type,
+            adapter_info.driver,
+            adapter_info.driver_info,
+        );
+
+        let used_gles_fallback = attempt.backends == wgpu::Backends::GL;
+        if used_gles_fallback {
+            log::warn!("Vulkan unavailable; running on GLES 3.2 fallback ({active_backend})");
+        }
+
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            adapter_info,
+            used_gles_fallback,
+        })
+    }
+
+    pub fn instance(&self) -> &wgpu::Instance {
+        &self.instance
+    }
+
+    pub fn adapter(&self) -> &wgpu::Adapter {
+        &self.adapter
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.adapter_info
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        backend_label(self.adapter_info.backend)
+    }
+
+    pub fn used_gles_fallback(&self) -> bool {
+        self.used_gles_fallback
+    }
+}
+
+/// Human readable GPU backend name printed to Logcat.
+pub fn backend_label(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Vulkan => "Vulkan",
+        wgpu::Backend::Gl => "GLES 3.2 (OpenGL ES)",
+        wgpu::Backend::Dx12 => "DX12",
+        wgpu::Backend::Metal => "Metal",
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        _ => "Unknown",
+    }
+}
+
+fn srgb_to_linear(channel: u8) -> f64 {
+    let value = f64::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn color_from_srgb(rgb: [u8; 3], target_is_srgb: bool) -> wgpu::Color {
+    if target_is_srgb {
+        wgpu::Color {
+            r: srgb_to_linear(rgb[0]),
+            g: srgb_to_linear(rgb[1]),
+            b: srgb_to_linear(rgb[2]),
+            a: 1.0,
+        }
+    } else {
+        wgpu::Color {
+            r: f64::from(rgb[0]) / 255.0,
+            g: f64::from(rgb[1]) / 255.0,
+            b: f64::from(rgb[2]) / 255.0,
+            a: 1.0,
+        }
+    }
+}
+
+/// Prefer an sRGB swapchain format, otherwise accept the first supported one.
+pub fn choose_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    formats
+        .iter()
+        .copied()
+        .find(wgpu::TextureFormat::is_srgb)
+        .or_else(|| formats.first().copied())
+}
+
+/// Prefer FIFO (vsync) presentation; it is the only universally guaranteed mode.
+pub fn choose_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if modes.is_empty() || modes.contains(&wgpu::PresentMode::Fifo) {
+        wgpu::PresentMode::Fifo
+    } else {
+        modes[0]
+    }
+}
+
+struct SurfaceState {
+    // Drop order matters: wgpu::Surface must be dropped before the owning
+    // ANativeWindow is released.
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    _window: SurfaceWindow,
+}
+
+/// Device context plus at most one active swapchain and its depth buffer.
+pub struct RendererContext {
+    gpu: GpuContext,
+    surface: Option<SurfaceState>,
+    mode: RenderMode,
+    frames_rendered: u64,
+    surface_generation: u64,
+}
+
+impl RendererContext {
+    pub fn new() -> Result<Self, RenderError> {
+        Ok(Self {
+            gpu: GpuContext::new()?,
+            surface: None,
+            mode: RenderMode::Library3D,
+            frames_rendered: 0,
+            surface_generation: 0,
+        })
+    }
+
+    pub fn gpu(&self) -> &GpuContext {
+        &self.gpu
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.gpu.backend_name()
+    }
+
+    pub fn mode(&self) -> RenderMode {
+        self.mode
+    }
+
+    /// Switches between the 3D library and L3 reader pipeline slots.
+    pub fn set_mode(&mut self, mode: RenderMode) {
+        if self.mode != mode {
+            log::info!("render mode switched: {} -> {}", self.mode, mode);
+            self.mode = mode;
+        }
+    }
+
+    pub fn is_surface_attached(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    pub fn surface_generation(&self) -> u64 {
+        self.surface_generation
+    }
+
+    pub fn frames_rendered(&self) -> u64 {
+        self.frames_rendered
+    }
+
+    pub fn configured_size(&self) -> Option<(u32, u32)> {
+        self.surface
+            .as_ref()
+            .map(|state| (state.config.width, state.config.height))
+    }
+
+    pub fn surface_format(&self) -> Option<wgpu::TextureFormat> {
+        self.surface.as_ref().map(|state| state.config.format)
+    }
+
+    /// Creates the swapchain and matching depth buffer from a platform window.
+    pub fn attach_surface(
+        &mut self,
+        window: SurfaceWindow,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        if self.surface.is_some() {
+            log::warn!("attach_surface called while a previous surface is still attached");
+            self.detach_surface();
+        }
+
+        let width = width.max(1);
+        let height = height.max(1);
+        let surface = create_wgpu_surface(&self.gpu.instance, &window)?;
+        let capabilities = surface.get_capabilities(&self.gpu.adapter);
+        let format = choose_surface_format(&capabilities.formats)
+            .ok_or(RenderError::UnsupportedSurface)?;
+        let present_mode = choose_present_mode(&capabilities.present_modes);
+        let alpha_mode = capabilities
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: Vec::new(),
+        };
+        surface.configure(&self.gpu.device, &config);
+        let (depth_texture, depth_view) =
+            create_depth_buffer(&self.gpu.device, width, height);
+
+        self.surface = Some(SurfaceState {
+            surface,
+            config,
+            depth_texture,
+            depth_view,
+            _window: window,
+        });
+        self.surface_generation = self.surface_generation.wrapping_add(1);
+        log::info!(
+            "wgpu surface attached (#{}) {}x{} format={:?} present={:?} backend={}",
+            self.surface_generation,
+            width,
+            height,
+            format,
+            present_mode,
+            self.backend_name(),
+        );
+        Ok(())
+    }
+
+    /// Reconfigures the swapchain and recreates the depth buffer after a
+    /// viewport size change (for example screen rotation).
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let Some(state) = self.surface.as_mut() else {
+            return Ok(());
+        };
+        if state.config.width == width && state.config.height == height {
+            return Ok(());
+        }
+        state.config.width = width;
+        state.config.height = height;
+        state.surface.configure(&self.gpu.device, &state.config);
+        let (depth_texture, depth_view) =
+            create_depth_buffer(&self.gpu.device, width, height);
+        state.depth_texture = depth_texture;
+        state.depth_view = depth_view;
+        log::info!(
+            "wgpu swapchain resized to {}x{} format={:?}",
+            width,
+            height,
+            state.config.format
+        );
+        Ok(())
+    }
+
+    /// Drops the swapchain before the Android surface is destroyed.
+    pub fn detach_surface(&mut self) {
+        if let Some(state) = self.surface.take() {
+            let size = (state.config.width, state.config.height);
+            let format = state.config.format;
+            // Explicitly drop the wgpu surface before the ANativeWindow owner.
+            drop(state);
+            log::info!(
+                "wgpu surface detached ({}x{} format={:?})",
+                size.0,
+                size.1,
+                format
+            );
+        }
+    }
+
+    /// Records and presents one clear frame with the depth buffer bound.
+    pub fn render_frame(&mut self) -> FrameOutcome {
+        let Self {
+            gpu,
+            surface,
+            mode,
+            frames_rendered,
+            ..
+        } = self;
+        let Some(state) = surface.as_mut() else {
+            return FrameOutcome::NoSurface;
+        };
+
+        let output = match state.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost) => {
+                log::warn!("wgpu surface lost; reconfiguring swapchain");
+                state.surface.configure(&gpu.device, &state.config);
+                return FrameOutcome::Reconfigured;
+            }
+            Err(wgpu::SurfaceError::Outdated) => {
+                log::warn!("wgpu surface outdated; reconfiguring swapchain");
+                state.surface.configure(&gpu.device, &state.config);
+                return FrameOutcome::Reconfigured;
+            }
+            Err(wgpu::SurfaceError::Timeout) => {
+                log::warn!("wgpu surface acquire timed out");
+                return FrameOutcome::Timeout;
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                log::error!("wgpu surface out of memory");
+                return FrameOutcome::OutOfMemory;
+            }
+            Err(wgpu::SurfaceError::Other) => {
+                log::error!("wgpu surface acquire failed with an unknown error");
+                return FrameOutcome::Other;
+            }
+        };
+
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let clear_color = mode.clear_color(state.config.format.is_srgb());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vplib-clear-encoder"),
+            });
+        {
+            let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(match mode {
+                    RenderMode::Library3D => "vplib-library3d-clear-pass",
+                    RenderMode::ReaderL3 => "vplib-reader-l3-clear-pass",
+                }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &state.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        output.present();
+        *frames_rendered = frames_rendered.wrapping_add(1);
+        FrameOutcome::Presented
+    }
+}
+
+fn create_depth_buffer(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vplib-depth-buffer"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+#[cfg(target_os = "android")]
+fn create_wgpu_surface(
+    instance: &wgpu::Instance,
+    window: &SurfaceWindow,
+) -> Result<wgpu::Surface<'static>, RenderError> {
+    use wgpu::rwh::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+    let window_handle =
+        AndroidNdkWindowHandle::new(std::ptr::NonNull::new(window.ptr().as_ptr().cast()).expect(
+            "ANativeWindow pointer from ndk::NativeWindow must be non-null",
+        ));
+    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: RawDisplayHandle::Android(AndroidDisplayHandle::new()),
+        raw_window_handle: RawWindowHandle::AndroidNdk(window_handle),
+    };
+    // SAFETY: window stays owned by the returned SurfaceState until after the
+    // wgpu::Surface has been dropped.
+    let surface = unsafe { instance.create_surface_unsafe(target) }?;
+    Ok(surface)
+}
+
+#[cfg(not(target_os = "android"))]
+fn create_wgpu_surface(
+    _instance: &wgpu::Instance,
+    _window: &SurfaceWindow,
+) -> Result<wgpu::Surface<'static>, RenderError> {
+    Err(RenderError::UnsupportedPlatform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_attempts_prefer_vulkan_then_gles32() {
+        let attempts = backend_attempts();
+        assert_eq!(attempts[0].backends, wgpu::Backends::VULKAN);
+        assert_eq!(attempts[1].backends, wgpu::Backends::GL);
+        assert_eq!(attempts[1].gles3_minor, wgpu::Gles3MinorVersion::Version2);
+    }
+
+    #[test]
+    fn format_selection_prefers_srgb_and_present_mode_prefers_fifo() {
+        let formats = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ];
+        assert_eq!(
+            choose_surface_format(&formats),
+            Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
+        let linear_only = [wgpu::TextureFormat::Bgra8Unorm];
+        assert_eq!(
+            choose_surface_format(&linear_only),
+            Some(wgpu::TextureFormat::Bgra8Unorm)
+        );
+        assert_eq!(choose_surface_format(&[]), None);
+
+        assert_eq!(
+            choose_present_mode(&[wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo]),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            choose_present_mode(&[wgpu::PresentMode::Mailbox]),
+            wgpu::PresentMode::Mailbox
+        );
+        assert_eq!(choose_present_mode(&[]), wgpu::PresentMode::Fifo);
+    }
+
+    #[test]
+    fn warm_wood_and_reader_colors_differ_and_encode_for_srgb_targets() {
+        let wood_srgb = RenderMode::Library3D.clear_color(true);
+        let wood_linear = RenderMode::Library3D.clear_color(false);
+        // sRGB target stores linear values, which must be darker than raw bytes / 255.
+        assert!(wood_srgb.r < wood_linear.r);
+        assert!(wood_linear.r > wood_linear.g && wood_linear.g > wood_linear.b);
+        assert_eq!(wood_srgb.a, 1.0);
+
+        let reader = RenderMode::ReaderL3.clear_color(false);
+        let wood = RenderMode::Library3D.clear_color(false);
+        assert!(reader.r > wood.r && reader.g > wood.g && reader.b > wood.b);
+        assert_eq!(RenderMode::default(), RenderMode::Library3D);
+        assert_eq!(RenderMode::ReaderL3.label(), "ReaderL3");
+    }
+
+    #[test]
+    fn block_on_resolves_ready_future() {
+        let value = block_on(async { 40 + 2 });
+        assert_eq!(value, 42);
+    }
+}

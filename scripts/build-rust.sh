@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Cross-compile the Rust core (vplib-ffi) for Android ABIs with cargo-ndk.
 # Usage:
-#   ./scripts/build-rust.sh                 # arm64-v8a + armeabi-v7a (release)
-#   ./scripts/build-rust.sh arm64-v8a       # only arm64-v8a
+#   ./scripts/build-rust.sh                 # arm64-v8a only (release)
+#   ./scripts/build-rust.sh arm64-v8a       # explicit arm64-v8a
 #   ./scripts/build-rust.sh --debug         # debug profile
 # Produces app/src/main/jniLibs/<abi>/librust_core.so and warns when a
 # shared library exceeds the 10 MB size threshold.
@@ -27,9 +27,8 @@ Options:
   --debug          Build debug libraries
   -h, --help       Show this help
 
-ABIs (default: arm64-v8a armeabi-v7a):
-  arm64-v8a        Primary target (aarch64-linux-android)
-  armeabi-v7a      Secondary target (armv7-linux-androideabi)
+ABIs (default: arm64-v8a; ARMv8 only):
+  arm64-v8a        Target ABI (aarch64-linux-android)
 
 Environment:
   ANDROID_NDK_HOME / ANDROID_NDK_ROOT  Android NDK path
@@ -44,7 +43,7 @@ while [[ $# -gt 0 ]]; do
     --release) PROFILE="release"; shift ;;
     --debug)   PROFILE="debug"; shift ;;
     -h|--help) usage; exit 0 ;;
-    arm64-v8a|armeabi-v7a) TARGETS+=("$1"); shift ;;
+    arm64-v8a) TARGETS+=("$1"); shift ;;
     *)
       echo "error: unknown argument: $1" >&2
       usage >&2
@@ -53,12 +52,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 if [[ ${#TARGETS[@]} -eq 0 ]]; then
-  TARGETS=(arm64-v8a armeabi-v7a)
+  TARGETS=(arm64-v8a)
 fi
 
 declare -A ABI_TO_RUST_TARGET=(
   [arm64-v8a]=aarch64-linux-android
-  [armeabi-v7a]=armv7-linux-androideabi
 )
 
 resolve_ndk() {

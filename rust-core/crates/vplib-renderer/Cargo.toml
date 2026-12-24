@@ -13,5 +13,8 @@ log.workspace = true
 serde.workspace = true
 vplib-scene.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+ndk.workspace = true
+
 [lints]
 workspace = true

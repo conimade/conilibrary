@@ -4,7 +4,7 @@
     Cross-compile the Rust core (vplib-ffi) for Android ABIs with cargo-ndk.
 
 .DESCRIPTION
-    Builds librust_core.so for arm64-v8a (primary) and armeabi-v7a, then copies
+    Builds librust_core.so for arm64-v8a (ARMv8 only), then copies
     the shared libraries into app/src/main/jniLibs/<abi>/.
     Warns when a produced .so exceeds the 10 MB size threshold.
 
@@ -15,8 +15,8 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("arm64-v8a", "armeabi-v7a")]
-    [string[]]$Abi = @("arm64-v8a", "armeabi-v7a"),
+    [ValidateSet("arm64-v8a")]
+    [string[]]$Abi = @("arm64-v8a"),
 
     [switch]$DebugBuild,
 
@@ -36,8 +36,7 @@ $OutputName   = "librust_core.so"
 $AndroidApi   = 26
 
 $AbiToRustTarget = @{
-    "arm64-v8a"   = "aarch64-linux-android"
-    "armeabi-v7a" = "armv7-linux-androideabi"
+    "arm64-v8a" = "aarch64-linux-android"
 }
 
 function Resolve-AndroidNdk {

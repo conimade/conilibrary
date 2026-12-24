@@ -22,7 +22,7 @@
 - [x] **T03：编写跨平台交叉编译脚本（cargo-ndk）**
   - **前置依赖**：T01, T02
   - **目标路径**：`scripts/build-rust.sh`、`scripts/build-rust.ps1`
-  - **实现要求**：使用 `cargo-ndk` 编译 `arm64-v8a`（主力）与 `armeabi-v7a` 目标，自动将生成的 `librust_core.so` 复制到 `app/src/main/jniLibs/` 对应架构目录，并检查 `.so` 体积是否超出 10MB 预警阈值。
+  - **实现要求**：使用 `cargo-ndk` 编译 `arm64-v8a` 目标（项目现阶段仅支持 ARMv8 / arm64-v8a，不再构建 `armeabi-v7a`），自动将生成的 `librust_core.so` 复制到 `app/src/main/jniLibs/` 对应架构目录，并检查 `.so` 体积是否超出 10MB 预警阈值。
   - **验收标准（DoD）**：执行脚本后在 `jniLibs/arm64-v8a/` 下成功产出 `librust_core.so`。
 
 - [x] **T04：实现防损坏原子文件写入工具（Rust & Kotlin 双端）**
@@ -47,7 +47,7 @@
   - **实现要求**：封装 Compose `AndroidView` 托管 `SurfaceView`；在 `surfaceDestroyed` 时通过 `Mutex` + `Condvar` 同步阻塞等待渲染线程释放 `wgpu::Surface` 后再返回；转发单指拖拽、双指缩放、长按与点击坐标至 Rust。
   - **验收标准（DoD）**：真机/模拟器连续锁屏、切后台、旋转屏幕 15 次无 `VK_ERROR_SURFACE_LOST_KHR` 或死锁。
 
-- [ ] **T07：初始化 `wgpu` 设备上下文与主渲染循环（RenderLoop）**
+- [x] **T07：初始化 `wgpu` 设备上下文与主渲染循环（RenderLoop）**
   - **前置依赖**：T06
   - **目标路径**：`rust-core/crates/vplib-renderer/src/context.rs`、`rust-core/crates/vplib-renderer/src/loop_runner.rs`
   - **实现要求**：初始化 `wgpu::Instance`（优先 Vulkan 后端，自动降级 GLES 3.2）、`Device`、`Queue` 与带深度缓冲的 `SwapChain`；实现独立后台渲染线程与优雅退出通道，支持 3D 馆区模式与 L3 阅读模式的管线切换。
