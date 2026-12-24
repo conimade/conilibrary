@@ -113,7 +113,7 @@
 
 ## 阶段五：本地书库管理、21 大分类与服务台检索（M3）
 
-- [ ] **T16：构建 Room 数据库 Schema、Dao 与无损迁移基座**
+- [x] **T16：构建 Room 数据库 Schema、Dao 与无损迁移基座**
   - **前置依赖**：T01, T04
   - **目标路径**：`app/src/main/java/com/vplib/data/db/{AppDatabase.kt,Entities.kt,Daos.kt,Migrations.kt}`
   - **实现要求**：建表 `books`（含 `progress`, `chapter_index`, `char_offset`）、`bookmarks`、`notes`（含 `chapter_index`, `start_char_offset`, `end_char_offset`, `style_type`）、`devices`、`sync_log`；严格禁用 `fallbackToDestructiveMigration()`；所有删除操作强制走 `is_deleted = 1` 软删除与 `tombstone` 日志。
