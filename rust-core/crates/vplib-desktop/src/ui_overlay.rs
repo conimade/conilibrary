@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use egui::{Align2, Color32, Context, FontData, FontDefinitions, FontFamily, Frame, Id, Stroke};
 use winit::event::WindowEvent;
-use winit::keyboard::{Key, NamedKey};
 use winit::window::Window;
 
 use crate::gpu_host::{GpuHost, WARM_WOOD_BACKGROUND};
@@ -19,7 +18,6 @@ use crate::gpu_host::{GpuHost, WARM_WOOD_BACKGROUND};
 pub enum OverlayAction {
     ToggleFullscreen,
     OpenSearch,
-    Back,
     RequestImport,
 }
 
@@ -30,6 +28,17 @@ pub struct OverlayState {
     pub nearby_devices: usize,
     pub search_open: bool,
     pub status_message: Option<String>,
+}
+
+impl OverlayState {
+    /// Closes the topmost floating popup; returns true when one was closed.
+    pub fn close_top_popup(&mut self) -> bool {
+        if self.search_open {
+            self.search_open = false;
+            return true;
+        }
+        false
+    }
 }
 
 impl Default for OverlayState {
@@ -53,18 +62,6 @@ pub struct OverlayOutcome {
 #[derive(Debug)]
 pub enum OverlayRenderError {
     Surface(wgpu::SurfaceError),
-}
-
-/// Maps a keyboard event to a global desktop shortcut action.
-pub fn shortcut_action(logical_key: &Key, ctrl_pressed: bool) -> Option<OverlayAction> {
-    match logical_key {
-        Key::Named(NamedKey::F11) => Some(OverlayAction::ToggleFullscreen),
-        Key::Named(NamedKey::Escape) => Some(OverlayAction::Back),
-        Key::Character(text) if ctrl_pressed && text.eq_ignore_ascii_case("f") => {
-            Some(OverlayAction::OpenSearch)
-        }
-        _ => None,
-    }
 }
 
 /// Loads an available system CJK font as an egui fallback so Chinese labels
@@ -341,32 +338,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn global_shortcuts_route_f11_ctrl_f_and_escape() {
-        assert_eq!(
-            shortcut_action(&Key::Named(NamedKey::F11), false),
-            Some(OverlayAction::ToggleFullscreen)
-        );
-        assert_eq!(
-            shortcut_action(&Key::Named(NamedKey::Escape), false),
-            Some(OverlayAction::Back)
-        );
-        assert_eq!(
-            shortcut_action(&Key::Character("f".into()), true),
-            Some(OverlayAction::OpenSearch)
-        );
-        assert_eq!(
-            shortcut_action(&Key::Character("F".into()), true),
-            Some(OverlayAction::OpenSearch)
-        );
-        assert_eq!(shortcut_action(&Key::Character("f".into()), false), None);
-    }
-
-    #[test]
     fn overlay_state_defaults_to_zero_devices_and_closed_search() {
-        let state = OverlayState::default();
+        let mut state = OverlayState::default();
         assert_eq!(state.nearby_devices, 0);
         assert!(!state.search_open);
         assert!(!state.fullscreen);
         assert!(state.status_message.is_none());
+        assert!(!state.close_top_popup());
+        state.search_open = true;
+        assert!(state.close_top_popup());
+        assert!(!state.search_open);
     }
 }

@@ -6,8 +6,11 @@
 //! borderless fullscreen state machine and crash-safe atomic window state.
 //! T36: shared wgpu context (DX12 -> VULKAN -> GL), warm-wood clear surface
 //! and egui top control bar mounted as a transparent overlay.
+//! T37: mouse wheel/drag/arrow L1 pan & zoom, L2 shelf switching and spine
+//! pull interactions, global shortcuts and graded Esc back navigation.
 
 mod gpu_host;
+mod input_mapper;
 mod ui_overlay;
 mod window_state;
 
@@ -22,7 +25,11 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use gpu_host::GpuHost;
-use ui_overlay::{shortcut_action, OverlayAction, OverlayState, UiOverlay};
+use input_mapper::{map_winit_key, InputEffect, InputMapper};
+use ui_overlay::{OverlayAction, OverlayState, UiOverlay};
+use vplib_scene::{
+    L1Camera, L2ShelfDeck, LibraryTopology, SceneTransition, ShelfLayoutConfig,
+};
 use window_state::{
     centered_window_position, default_state_path, logical_to_physical, WindowState,
     WindowStateStore, APP_DATA_DIR, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH,
@@ -36,19 +43,38 @@ struct DesktopApp {
     ui: Option<UiOverlay>,
     overlay_state: OverlayState,
     modifiers: Modifiers,
+    topology: LibraryTopology,
+    scene: SceneTransition,
+    camera: L1Camera,
+    deck: L2ShelfDeck,
+    input: InputMapper,
+    last_frame: Instant,
 }
 
 impl DesktopApp {
-    fn new(state: WindowState, store: WindowStateStore) -> Self {
-        Self {
+    fn new(state: WindowState, store: WindowStateStore) -> Result<Self, Box<dyn Error>> {
+        let state = state.sanitized();
+        let topology = LibraryTopology::generate_l1();
+        let mut camera = L1Camera::new(topology.bounds);
+        camera.fit_overview(&topology.bounds, (state.width / state.height) as f32);
+        let scene = SceneTransition::from_l1_camera(&camera);
+        let deck = L2ShelfDeck::new(&topology, ShelfLayoutConfig::default())?;
+        let input = InputMapper::new(state.width as f32, state.height as f32);
+        Ok(Self {
             window: None,
-            state: state.sanitized(),
+            state,
             store,
             gpu: None,
             ui: None,
             overlay_state: OverlayState::default(),
             modifiers: Modifiers::default(),
-        }
+            topology,
+            scene,
+            camera,
+            deck,
+            input,
+            last_frame: Instant::now(),
+        })
     }
 
     fn build_window_attributes(&self, event_loop: &ActiveEventLoop) -> WindowAttributes {
@@ -96,6 +122,7 @@ impl DesktopApp {
 
     fn toggle_fullscreen(&mut self) {
         self.state.toggle_fullscreen();
+        self.overlay_state.fullscreen = self.state.fullscreen;
         if let Some(window) = self.window.as_ref() {
             self.apply_fullscreen(window);
             window.request_redraw();
@@ -106,6 +133,7 @@ impl DesktopApp {
     fn exit_fullscreen(&mut self) {
         if self.state.fullscreen {
             self.state.fullscreen = false;
+            self.overlay_state.fullscreen = false;
             if let Some(window) = self.window.as_ref() {
                 self.apply_fullscreen(window);
                 window.request_redraw();
@@ -125,14 +153,6 @@ impl DesktopApp {
                 self.overlay_state.status_message = None;
                 window.request_redraw();
             }
-            OverlayAction::Back => {
-                if self.overlay_state.search_open {
-                    self.overlay_state.search_open = false;
-                } else if self.state.fullscreen {
-                    self.exit_fullscreen();
-                }
-                window.request_redraw();
-            }
             OverlayAction::RequestImport => {
                 self.overlay_state.status_message =
                     Some("导入功能将在文件选择模块接入后开放".to_owned());
@@ -141,8 +161,29 @@ impl DesktopApp {
         }
     }
 
+    fn apply_input_effect(&mut self, effect: InputEffect, window: &Arc<Window>) {
+        match effect {
+            InputEffect::None => {}
+            InputEffect::ToggleFullscreen => self.toggle_fullscreen(),
+            InputEffect::ExitFullscreen => self.exit_fullscreen(),
+            InputEffect::OpenSearch => {
+                self.overlay_state.search_open = true;
+                self.overlay_state.status_message = None;
+                window.request_redraw();
+            }
+            InputEffect::ClosePopup
+            | InputEffect::FlyToShelf(_)
+            | InputEffect::SwitchShelf(_)
+            | InputEffect::PullBook(_)
+            | InputEffect::CloseBook
+            | InputEffect::ReshelveBook
+            | InputEffect::ReturnToOverview => window.request_redraw(),
+        }
+    }
+
     fn sync_surface_size(&mut self, window: &Window) {
         let size = window.inner_size();
+        self.input.resize(size.width, size.height);
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.resize(size.width, size.height);
         }
@@ -150,7 +191,26 @@ impl DesktopApp {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        self.last_frame = now;
+
+        self.input.update(
+            dt,
+            &mut self.scene,
+            &mut self.camera,
+            &self.deck,
+        );
+        self.scene.update(dt);
+        self.deck.update(dt);
+        let animating =
+            self.scene.is_animating() || self.camera.velocity().length_squared() > 0.0;
+        let _hovered_book_id = self.input.hovered_book_id();
         self.overlay_state.fullscreen = self.state.fullscreen;
+
         let render_result = match (self.gpu.as_mut(), self.ui.as_mut()) {
             (Some(gpu), Some(ui)) => ui.render(gpu, window, &self.overlay_state),
             _ => return,
@@ -165,6 +225,11 @@ impl DesktopApp {
                     Some(delay) if delay.is_zero() => window.request_redraw(),
                     Some(delay) if delay < Duration::from_secs(3600) => {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
+                    }
+                    _ if animating => {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(
+                            Instant::now() + Duration::from_millis(16),
+                        ));
                     }
                     _ => event_loop.set_control_flow(ControlFlow::Wait),
                 }
@@ -185,6 +250,36 @@ impl DesktopApp {
             },
         }
     }
+
+    fn on_cursor_moved(&mut self, x: f64, y: f64, window: &Arc<Window>) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.input
+            .on_cursor_moved(x as f32, y as f32, &self.scene, &self.deck);
+        window.request_redraw();
+    }
+
+    fn on_key_event(&mut self, event: winit::event::KeyEvent, window: &Arc<Window>) {
+        let ctrl = self.modifiers.state().control_key();
+        let Some(key) = map_winit_key(&event.logical_key, ctrl) else {
+            return;
+        };
+        match event.state {
+            ElementState::Pressed => {
+                let effect = self.input.on_key_pressed(
+                    key,
+                    event.repeat,
+                    &self.topology,
+                    &mut self.scene,
+                    &mut self.deck,
+                    &mut self.overlay_state,
+                );
+                self.apply_input_effect(effect, window);
+            }
+            ElementState::Released => self.input.on_key_released(key),
+        }
+    }
 }
 
 impl ApplicationHandler for DesktopApp {
@@ -196,6 +291,8 @@ impl ApplicationHandler for DesktopApp {
         match event_loop.create_window(attributes) {
             Ok(window) => {
                 let window = Arc::new(window);
+                let size = window.inner_size();
+                self.input.resize(size.width, size.height);
                 self.apply_fullscreen(&window);
                 match GpuHost::new(window.clone()) {
                     Ok(gpu) => {
@@ -208,6 +305,7 @@ impl ApplicationHandler for DesktopApp {
                         self.gpu = Some(gpu);
                         self.ui = Some(ui);
                         self.overlay_state.fullscreen = self.state.fullscreen;
+                        self.last_frame = Instant::now();
                         window.request_redraw();
                     }
                     Err(error) => {
@@ -245,13 +343,45 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers;
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
-                let ctrl = self.modifiers.state().control_key();
-                if let Some(action) = shortcut_action(&event.logical_key, ctrl) {
-                    self.apply_action(action);
-                }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.on_cursor_moved(position.x, position.y, &window);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.input.on_cursor_left();
+                window.request_redraw();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let effect = self.input.on_mouse_wheel(
+                    delta,
+                    &self.topology,
+                    &mut self.scene,
+                    &mut self.camera,
+                    &mut self.deck,
+                );
+                self.apply_input_effect(effect, &window);
+                window.request_redraw();
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let effect = self.input.on_mouse_button(
+                    state,
+                    button,
+                    &self.topology,
+                    &mut self.scene,
+                    &mut self.camera,
+                    &mut self.deck,
+                    &mut self.overlay_state,
+                );
+                self.apply_input_effect(effect, &window);
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                let effect = self
+                    .input
+                    .on_pinch_gesture(delta, &mut self.scene, &mut self.camera);
+                self.apply_input_effect(effect, &window);
+                window.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.on_key_event(event, &window);
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.sync_surface_size(&window);
@@ -288,7 +418,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = DesktopApp::new(state, store);
+    let mut app = DesktopApp::new(state, store)?;
     event_loop.run_app(&mut app)?;
     Ok(())
 }
