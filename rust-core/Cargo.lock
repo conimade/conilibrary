@@ -5129,6 +5129,7 @@ dependencies = [
  "egui-winit",
  "fontdb",
  "glam",
+ "pollster",
  "rfd",
  "rmp-serde",
  "roxmltree 0.20.0",

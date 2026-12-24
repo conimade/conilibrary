@@ -14,6 +14,8 @@ mod db;
 mod gpu_host;
 mod importer;
 mod input_mapper;
+#[allow(dead_code)]
+mod platform;
 mod ui;
 mod ui_overlay;
 mod window_state;

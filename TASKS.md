@@ -319,7 +319,7 @@
     2. 在屏幕中缝（`x = 0.5`）渲染柔和的纸质书脊装订线渐变阴影，左右两页独立绘制页眉章节名与页脚页码；扩展 `page_curl.wgsl` 支持双页整页向左翻折的物理卷曲动画。
   - **验收标准（DoD）**：单元测试验证单页与双页模式切换时当前阅读段落的 `char_offset` 锚点精确保持在可见视口内；双页翻页动画帧率稳定 `≥ 60fps`。
 
-- [ ] **T42：集成 Windows 原生 `Windows.Data.Pdf` 纹理桥接与系统字体加载**
+- [x] **T42：集成 Windows 原生 `Windows.Data.Pdf` 纹理桥接与系统字体加载**
   - **前置依赖**：T23, T35
   - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2 节）
   - **目标路径**：`rust-core/crates/vplib-desktop/src/platform/{win_pdf.rs,win_fonts.rs}`

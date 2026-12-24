@@ -94,39 +94,13 @@ pub enum OverlayRenderError {
 /// Loads an available system CJK font as an egui fallback so Chinese labels
 /// render crisply without bundling a multi-megabyte font in the executable.
 pub fn install_system_cjk_font(ctx: &Context) {
-    let mut database = fontdb::Database::new();
-    database.load_system_fonts();
-    let preferred = [
-        "Microsoft YaHei",
-        "Microsoft YaHei UI",
-        "DengXian",
-        "SimSun",
-        "Noto Sans CJK SC",
-        "Noto Sans SC",
-        "PingFang SC",
-    ];
-    let mut loaded = None;
-    for family in preferred {
-        let query = fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
-            ..fontdb::Query::default()
-        };
-        if let Some(face_id) = database.query(&query) {
-            if let Some((bytes, index)) =
-                database.with_face_data(face_id, |data, index| (data.to_vec(), index))
-            {
-                loaded = Some((bytes, index));
-                break;
-            }
-        }
-    }
-    let Some((bytes, index)) = loaded else {
+    let Some(font) = crate::platform::win_fonts::load_system_cjk_font() else {
         return;
     };
 
     let mut definitions = FontDefinitions::default();
-    let mut data = FontData::from_owned(bytes);
-    data.index = index;
+    let mut data = FontData::from_owned(font.data);
+    data.index = font.face_index;
     definitions
         .font_data
         .insert("conilibrary-cjk".to_owned(), Arc::new(data));
