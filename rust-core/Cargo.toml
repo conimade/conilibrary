@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vplib-renderer",
+    "crates/vplib-scene",
+    "crates/vplib-sync",
+    "crates/vplib-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Proprietary"
+repository = "https://localhost/conilibrary"
+
+[workspace.dependencies]
+# 3D rendering & math
+wgpu = "24.0"
+glam = { version = "0.29", features = ["bytemuck"] }
+fontdue = "0.9"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+thiserror = "1"
+anyhow = "1"
+
+# Async runtime & sync engine
+mdns-sd = "0.13"
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"
+blake3 = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+rand = "0.8"
+hex = "0.4"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rmp-serde = "1.3"
+rmp = "0.8"
+
+# Cross-language bridge
+uniffi = "0.28"
+jni = "0.21"
+ndk = "0.9"
+
+# Internal crates
+vplib-renderer = { path = "crates/vplib-renderer" }
+vplib-scene = { path = "crates/vplib-scene" }
+vplib-sync = { path = "crates/vplib-sync" }
+vplib-ffi = { path = "crates/vplib-ffi" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

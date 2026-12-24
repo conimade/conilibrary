@@ -13,7 +13,7 @@
 2. **数据安全与架构宪章**：
    - 阅读根目录下的 **[`AGENTS.md`](./AGENTS.md)**，严格遵守其中的《用户数据绝对安全规范》（禁止破坏性数据库迁移、强制原子写入、Tombstone 软删除、变更前强制确认机制）。
 3. **原子化开发任务清单**：
-   - 阅读根目录下的 **[`TASKS.md`](./TASKS.md)**，每次仅领取 **1 个未完成的 `[ ]` 任务**，完成编码与自动化验证（`cargo check/test` 或 `./gradlew testDebugUnitTest`）后将其更新为 `[x]`。
+   - 阅读根目录下的 **[`TASKS.md`](./TASKS.md)**，每次仅领取 **1 个未完成的 `[ ]` 任务**，完成编码与自动化验证（`cargo check/test` 或 `./gradlew testDebugUnitTest`）后将其更新为 `[x]`, 记得Git commit。
 
 ---
 

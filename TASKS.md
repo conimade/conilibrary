@@ -9,7 +9,7 @@
 
 ## 阶段一：工程脚手架与数据安全基座（M1-Part1）
 
-- [ ] **T01：初始化 Android Jetpack Compose 宿主工程结构**
+- [x] **T01：初始化 Android Jetpack Compose 宿主工程结构**
   - **目标路径**：`app/build.gradle.kts`、`app/src/main/AndroidManifest.xml`、`app/src/main/java/com/vplib/MainActivity.kt`
   - **实现要求**：配置 `minSdk = 26`、`targetSdk = 35`、Jetpack Compose BOM、Room 与 Coroutines 依赖；声明网络、局域网组播（`CHANGE_WIFI_MULTICAST_STATE`）与相机扫码权限；搭建空壳 `MainActivity`。
   - **验收标准（DoD）**：执行 `./gradlew assembleDebug` 编译通过（Exit Code 0）。

@@ -1,0 +1,9 @@
+[package]
+name = "vplib-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
