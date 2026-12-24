@@ -5,6 +5,7 @@
 pub mod context;
 pub mod l1_pass;
 pub mod loop_runner;
+pub mod mesh;
 
 pub use context::{
     backend_attempts, backend_label, choose_present_mode, choose_surface_format, BackendAttempt,
@@ -17,6 +18,12 @@ pub use l1_pass::{
 };
 pub use loop_runner::{
     LoopControl, RenderCommand, RenderDelegate, RenderLoopConfig, RenderLoopHandle,
+};
+pub use mesh::{
+    build_book_spine_mesh, build_shelf_frame_mesh, shelf_cell_bounds, Mesh, MeshError,
+    MeshVertex, BOOK_SPINE_BEVEL, SHELF_BACK_PANEL_SRGB, SHELF_BACK_THICKNESS,
+    SHELF_BOARD_THICKNESS, SHELF_COLUMNS, SHELF_FRAME_DEPTH, SHELF_FRAME_HEIGHT,
+    SHELF_FRAME_WIDTH, SHELF_ROWS, SHELF_WOOD_SRGB,
 };
 
 pub fn crate_ready() -> bool {
