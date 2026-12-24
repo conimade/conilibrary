@@ -195,7 +195,7 @@
   - **实现要求**：在 Rust 侧使用 `mdns-sd` 注册并监听 `_vplib._tcp.local.` 服务（TXT 携带 `deviceId`、`deviceName`、`deviceType`、`port`、`certFp`）；Android 宿主侧在进入同步页或开启后台发现时安全申请/释放 `WifiManager.MulticastLock`。
   - **验收标准（DoD）**：同一局域网内两台设备启动后 3 秒内互相发现并返回在线设备列表。
 
-- [ ] **T27：实现 UDP 广播兜底发现与扫码/手动 IP 直连解析**
+- [x] **T27：实现 UDP 广播兜底发现与扫码/手动 IP 直连解析**
   - **前置依赖**：T26
   - **目标路径**：`rust-core/crates/vplib-sync/src/udp_fallback.rs`
   - **实现要求**：在端口 `47890` 实现轻量 UDP 局域网广播心跳探测（应对部分路由器屏蔽 mDNS 组播的情况），并支持解析包含 `IP:Port + certFp + pairCode` 的二维码配对字符串。
