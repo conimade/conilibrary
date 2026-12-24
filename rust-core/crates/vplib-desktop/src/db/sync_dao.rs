@@ -870,6 +870,19 @@ impl Database {
         Ok(notes)
     }
 
+    /// Loads every active bookmark ordered by most recently updated.
+    pub fn load_bookmarks(&self) -> Result<Vec<BookmarkEntity>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM bookmarks WHERE is_deleted = 0 ORDER BY updated_at DESC, bookmark_id ASC",
+        )?;
+        let rows = stmt.query_map([], BookmarkEntity::from_row)?;
+        let mut bookmarks = Vec::new();
+        for row in rows {
+            bookmarks.push(row?);
+        }
+        Ok(bookmarks)
+    }
+
     /// Loads the append-only sync journal ordered by insertion sequence.
     pub fn load_sync_log(&self) -> Result<Vec<SyncLogEntity>, DbError> {
         let mut stmt = self

@@ -11,10 +11,13 @@ use egui::{Align2, Color32, Context, FontData, FontDefinitions, FontFamily, Fram
 use winit::event::WindowEvent;
 use winit::window::Window;
 
+use crate::db::Database;
 use crate::gpu_host::{GpuHost, WARM_WOOD_BACKGROUND};
 use crate::ui::{
-    BookDetailState, CategoryPanelState, ServiceDeskState, WorkspaceAction, WorkspaceController,
+    BookDetailState, CategoryPanelState, ReaderHud, ServiceDeskState, WorkspaceAction,
+    WorkspaceController,
 };
+use vplib_scene::SceneState;
 
 /// Actions emitted by the overlay or global shortcut router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +157,9 @@ impl UiOverlay {
         window: &Window,
         controller: &WorkspaceController,
         state: &mut OverlayState,
+        reader: &mut ReaderHud,
+        database: &mut Database,
+        device_id: &str,
     ) -> Result<OverlayOutcome, OverlayRenderError> {
         let raw_input = self.winit_state.take_egui_input(window);
         let mut actions = Vec::new();
@@ -164,6 +170,9 @@ impl UiOverlay {
                 ui_ctx,
                 state,
                 controller,
+                reader,
+                database,
+                device_id,
                 &mut actions,
                 &mut workspace_actions,
             );
@@ -253,13 +262,21 @@ impl UiOverlay {
 
 /// Draws the control bar and all workspace overlays (service desk, category
 /// legend, pinned shelf and pulled-book detail card).
+#[allow(clippy::too_many_arguments)]
 fn draw_overlay_static(
     ctx: &Context,
     state: &mut OverlayState,
     controller: &WorkspaceController,
+    reader: &mut ReaderHud,
+    database: &mut Database,
+    device_id: &str,
     actions: &mut Vec<OverlayAction>,
     workspace_actions: &mut Vec<WorkspaceAction>,
 ) {
+    if controller.scene.state() == SceneState::ReadingL3 {
+        reader.draw(ctx, database, device_id);
+        return;
+    }
     let frame = Frame::window(&ctx.style())
         .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 224))
         .stroke(Stroke::new(

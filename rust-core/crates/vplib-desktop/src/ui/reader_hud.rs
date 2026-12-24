@@ -1,0 +1,2371 @@
+//! L3 desktop reading HUD (T43).
+//!
+//! Drives the `vplib-reader` paginator and adaptive single/dual-page layout
+//! from the `egui` overlay while every annotation stays anchored to
+//! `(chapter_index, start_char_offset, end_char_offset)`.
+//!
+//! * Page turning: arrow keys, `Space`, `PageUp`/`PageDown` and mouse wheel.
+//! * Text selection: left-button press + drag through `SelectionController`,
+//!   opening the floating toolbar (copy / highlight / wavy underline / note /
+//!   bookmark).
+//! * Persistence: annotations are upserted into SQLite `notes` with the
+//!   Android-compatible `style_type` values `HIGHLIGHT`, `UNDERLINE`, `NOTE`
+//!   and bookmarks into `bookmarks`; both append `sync_log` entries. Exiting
+//!   L3 persists progress/status through `WorkspaceController`, refreshing the
+//!   catalog, shelf deck and pinned "常用书架" ordering.
+//! * Reflow: switching single/dual-page mode or font size re-paginates through
+//!   `AdaptiveSpreadLayout` and re-resolves every annotation from its character
+//!   offsets, so highlight/wavy-underline geometry stays aligned with glyphs.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Pos2, Stroke, Vec2};
+use thiserror::Error;
+
+use vplib_reader::{
+    build_page_plan, compose_spread_plan, expand_wavy_stroke, load_epub, load_txt,
+    AdaptiveSpreadLayout, GlyphHitBoxIndex, HighlightRange, PageContent, PageLayout,
+    PageRenderPlan, PageSpreadMode, Paginator, PaginatorBook, ReaderChrome,
+    ReaderTextSelection, ReaderTheme, ReadingAnchor, Rect, RgbaColor, SelectionController,
+    SelectionHandle, SelectionRange, SelectionState, SelectionVisual, SpreadSide, SpreadViewport,
+    WavyUnderlineRange, spread_pair_for_page,
+};
+
+use crate::db::{BookmarkEntity, Database, DbError, NoteEntity};
+use crate::importer::{managed_book_path, EbookFormat};
+
+/// Android-compatible `notes.style_type` values.
+pub const NOTE_STYLE_HIGHLIGHT: &str = "HIGHLIGHT";
+pub const NOTE_STYLE_UNDERLINE: &str = "UNDERLINE";
+pub const NOTE_STYLE_NOTE: &str = "NOTE";
+
+/// Default reading font size (sp).
+pub const DEFAULT_READER_FONT_SIZE: f32 = 18.0;
+const MIN_READER_FONT_SIZE: f32 = 10.0;
+const MAX_READER_FONT_SIZE: f32 = 48.0;
+
+/// Errors surfaced while opening a book or persisting annotations.
+#[derive(Debug, Error)]
+pub enum ReaderError {
+    #[error("数据库错误：{0}")]
+    Database(#[from] DbError),
+    #[error("文件读写错误：{0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Message(String),
+}
+
+/// Snapshot used when leaving L3 to persist the reading position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReaderSessionSummary {
+    pub book_id: i64,
+    pub chapter_index: usize,
+    pub char_offset: u64,
+    pub progress: f64,
+}
+
+#[derive(Debug)]
+struct ActiveSelection {
+    side: SpreadSide,
+    chapter_index: usize,
+    page_index: usize,
+    controller: SelectionController,
+}
+
+#[derive(Debug, Clone)]
+struct NoteEditor {
+    selection: ReaderTextSelection,
+    draft: String,
+}
+
+struct ReaderSession {
+    book_id: i64,
+    title: String,
+    book: Arc<PaginatorBook>,
+    paginator: Paginator,
+    layout: AdaptiveSpreadLayout,
+    theme: ReaderTheme,
+    notes: Vec<NoteEntity>,
+    bookmarks: Vec<BookmarkEntity>,
+    selection: Option<ActiveSelection>,
+    editing_note: Option<NoteEditor>,
+    notice: Option<String>,
+}
+
+impl ReaderSession {
+    fn chapter_pages(&self, chapter_index: usize) -> Option<Arc<Vec<PageLayout>>> {
+        self.paginator
+            .pages_for_chapter(chapter_index)
+            .or_else(|| self.paginator.wait_for_chapter(chapter_index))
+    }
+
+    fn current_chapter(&self) -> usize {
+        self.paginator.current_anchor().chapter_index
+    }
+
+    fn current_page_index(&self) -> usize {
+        self.paginator.current_page_index().unwrap_or(0)
+    }
+
+    fn visible_pages(&self) -> Vec<(SpreadSide, PageLayout)> {
+        let chapter = self.current_chapter();
+        let Some(pages) = self.chapter_pages(chapter) else {
+            return Vec::new();
+        };
+        if self.layout.is_dual() {
+            let (left, right) = spread_pair_for_page(self.current_page_index());
+            let mut visible = Vec::new();
+            if let Some(page) = pages.get(left) {
+                visible.push((SpreadSide::Left, page.clone()));
+            }
+            if let Some(page) = pages.get(right) {
+                visible.push((SpreadSide::Right, page.clone()));
+            }
+            visible
+        } else {
+            pages
+                .get(self.current_page_index())
+                .map(|page| vec![(SpreadSide::Left, page.clone())])
+                .unwrap_or_default()
+        }
+    }
+
+    fn page_progress(
+        &self,
+        chapter_index: usize,
+        page_index: usize,
+        chapter_page_count: usize,
+    ) -> f64 {
+        let chapter_count = self.book.chapter_count().max(1);
+        let within = if chapter_page_count == 0 {
+            0.0
+        } else {
+            ((page_index + 1).min(chapter_page_count) as f64) / (chapter_page_count as f64)
+        };
+        (((chapter_index as f64) + within) / (chapter_count as f64)).clamp(0.0, 1.0)
+    }
+
+    fn current_progress(&self) -> f64 {
+        let chapter = self.current_chapter();
+        let Some(pages) = self.paginator.pages_for_chapter(chapter) else {
+            return 0.0;
+        };
+        let page_count = pages.len();
+        if page_count == 0 {
+            return 0.0;
+        }
+        let anchor_page = self.current_page_index();
+        let progress_page = if self.layout.is_dual() {
+            let (left, right) = spread_pair_for_page(anchor_page);
+            if right < page_count { right } else { left.min(page_count - 1) }
+        } else {
+            anchor_page.min(page_count - 1)
+        };
+        self.page_progress(chapter, progress_page, page_count)
+    }
+
+    fn page_content(
+        &self,
+        chapter_index: usize,
+        page: &PageLayout,
+        chapter_page_count: usize,
+    ) -> PageContent {
+        let chapter_title = self
+            .book
+            .chapters
+            .get(chapter_index)
+            .map(|chapter| chapter.title.as_str())
+            .unwrap_or("正文");
+        let progress = self.page_progress(chapter_index, page.page_index, chapter_page_count);
+        let header = format!("{} · {}", self.title, chapter_title);
+        let footer = format!(
+            "第 {} / {} 页 · {:.0}%",
+            page.page_index + 1,
+            chapter_page_count.max(1),
+            progress * 100.0
+        );
+        let chrome = ReaderChrome::new(header, footer).with_progress(progress as f32);
+        let mut content = PageContent::new(page.clone()).with_chrome(chrome);
+        for note in &self.notes {
+            if note.is_deleted || note.book_id != self.book_id {
+                continue;
+            }
+            if note.chapter_index != chapter_index as i32 {
+                continue;
+            }
+            let start = note.start_char_offset.max(0) as u64;
+            let end = note.end_char_offset.max(0) as u64;
+            if end <= start {
+                continue;
+            }
+            match note.style_type.to_ascii_uppercase().as_str() {
+                "HIGHLIGHT" => content.add_highlight(HighlightRange::new(start, end)),
+                "UNDERLINE" | "WAVY" | "WAVY_UNDERLINE" => {
+                    content.add_underline(WavyUnderlineRange::new(start, end));
+                }
+                "NOTE" => content.add_highlight(
+                    HighlightRange::new(start, end)
+                        .with_color(self.theme.accent.with_alpha(0x38)),
+                ),
+                _ => {}
+            }
+        }
+        content
+    }
+
+    fn is_bookmarked_at(&self, chapter_index: usize, char_offset: u64) -> bool {
+        let chapter_i32 = chapter_index.min(i32::MAX as usize) as i32;
+        let offset_i32 = char_offset.min(i32::MAX as u64) as i32;
+        self.bookmarks.iter().any(|bookmark| {
+            !bookmark.is_deleted
+                && bookmark.book_id == self.book_id
+                && bookmark.chapter_index == chapter_i32
+                && bookmark.char_offset == offset_i32
+        })
+    }
+}
+
+/// Owned desktop L3 reader HUD state.
+pub struct ReaderHud {
+    viewport: [f32; 2],
+    session: Option<ReaderSession>,
+    last_open_book_id: Option<i64>,
+    error: Option<String>,
+    status: Option<String>,
+    exit_requested: bool,
+    ui_regions: Vec<[f32; 4]>,
+}
+
+impl Default for ReaderHud {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReaderHud {
+    pub fn new() -> Self {
+        Self {
+            viewport: [1360.0, 910.0],
+            session: None,
+            last_open_book_id: None,
+            error: None,
+            status: None,
+            exit_requested: false,
+            ui_regions: Vec::new(),
+        }
+    }
+
+    /// Current logical viewport used for pagination and hit testing.
+    pub fn viewport(&self) -> [f32; 2] {
+        self.viewport
+    }
+
+    /// Updates the logical viewport and reflows an active session. In dual
+    /// page mode the layout is half the viewport width; crossing the `1.25`
+    /// aspect threshold toggles single/dual mode automatically.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        let width = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            1.0
+        };
+        let height = if height.is_finite() && height > 0.0 {
+            height
+        } else {
+            1.0
+        };
+        if self.viewport == [width, height] {
+            return;
+        }
+        self.viewport = [width, height];
+        if let Some(session) = self.session.as_mut() {
+            if let Some(reflow) = session.layout.resize(&session.paginator, width, height) {
+                session.selection = None;
+                if reflow.mode_changed {
+                    session.notice = Some(format!(
+                        "已切换为{}模式",
+                        spread_mode_label(reflow.mode)
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Active book id, if a reading session is open.
+    pub fn active_book_id(&self) -> Option<i64> {
+        self.session.as_ref().map(|session| session.book_id)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// True when the given book still needs an open attempt in L3.
+    pub fn needs_open(&self, book_id: i64) -> bool {
+        self.active_book_id() != Some(book_id) && self.last_open_book_id != Some(book_id)
+    }
+
+    /// Opens a book from the managed library directory and restores reading
+    /// position, notes and bookmarks.
+    pub fn open_book(
+        &mut self,
+        book_id: i64,
+        books_dir: &Path,
+        database: &Database,
+    ) -> Result<(), ReaderError> {
+        self.last_open_book_id = Some(book_id);
+        self.error = None;
+        self.status = None;
+        self.ui_regions.clear();
+        self.session = None;
+        match self.open_book_inner(book_id, books_dir, database) {
+            Ok(session) => {
+                self.session = Some(session);
+                Ok(())
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    fn open_book_inner(
+        &self,
+        book_id: i64,
+        books_dir: &Path,
+        database: &Database,
+    ) -> Result<ReaderSession, ReaderError> {
+        let book = database
+            .load_book(book_id)?
+            .ok_or_else(|| ReaderError::Message(format!("未找到图书 {book_id}")))?;
+        if book.is_deleted {
+            return Err(ReaderError::Message(format!("图书 {} 已删除", book.title)));
+        }
+        let (path, format) = find_managed_book(books_dir, &book.content_hash).ok_or_else(|| {
+            ReaderError::Message(format!(
+                "书库托管文件中未找到《{}》的正文（哈希 {}）",
+                book.title, book.content_hash
+            ))
+        })?;
+        let bytes = fs::read(&path)?;
+        let paginator_book = match format {
+            EbookFormat::Txt => {
+                let txt = load_txt(&bytes);
+                PaginatorBook::from_txt(&txt)
+            }
+            EbookFormat::Epub => {
+                let epub = load_epub(&bytes)
+                    .map_err(|error| ReaderError::Message(format!("EPUB 解析失败：{error}")))?;
+                PaginatorBook::from_epub(&epub)
+            }
+            EbookFormat::Pdf => {
+                return Err(ReaderError::Message(
+                    "PDF 阅读视图正在 WinRT 栅格化桥接中，暂不支持文本批注排版".to_owned(),
+                ));
+            }
+        };
+        if paginator_book.chapter_count() == 0 {
+            return Err(ReaderError::Message(format!(
+                "《{}》没有可排版的正文内容",
+                book.title
+            )));
+        }
+        let chapter_index = (book.chapter_index.max(0) as usize)
+            .min(paginator_book.chapter_count().saturating_sub(1));
+        let char_offset = book.char_offset.max(0) as u64;
+        let layout = AdaptiveSpreadLayout::new(
+            self.viewport[0],
+            self.viewport[1],
+            DEFAULT_READER_FONT_SIZE,
+        );
+        let book_arc = Arc::new(paginator_book);
+        let paginator = Paginator::open(
+            book_arc.clone(),
+            layout.layout_config().clone(),
+            ReadingAnchor::new(chapter_index, char_offset),
+        );
+        let notes: Vec<NoteEntity> = database
+            .load_notes()?
+            .into_iter()
+            .filter(|note| note.book_id == book_id && !note.is_deleted)
+            .collect();
+        let bookmarks: Vec<BookmarkEntity> = database
+            .load_bookmarks()?
+            .into_iter()
+            .filter(|bookmark| bookmark.book_id == book_id && !bookmark.is_deleted)
+            .collect();
+        Ok(ReaderSession {
+            book_id,
+            title: book.title,
+            book: book_arc,
+            paginator,
+            layout,
+            theme: ReaderTheme::parchment(),
+            notes,
+            bookmarks,
+            selection: None,
+            editing_note: None,
+            notice: None,
+        })
+    }
+
+    /// Drops the active session (called when leaving L3 or on fatal errors).
+    pub fn close_session(&mut self) {
+        self.session = None;
+        self.last_open_book_id = None;
+        self.error = None;
+        self.status = None;
+        self.exit_requested = false;
+        self.ui_regions.clear();
+    }
+
+    /// Summary of the current reading position for persistence on L3 exit.
+    pub fn session_summary(&self) -> Option<ReaderSessionSummary> {
+        let session = self.session.as_ref()?;
+        let anchor = session.paginator.current_anchor();
+        Some(ReaderSessionSummary {
+            book_id: session.book_id,
+            chapter_index: anchor.chapter_index,
+            char_offset: anchor.char_offset,
+            progress: session.current_progress(),
+        })
+    }
+
+    pub fn spread_viewport(&self) -> SpreadViewport {
+        SpreadViewport::for_viewport(self.viewport[0], self.viewport[1])
+    }
+
+    /// Current single/dual mode once a session is open.
+    pub fn mode(&self) -> Option<PageSpreadMode> {
+        self.session.as_ref().map(|session| session.layout.mode())
+    }
+
+    /// Per-page size used for layout and selection hit testing.
+    pub fn page_size(&self) -> [f32; 2] {
+        self.spread_viewport().page_size()
+    }
+
+    /// Current clickable font size.
+    pub fn font_size(&self) -> f32 {
+        self.session
+            .as_ref()
+            .map(|session| session.layout.font_size())
+            .unwrap_or(DEFAULT_READER_FONT_SIZE)
+    }
+
+    /// Visible `(side, page layout)` pairs in the current chapter.
+    pub fn visible_page_layouts(&self) -> Vec<(SpreadSide, PageLayout)> {
+        self.session
+            .as_ref()
+            .map(|session| session.visible_pages())
+            .unwrap_or_default()
+    }
+
+    /// Builds the complete render plan for the current page/spread including
+    /// all persisted highlights and wavy underlines resolved from offsets.
+    pub fn current_plan(&self) -> Option<PageRenderPlan> {
+        let session = self.session.as_ref()?;
+        let chapter = session.current_chapter();
+        let pages = session
+            .paginator
+            .pages_for_chapter(chapter)
+            .or_else(|| session.paginator.wait_for_chapter(chapter))?;
+        let count = pages.len();
+        if session.layout.is_dual() {
+            let (left, right) = spread_pair_for_page(session.current_page_index());
+            let left_content = pages
+                .get(left)
+                .map(|page| session.page_content(chapter, page, count));
+            let right_content = pages
+                .get(right)
+                .map(|page| session.page_content(chapter, page, count));
+            Some(compose_spread_plan(
+                left_content.as_ref(),
+                right_content.as_ref(),
+                &session.theme,
+                self.viewport,
+            ))
+        } else {
+            let page = pages.get(session.current_page_index())?;
+            let content = session.page_content(chapter, page, count);
+            Some(build_page_plan(&content, &session.theme, self.viewport))
+        }
+    }
+
+    /// Current chapter index of the active session.
+    pub fn current_chapter_index(&self) -> Option<usize> {
+        self.session
+            .as_ref()
+            .map(|session| session.current_chapter())
+    }
+
+    /// Current page index within the current chapter.
+    pub fn current_page_index(&self) -> Option<usize> {
+        self.session
+            .as_ref()
+            .map(|session| session.current_page_index())
+    }
+
+    /// Jumps to the page containing `(chapter_index, char_offset)`; used by
+    /// annotation/search navigation and reflow alignment tests.
+    pub fn go_to_anchor(&mut self, chapter_index: usize, char_offset: u64) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        if chapter_index >= session.book.chapter_count() {
+            return false;
+        }
+        session
+            .paginator
+            .set_reading_anchor(ReadingAnchor::new(chapter_index, char_offset));
+        session.selection = None;
+        true
+    }
+
+    /// Moves to the next page (single) or next spread pair (dual). Returns
+    /// true when the visible page changed.
+    pub fn next_page(&mut self) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        if session.editing_note.is_some() {
+            return false;
+        }
+        let chapter = session.current_chapter();
+        let Some(pages) = session.chapter_pages(chapter) else {
+            return false;
+        };
+        let page_count = pages.len();
+        let current = session.current_page_index();
+        let target = if session.layout.is_dual() {
+            let left = current - (current % 2);
+            left.saturating_add(2)
+        } else {
+            current.saturating_add(1)
+        };
+        let moved = if target < page_count {
+            session.paginator.go_to_page(chapter, target).is_some()
+        } else if chapter + 1 < session.book.chapter_count() {
+            let next_chapter = chapter + 1;
+            let next_pages = session.paginator.wait_for_chapter(next_chapter);
+            if next_pages.is_some_and(|pages| !pages.is_empty()) {
+                session.paginator.go_to_page(next_chapter, 0).is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if moved {
+            session.selection = None;
+            session.notice = None;
+        }
+        moved
+    }
+
+    /// Moves to the previous page (single) or previous spread pair (dual).
+    pub fn prev_page(&mut self) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        if session.editing_note.is_some() {
+            return false;
+        }
+        let chapter = session.current_chapter();
+        if session.chapter_pages(chapter).is_none() {
+            return false;
+        }
+        let current = session.current_page_index();
+        let moved = if session.layout.is_dual() {
+            let left = current - (current % 2);
+            if left >= 2 {
+                session.paginator.go_to_page(chapter, left - 2).is_some()
+            } else if chapter > 0 {
+                let prev_chapter = chapter - 1;
+                let Some(prev_pages) = session.paginator.wait_for_chapter(prev_chapter) else {
+                    return false;
+                };
+                let Some(last) = prev_pages.len().checked_sub(1) else {
+                    return false;
+                };
+                session.paginator.go_to_page(prev_chapter, last).is_some()
+            } else {
+                false
+            }
+        } else if current > 0 {
+            session.paginator.go_to_page(chapter, current - 1).is_some()
+        } else if chapter > 0 {
+            let prev_chapter = chapter - 1;
+            let Some(prev_pages) = session.paginator.wait_for_chapter(prev_chapter) else {
+                return false;
+            };
+            let Some(last) = prev_pages.len().checked_sub(1) else {
+                return false;
+            };
+            session.paginator.go_to_page(prev_chapter, last).is_some()
+        } else {
+            false
+        };
+        if moved {
+            session.selection = None;
+            session.notice = None;
+        }
+        moved
+    }
+
+    /// Changes the font size and reflows preserving the current anchor.
+    pub fn set_font_size(&mut self, font_size: f32) {
+        let clamped = if font_size.is_finite() {
+            font_size.clamp(MIN_READER_FONT_SIZE, MAX_READER_FONT_SIZE)
+        } else {
+            DEFAULT_READER_FONT_SIZE
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if (session.layout.font_size() - clamped).abs() <= 0.01 {
+            return;
+        }
+        if session
+            .layout
+            .set_font_size(&session.paginator, clamped)
+            .is_some()
+        {
+            session.selection = None;
+            session.notice = Some(format!("字号 {:.0}", clamped));
+        }
+    }
+
+    pub fn adjust_font_size(&mut self, delta: f32) {
+        let current = self.font_size();
+        self.set_font_size(current + delta);
+    }
+
+    /// Current selection volume as a text-selection payload (if any).
+    pub fn selected_text_selection(&self) -> Option<ReaderTextSelection> {
+        let session = self.session.as_ref()?;
+        let selection = session.selection.as_ref()?;
+        selection.controller.to_text_selection()
+    }
+
+    /// True while the floating selection toolbar should be visible.
+    pub fn selection_toolbar_visible(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|session| session.selection.as_ref())
+            .is_some_and(|selection| selection.controller.visual().menu_visible)
+    }
+
+    pub fn is_editing_note(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.editing_note.is_some())
+    }
+
+    /// Programmatically selects a chapter character range on a visible page
+    /// and opens the floating toolbar (used by tests and accessibility paths).
+    pub fn select_range(&mut self, side: SpreadSide, range: SelectionRange) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        let page_size = self.spread_viewport().page_size();
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let visible = session.visible_pages();
+        let Some((side, page)) = visible
+            .into_iter()
+            .find(|(visible_side, _)| *visible_side == side)
+        else {
+            return false;
+        };
+        let index = GlyphHitBoxIndex::from_page_layout(&page, page_size);
+        let mut controller = SelectionController::new(index);
+        controller.select_range(range);
+        controller.open_menu();
+        if controller.state() == SelectionState::Idle {
+            return false;
+        }
+        session.selection = Some(ActiveSelection {
+            side,
+            chapter_index: session.current_chapter(),
+            page_index: page.page_index,
+            controller,
+        });
+        true
+    }
+
+    /// Dismisses the active selection tool bar/range; returns true when a
+    /// selection was present.
+    pub fn dismiss_selection(&mut self) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        session.selection.take().is_some()
+    }
+
+    fn point_in_page(&self, selection_side: SpreadSide, x: f32, y: f32) -> [f32; 2] {
+        let spread = self.spread_viewport();
+        let rect = if spread.mode.is_dual() {
+            spread
+                .side_rect(selection_side)
+                .unwrap_or(spread.single_page_rect)
+        } else {
+            spread.single_page_rect
+        };
+        [x - rect.x, y - rect.y]
+    }
+
+    /// Left mouse button pressed in L3 (logical viewport coordinates). Starts
+    /// word selection/drag-selection on the page under the pointer.
+    pub fn pointer_down(&mut self, x: f32, y: f32) {
+        let spread = self.spread_viewport();
+        let side = if spread.mode.is_dual() {
+            match spread.side_at_x(x) {
+                Some(side) => side,
+                None => {
+                    if let Some(session) = self.session.as_mut() {
+                        session.selection = None;
+                    }
+                    return;
+                }
+            }
+        } else {
+            SpreadSide::Left
+        };
+        let rect = if spread.mode.is_dual() {
+            spread.side_rect(side).unwrap_or(spread.single_page_rect)
+        } else {
+            spread.single_page_rect
+        };
+        let local_x = x - rect.x;
+        let local_y = y - rect.y;
+        let page_size = spread.page_size();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.editing_note.is_some() {
+            return;
+        }
+        let chapter = session.current_chapter();
+        let current = session.current_page_index();
+        let page_index = if spread.mode.is_dual() {
+            let (left, right) = spread_pair_for_page(current);
+            match side {
+                SpreadSide::Left => left,
+                SpreadSide::Right => right,
+            }
+        } else {
+            current
+        };
+        let Some(pages) = session.chapter_pages(chapter) else {
+            session.selection = None;
+            return;
+        };
+        let Some(page) = pages.get(page_index).cloned() else {
+            session.selection = None;
+            return;
+        };
+        let reuse = session.selection.as_ref().is_some_and(|selection| {
+            selection.side == side
+                && selection.chapter_index == chapter
+                && selection.page_index == page_index
+        });
+        if reuse {
+            let mut remove = false;
+            if let Some(selection) = session.selection.as_mut() {
+                let state = selection.controller.on_touch_down(local_x, local_y);
+                if state != SelectionState::DraggingHandle {
+                    let state = selection.controller.on_long_press(local_x, local_y);
+                    if state == SelectionState::Idle || selection.controller.range().is_none() {
+                        remove = true;
+                    }
+                }
+            }
+            if remove {
+                session.selection = None;
+            }
+            return;
+        }
+        session.selection = None;
+        let index = GlyphHitBoxIndex::from_page_layout(&page, page_size);
+        let mut controller = SelectionController::new(index);
+        let state = controller.on_long_press(local_x, local_y);
+        if state != SelectionState::Idle && controller.range().is_some() {
+            session.selection = Some(ActiveSelection {
+                side,
+                chapter_index: chapter,
+                page_index,
+                controller,
+            });
+        }
+    }
+
+    /// Left mouse button held and dragged in L3.
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.editing_note.is_some())
+        {
+            return;
+        }
+        let Some(side) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.selection.as_ref().map(|selection| selection.side))
+        else {
+            return;
+        };
+        let [local_x, local_y] = self.point_in_page(side, x, y);
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let mut remove = false;
+        if let Some(selection) = session.selection.as_mut() {
+            let state = selection.controller.on_touch_move(local_x, local_y);
+            if state == SelectionState::Idle || selection.controller.range().is_none() {
+                remove = true;
+            }
+        }
+        if remove {
+            session.selection = None;
+        }
+    }
+
+    /// Left mouse button released in L3; a finished drag opens the toolbar.
+    pub fn pointer_up(&mut self, x: f32, y: f32) {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.editing_note.is_some())
+        {
+            return;
+        }
+        let Some(side) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.selection.as_ref().map(|selection| selection.side))
+        else {
+            return;
+        };
+        let [local_x, local_y] = self.point_in_page(side, x, y);
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let mut remove = false;
+        if let Some(selection) = session.selection.as_mut() {
+            let state = selection.controller.on_touch_up(local_x, local_y);
+            if state == SelectionState::Idle || selection.controller.range().is_none() {
+                remove = true;
+            }
+        }
+        if remove {
+            session.selection = None;
+        }
+    }
+
+    /// Persists the active selection as an annotation using the Android
+    /// `style_type` contract (`HIGHLIGHT`, `UNDERLINE`, `NOTE`). Existing rows
+    /// with the same `(chapter, start, end)` anchor are updated in place so the
+    /// unique key tuple stays stable across edits and sync.
+    pub fn apply_selection_annotation(
+        &mut self,
+        style_type: &str,
+        note_text: &str,
+        database: &mut Database,
+        device_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<NoteEntity>, ReaderError> {
+        let Some(selection) = self.selected_text_selection() else {
+            return Ok(None);
+        };
+        let note = self.save_selection_note(
+            &selection, style_type, note_text, database, device_id, now_ms,
+        )?;
+        if let Some(session) = self.session.as_mut() {
+            session.selection = None;
+        }
+        Ok(Some(note))
+    }
+
+    fn save_selection_note(
+        &mut self,
+        selection: &ReaderTextSelection,
+        style_type: &str,
+        note_text: &str,
+        database: &mut Database,
+        device_id: &str,
+        now_ms: i64,
+    ) -> Result<NoteEntity, ReaderError> {
+        let style = normalize_style_type(style_type);
+        let Some(session) = self.session.as_ref() else {
+            return Err(ReaderError::Message("没有打开的阅读会话".to_owned()));
+        };
+        let book_id = session.book_id;
+        let chapter_index = selection.chapter_index.min(i32::MAX as u32) as i32;
+        let start_char_offset = selection.start_char_offset.min(i32::MAX as u32) as i32;
+        let end_char_offset = selection.end_char_offset.min(i32::MAX as u32) as i32;
+        let existing = session
+            .notes
+            .iter()
+            .find(|note| {
+                !note.is_deleted
+                    && note.book_id == book_id
+                    && note.chapter_index == chapter_index
+                    && note.start_char_offset == start_char_offset
+                    && note.end_char_offset == end_char_offset
+            })
+            .cloned();
+        let (note_id, created_at, sync_version) = match existing {
+            Some(note) => (
+                note.note_id,
+                note.created_at.max(0),
+                note.sync_version.saturating_add(1),
+            ),
+            None => (
+                deterministic_id(
+                    "note",
+                    &format!(
+                        "{book_id}:{chapter_index}:{start_char_offset}:{end_char_offset}"
+                    ),
+                ),
+                now_ms,
+                1,
+            ),
+        };
+        let note = NoteEntity {
+            note_id,
+            book_id,
+            chapter_index,
+            start_char_offset,
+            end_char_offset,
+            style_type: style.to_owned(),
+            selected_text: selection.selected_text.clone(),
+            note_text: note_text.to_owned(),
+            created_at,
+            updated_at: now_ms,
+            is_deleted: false,
+            deleted_at: None,
+            sync_version,
+        };
+        database.upsert_note(&note, device_id, now_ms)?;
+        if let Some(session) = self.session.as_mut() {
+            session.notes.retain(|item| item.note_id != note.note_id);
+            session.notes.push(note.clone());
+            session.notice = Some(match style {
+                NOTE_STYLE_HIGHLIGHT => "已保存荧光划线批注".to_owned(),
+                NOTE_STYLE_UNDERLINE => "已保存波浪线批注".to_owned(),
+                _ => "已保存想法批注".to_owned(),
+            });
+        }
+        Ok(note)
+    }
+
+    /// Opens the "写想法" editor for the active selection.
+    pub fn open_note_editor(&mut self) {
+        let Some(selection) = self.selected_text_selection() else {
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let chapter_index = selection.chapter_index.min(i32::MAX as u32) as i32;
+        let start = selection.start_char_offset.min(i32::MAX as u32) as i32;
+        let end = selection.end_char_offset.min(i32::MAX as u32) as i32;
+        let draft = session
+            .notes
+            .iter()
+            .find(|note| {
+                !note.is_deleted
+                    && note.book_id == session.book_id
+                    && note.chapter_index == chapter_index
+                    && note.start_char_offset == start
+                    && note.end_char_offset == end
+                    && note.style_type.eq_ignore_ascii_case(NOTE_STYLE_NOTE)
+            })
+            .map(|note| note.note_text.clone())
+            .unwrap_or_default();
+        session.editing_note = Some(NoteEditor { selection, draft });
+    }
+
+    /// Saves the note editor draft and closes the editor.
+    pub fn commit_note_editor(
+        &mut self,
+        database: &mut Database,
+        device_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<NoteEntity>, ReaderError> {
+        let Some(editor) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.editing_note.clone())
+        else {
+            return Ok(None);
+        };
+        let draft = editor.draft.trim().to_owned();
+        let result = self.save_selection_note(
+            &editor.selection,
+            NOTE_STYLE_NOTE,
+            &draft,
+            database,
+            device_id,
+            now_ms,
+        );
+        if let Some(session) = self.session.as_mut() {
+            session.editing_note = None;
+            session.selection = None;
+        }
+        result.map(Some)
+    }
+
+    /// Cancels the note editor without writing anything.
+    pub fn cancel_note_editor(&mut self) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        session.editing_note.take().is_some()
+    }
+
+    /// Toggles a bookmark at the current page's first character offset.
+    /// Returns true when the bookmark is now present.
+    pub fn toggle_bookmark(
+        &mut self,
+        database: &mut Database,
+        device_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, ReaderError> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(false);
+        };
+        let chapter = session.current_chapter();
+        let anchor = session.paginator.current_anchor();
+        let chapter_i32 = chapter.min(i32::MAX as usize) as i32;
+        let offset_i32 = anchor.char_offset.min(i32::MAX as u64) as i32;
+        let existing = session
+            .bookmarks
+            .iter()
+            .find(|bookmark| {
+                !bookmark.is_deleted
+                    && bookmark.book_id == session.book_id
+                    && bookmark.chapter_index == chapter_i32
+                    && bookmark.char_offset == offset_i32
+            })
+            .cloned();
+        if let Some(bookmark) = existing {
+            database.soft_delete_bookmark(&bookmark.bookmark_id, device_id, now_ms)?;
+            session
+                .bookmarks
+                .retain(|item| item.bookmark_id != bookmark.bookmark_id);
+            session.notice = Some("已取消书签".to_owned());
+            return Ok(false);
+        }
+        let bookmark_id = deterministic_id(
+            "bookmark",
+            &format!("{}:{chapter_i32}:{offset_i32}", session.book_id),
+        );
+        let excerpt = session
+            .paginator
+            .current_page()
+            .map(|page| page.text())
+            .unwrap_or_default();
+        let excerpt: String = excerpt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(72)
+            .collect();
+        let bookmark = BookmarkEntity {
+            bookmark_id,
+            book_id: session.book_id,
+            chapter_index: chapter_i32,
+            char_offset: offset_i32,
+            excerpt,
+            created_at: now_ms,
+            updated_at: now_ms,
+            is_deleted: false,
+            deleted_at: None,
+            sync_version: 1,
+        };
+        database.upsert_bookmark(&bookmark, device_id, now_ms)?;
+        session.bookmarks.retain(|item| item.bookmark_id != bookmark.bookmark_id);
+        session.bookmarks.push(bookmark);
+        session.notice = Some("已添加书签".to_owned());
+        Ok(true)
+    }
+
+    /// True when the current anchor already has an active bookmark.
+    pub fn is_current_bookmarked(&self) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        session.is_bookmarked_at(
+            session.current_chapter(),
+            session.paginator.current_anchor().char_offset,
+        )
+    }
+
+    /// True when a viewport point is inside an egui toolbar/editor region
+    /// painted on the previous frame.
+    pub fn pointer_over_ui(&self, x: f32, y: f32) -> bool {
+        self.ui_regions.iter().any(|region| {
+            x >= region[0] && x <= region[2] && y >= region[1] && y <= region[3]
+        })
+    }
+
+    /// True while the reader owns keyboard focus (no note editor open).
+    pub fn paging_keys_enabled(&self) -> bool {
+        self.session.is_some() && !self.is_editing_note()
+    }
+
+    /// Consumes a "返回 L2" click emitted by the HUD toolbar.
+    pub fn take_exit_requested(&mut self) -> bool {
+        std::mem::take(&mut self.exit_requested)
+    }
+
+    /// Handles one scroll delta in L3: positive scrolls back, negative forward.
+    pub fn handle_wheel_delta(&mut self, delta_y: f32) -> bool {
+        if !delta_y.is_finite() || delta_y == 0.0 || self.is_editing_note() {
+            return false;
+        }
+        if delta_y > 0.0 {
+            self.prev_page()
+        } else {
+            self.next_page()
+        }
+    }
+
+    fn set_status_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.status = Some(message.clone());
+        if let Some(session) = self.session.as_mut() {
+            session.notice = Some(message);
+        }
+    }
+}
+
+fn spread_mode_label(mode: PageSpreadMode) -> &'static str {
+    match mode {
+        PageSpreadMode::Single => "单页",
+        PageSpreadMode::Dual => "双页",
+    }
+}
+
+fn normalize_style_type(style_type: &str) -> &'static str {
+    match style_type.trim().to_ascii_uppercase().as_str() {
+        "UNDERLINE" | "WAVY" | "WAVY_UNDERLINE" => NOTE_STYLE_UNDERLINE,
+        "NOTE" => NOTE_STYLE_NOTE,
+        _ => NOTE_STYLE_HIGHLIGHT,
+    }
+}
+
+fn deterministic_id(prefix: &str, seed: &str) -> String {
+    let hash = blake3::hash(seed.as_bytes());
+    let hex = hash.to_hex();
+    format!("{prefix}-{}", &hex[..32])
+}
+
+fn find_managed_book(books_dir: &Path, content_hash: &str) -> Option<(PathBuf, EbookFormat)> {
+    if content_hash.trim().is_empty() {
+        return None;
+    }
+    for format in [EbookFormat::Txt, EbookFormat::Epub, EbookFormat::Pdf] {
+        let path = managed_book_path(books_dir, content_hash, format);
+        if path.is_file() {
+            return Some((path, format));
+        }
+    }
+    None
+}
+
+fn egui_color(color: RgbaColor) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a)
+}
+
+fn rect_from_reader(rect: &Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        Pos2::new(rect.x, rect.y),
+        Vec2::new(rect.width.max(0.0), rect.height.max(0.0)),
+    )
+}
+
+fn region_from_egui(rect: egui::Rect) -> [f32; 4] {
+    [rect.min.x, rect.min.y, rect.max.x, rect.max.y]
+}
+
+#[derive(Debug, Clone)]
+struct SelectionOverlay {
+    highlight_rects: Vec<Rect>,
+    handles: Option<[SelectionHandle; 2]>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionToolbarRequest {
+    selected_text: String,
+    menu_anchor: Option<[f32; 2]>,
+    menu_visible: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ReaderToolbarAction {
+    PrevPage,
+    NextPage,
+    FontDown,
+    FontUp,
+    ToggleBookmark,
+    Exit,
+}
+
+#[derive(Debug, Clone)]
+enum SelectionToolbarAction {
+    Copy(String),
+    Highlight,
+    Underline,
+    WriteNote,
+    ToggleBookmark,
+}
+
+#[derive(Debug, Clone)]
+struct ReaderFrameSnapshot {
+    viewport: [f32; 2],
+    plan: Option<PageRenderPlan>,
+    selection: Option<SelectionOverlay>,
+    selection_request: Option<SelectionToolbarRequest>,
+    title: String,
+    page_label: String,
+    mode_label: &'static str,
+    font_size: f32,
+    bookmarked: bool,
+    has_session: bool,
+    error: Option<String>,
+    status: Option<String>,
+}
+
+impl ReaderHud {
+    fn capture_frame(&self, spread: &SpreadViewport) -> ReaderFrameSnapshot {
+        let plan = self.current_plan();
+        let mode = spread.mode;
+        let mut snapshot = ReaderFrameSnapshot {
+            viewport: self.viewport,
+            plan,
+            selection: None,
+            selection_request: None,
+            title: String::new(),
+            page_label: String::new(),
+            mode_label: spread_mode_label(mode),
+            font_size: DEFAULT_READER_FONT_SIZE,
+            bookmarked: false,
+            has_session: false,
+            error: self.error.clone(),
+            status: self.status.clone(),
+        };
+        let Some(session) = self.session.as_ref() else {
+            return snapshot;
+        };
+        snapshot.has_session = true;
+        snapshot.title = session.title.clone();
+        snapshot.font_size = session.layout.font_size();
+        snapshot.mode_label = spread_mode_label(session.layout.mode());
+        snapshot.bookmarked = session.is_bookmarked_at(
+            session.current_chapter(),
+            session.paginator.current_anchor().char_offset,
+        );
+        snapshot.status = session.notice.clone().or_else(|| self.status.clone());
+        let chapter = session.current_chapter();
+        let page_count = session
+            .paginator
+            .pages_for_chapter(chapter)
+            .map(|pages| pages.len())
+            .unwrap_or(0);
+        let chapter_title = session
+            .book
+            .chapters
+            .get(chapter)
+            .map(|chapter| chapter.title.as_str())
+            .unwrap_or("正文");
+        snapshot.page_label = format!(
+            "{} · 第 {}/{} 页",
+            chapter_title,
+            session.current_page_index() + 1,
+            page_count.max(1)
+        );
+        if let Some(selection) = session.selection.as_ref() {
+            let visual = selection.controller.visual();
+            if visual.range.is_some() {
+                let dx = if spread.mode.is_dual() {
+                    spread
+                        .side_rect(selection.side)
+                        .map(|rect| rect.x)
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let SelectionVisual {
+                    highlight_rects,
+                    handles,
+                    menu_anchor,
+                    menu_visible,
+                    ..
+                } = visual;
+                let mut highlight_rects = highlight_rects;
+                if dx != 0.0 {
+                    for rect in &mut highlight_rects {
+                        rect.x += dx;
+                    }
+                }
+                let handles = handles.map(|[mut start, mut end]| {
+                    if dx != 0.0 {
+                        start.anchor[0] += dx;
+                        start.center[0] += dx;
+                        end.anchor[0] += dx;
+                        end.center[0] += dx;
+                    }
+                    [start, end]
+                });
+                let menu_anchor = menu_anchor.map(|anchor| [anchor[0] + dx, anchor[1]]);
+                let selected_text = selection
+                    .controller
+                    .to_text_selection()
+                    .map(|selection| selection.selected_text);
+                if let Some(selected_text) = selected_text {
+                    if session.editing_note.is_none() {
+                        snapshot.selection_request = Some(SelectionToolbarRequest {
+                            selected_text,
+                            menu_anchor,
+                            menu_visible,
+                        });
+                    }
+                }
+                snapshot.selection = Some(SelectionOverlay {
+                    highlight_rects,
+                    handles,
+                });
+            }
+        }
+        snapshot
+    }
+
+    /// Draws the complete L3 reading view (paper pages, annotations, selection
+    /// overlay, top toolbar, floating selection toolbar and note editor).
+    /// UI clicks are applied immediately against `database`.
+    pub fn draw(&mut self, ctx: &Context, database: &mut Database, device_id: &str) {
+        self.ui_regions.clear();
+        let spread = self.spread_viewport();
+        let snapshot = self.capture_frame(&spread);
+        let viewport = snapshot.viewport;
+        let viewport_size = Vec2::new(viewport[0].max(1.0), viewport[1].max(1.0));
+
+        egui::Area::new(Id::new("conilibrary_reader_canvas"))
+            .fixed_pos(Pos2::ZERO)
+            .order(egui::Order::Background)
+            .show(ctx, |ui| {
+                let (_, painter) = ui.allocate_painter(viewport_size, egui::Sense::hover());
+                painter.rect_filled(
+                    egui::Rect::from_min_size(Pos2::ZERO, viewport_size),
+                    0.0,
+                    Color32::from_rgb(20, 14, 10),
+                );
+                if let Some(plan) = snapshot.plan.as_ref() {
+                    paint_page_plan(&painter, plan);
+                }
+                if let Some(selection) = snapshot.selection.as_ref() {
+                    paint_selection_overlay(&painter, selection);
+                }
+                if !snapshot.has_session {
+                    let message = snapshot
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "正在准备阅读视图…".to_owned());
+                    painter.text(
+                        Pos2::new(viewport[0] * 0.5, viewport[1] * 0.5),
+                        Align2::CENTER_CENTER,
+                        message,
+                        FontId::new(18.0, FontFamily::Proportional),
+                        Color32::from_rgb(230, 220, 200),
+                    );
+                }
+            });
+
+        // Top reader toolbar.
+        let mut toolbar_actions: Vec<ReaderToolbarAction> = Vec::new();
+        let button_fill = Color32::from_rgba_unmultiplied(70, 48, 30, 210);
+        let toolbar_response = egui::Area::new(Id::new("conilibrary_reader_toolbar"))
+            .anchor(Align2::CENTER_TOP, [0.0, 10.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::window(&ctx.style())
+                    .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 232))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(210, 165, 110, 110),
+                    ))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .corner_radius(10.0);
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if snapshot.has_session {
+                            ui.label(
+                                egui::RichText::new(&snapshot.title)
+                                    .strong()
+                                    .color(Color32::from_rgb(236, 222, 194)),
+                            );
+                            ui.label(
+                                egui::RichText::new(&snapshot.page_label)
+                                    .color(Color32::from_rgb(196, 178, 150)),
+                            );
+                            ui.separator();
+                            if ui
+                                .add(egui::Button::new("上一页").fill(button_fill))
+                                .clicked()
+                            {
+                                toolbar_actions.push(ReaderToolbarAction::PrevPage);
+                            }
+                            if ui
+                                .add(egui::Button::new("下一页").fill(button_fill))
+                                .clicked()
+                            {
+                                toolbar_actions.push(ReaderToolbarAction::NextPage);
+                            }
+                            ui.separator();
+                            ui.label(format!("排版：{}", snapshot.mode_label));
+                            if ui.add(egui::Button::new("A-").fill(button_fill)).clicked() {
+                                toolbar_actions.push(ReaderToolbarAction::FontDown);
+                            }
+                            ui.label(format!("{:.0} 号", snapshot.font_size));
+                            if ui.add(egui::Button::new("A+").fill(button_fill)).clicked() {
+                                toolbar_actions.push(ReaderToolbarAction::FontUp);
+                            }
+                            ui.separator();
+                            let bookmark_label = if snapshot.bookmarked {
+                                "★ 书签 Ctrl+B"
+                            } else {
+                                "☆ 书签 Ctrl+B"
+                            };
+                            if ui
+                                .add(egui::Button::new(bookmark_label).fill(button_fill))
+                                .clicked()
+                            {
+                                toolbar_actions.push(ReaderToolbarAction::ToggleBookmark);
+                            }
+                        } else {
+                            ui.label("阅读视图");
+                        }
+                        ui.separator();
+                        if ui
+                            .add(egui::Button::new("返回 L2  Esc").fill(button_fill))
+                            .clicked()
+                        {
+                            toolbar_actions.push(ReaderToolbarAction::Exit);
+                        }
+                    });
+                });
+            });
+        self.ui_regions
+            .push(region_from_egui(toolbar_response.response.rect));
+
+        // Floating selection toolbar anchored above the selected range.
+        let mut selection_actions: Vec<SelectionToolbarAction> = Vec::new();
+        if let Some(request) = snapshot.selection_request.as_ref() {
+            if request.menu_visible {
+                let anchor = request.menu_anchor.unwrap_or([viewport[0] * 0.5, 160.0]);
+                let estimated_width = 430.0_f32;
+                let x = (anchor[0] - estimated_width * 0.5)
+                    .clamp(8.0, (viewport[0] - estimated_width - 8.0).max(8.0));
+                let y = (anchor[1] - 54.0).clamp(64.0, (viewport[1] - 56.0).max(64.0));
+                let response = egui::Area::new(Id::new("conilibrary_reader_selection_toolbar"))
+                    .fixed_pos(Pos2::new(x, y))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        let frame = egui::Frame::window(&ctx.style())
+                            .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 238))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(210, 165, 110, 140),
+                            ))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .corner_radius(10.0);
+                        frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::Button::new("复制").fill(button_fill))
+                                    .clicked()
+                                {
+                                    selection_actions.push(SelectionToolbarAction::Copy(
+                                        request.selected_text.clone(),
+                                    ));
+                                }
+                                if ui
+                                    .add(egui::Button::new("荧光划线").fill(button_fill))
+                                    .clicked()
+                                {
+                                    selection_actions.push(SelectionToolbarAction::Highlight);
+                                }
+                                if ui
+                                    .add(egui::Button::new("波浪线").fill(button_fill))
+                                    .clicked()
+                                {
+                                    selection_actions.push(SelectionToolbarAction::Underline);
+                                }
+                                if ui
+                                    .add(egui::Button::new("写想法").fill(button_fill))
+                                    .clicked()
+                                {
+                                    selection_actions.push(SelectionToolbarAction::WriteNote);
+                                }
+                                if ui
+                                    .add(egui::Button::new("书签 Ctrl+B").fill(button_fill))
+                                    .clicked()
+                                {
+                                    selection_actions.push(SelectionToolbarAction::ToggleBookmark);
+                                }
+                            });
+                        });
+                    });
+                self.ui_regions
+                    .push(region_from_egui(response.response.rect));
+            }
+        }
+
+        // "写想法" note editor window.
+        self.draw_note_editor(ctx, database, device_id);
+
+        // Apply selection actions collected this frame.
+        for action in selection_actions {
+            let now_ms = crate::ui::unix_time_ms();
+            match action {
+                SelectionToolbarAction::Copy(text) => {
+                    ctx.copy_text(text);
+                    self.dismiss_selection();
+                    self.set_status_error("已复制选中文本");
+                }
+                SelectionToolbarAction::Highlight => {
+                    if let Err(error) = self.apply_selection_annotation(
+                        NOTE_STYLE_HIGHLIGHT,
+                        "",
+                        database,
+                        device_id,
+                        now_ms,
+                    ) {
+                        self.set_status_error(format!("保存荧光划线失败：{error}"));
+                    }
+                }
+                SelectionToolbarAction::Underline => {
+                    if let Err(error) = self.apply_selection_annotation(
+                        NOTE_STYLE_UNDERLINE,
+                        "",
+                        database,
+                        device_id,
+                        now_ms,
+                    ) {
+                        self.set_status_error(format!("保存波浪线失败：{error}"));
+                    }
+                }
+                SelectionToolbarAction::WriteNote => self.open_note_editor(),
+                SelectionToolbarAction::ToggleBookmark => {
+                    if let Err(error) = self.toggle_bookmark(database, device_id, now_ms) {
+                        self.set_status_error(format!("切换书签失败：{error}"));
+                    }
+                }
+            }
+        }
+
+        // Apply top toolbar actions.
+        for action in toolbar_actions {
+            let now_ms = crate::ui::unix_time_ms();
+            match action {
+                ReaderToolbarAction::PrevPage => {
+                    self.prev_page();
+                }
+                ReaderToolbarAction::NextPage => {
+                    self.next_page();
+                }
+                ReaderToolbarAction::FontDown => self.adjust_font_size(-2.0),
+                ReaderToolbarAction::FontUp => self.adjust_font_size(2.0),
+                ReaderToolbarAction::ToggleBookmark => {
+                    if let Err(error) = self.toggle_bookmark(database, device_id, now_ms) {
+                        self.set_status_error(format!("切换书签失败：{error}"));
+                    }
+                }
+                ReaderToolbarAction::Exit => self.exit_requested = true,
+            }
+        }
+
+        // Status notice toast.
+        if let Some(status) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.notice.clone())
+            .or_else(|| self.status.clone())
+        {
+            egui::Area::new(Id::new("conilibrary_reader_notice"))
+                .anchor(Align2::CENTER_BOTTOM, [0.0, -18.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::window(&ctx.style())
+                        .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 226))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(210, 165, 110, 110),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(14, 7))
+                        .corner_radius(8.0)
+                        .show(ui, |ui| {
+                            ui.label(status);
+                        });
+                });
+        }
+    }
+
+    fn draw_note_editor(&mut self, ctx: &Context, database: &mut Database, device_id: &str) {
+        let mut save = false;
+        let mut cancel = false;
+        let mut window_rect: Option<egui::Rect> = None;
+        if let Some(session) = self.session.as_mut() {
+            if let Some(editor) = session.editing_note.as_mut() {
+                let preview: String = editor.selection.selected_text.chars().take(90).collect();
+                let mut open = true;
+                let response = egui::Window::new("写想法")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("选中文本：{preview}"))
+                                .color(Color32::from_rgb(196, 178, 150)),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut editor.draft)
+                                .desired_rows(4)
+                                .desired_width(340.0)
+                                .hint_text("输入批注内容"),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("保存")
+                                        .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 220)),
+                                )
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("取消")
+                                        .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 220)),
+                                )
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    });
+                if let Some(response) = response {
+                    window_rect = Some(response.response.rect);
+                }
+                if !open {
+                    cancel = true;
+                }
+            }
+        }
+        if let Some(rect) = window_rect {
+            self.ui_regions.push(region_from_egui(rect));
+        }
+        if save {
+            let now_ms = crate::ui::unix_time_ms();
+            if let Err(error) = self.commit_note_editor(database, device_id, now_ms) {
+                self.set_status_error(format!("保存想法失败：{error}"));
+            }
+        } else if cancel {
+            self.cancel_note_editor();
+        }
+    }
+}
+
+fn paint_page_plan(painter: &egui::Painter, plan: &PageRenderPlan) {
+    let page_rect = egui::Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(plan.size[0].max(1.0), plan.size[1].max(1.0)),
+    );
+    painter.rect_filled(page_rect, 0.0, egui_color(plan.background));
+
+    for strip in &plan.gutter_shadow_rects {
+        painter.rect_filled(rect_from_reader(&strip.rect), 0.0, egui_color(strip.color));
+    }
+    for rect in &plan.highlight_rects {
+        painter.rect_filled(rect_from_reader(&rect.rect), 2.0, egui_color(rect.color));
+    }
+    for rect in &plan.image_placeholder_rects {
+        painter.rect_filled(rect_from_reader(&rect.rect), 0.0, egui_color(rect.color));
+    }
+    for rect in &plan.divider_rects {
+        painter.rect_filled(rect_from_reader(&rect.rect), 0.0, egui_color(rect.color));
+    }
+    if let Some(bar) = &plan.header_bar {
+        painter.rect_filled(rect_from_reader(&bar.rect), 0.0, egui_color(bar.color));
+    }
+    if let Some(bar) = &plan.footer_bar {
+        painter.rect_filled(rect_from_reader(&bar.rect), 0.0, egui_color(bar.color));
+    }
+    if let Some(track) = &plan.progress_track {
+        painter.rect_filled(rect_from_reader(&track.rect), 0.0, egui_color(track.color));
+    }
+    if let Some(fill) = &plan.progress_fill {
+        painter.rect_filled(rect_from_reader(&fill.rect), 0.0, egui_color(fill.color));
+    }
+
+    for stroke in &plan.underline_strokes {
+        let color = egui_color(stroke.color);
+        for segment in expand_wavy_stroke(stroke) {
+            painter.line_segment(
+                [
+                    Pos2::new(segment.start[0], segment.start[1]),
+                    Pos2::new(segment.end[0], segment.end[1]),
+                ],
+                Stroke::new(segment.thickness.max(0.5), color),
+            );
+        }
+    }
+
+    for line in &plan.text_lines {
+        let text = line.text();
+        if text.is_empty() {
+            continue;
+        }
+        let color = line
+            .spans
+            .first()
+            .map(|span| egui_color(span.color))
+            .unwrap_or(Color32::from_rgb(40, 32, 24));
+        painter.text(
+            Pos2::new(line.x, line.y),
+            Align2::LEFT_TOP,
+            text,
+            FontId::new(line.font_size.max(1.0), FontFamily::Proportional),
+            color,
+        );
+    }
+}
+
+fn paint_selection_overlay(painter: &egui::Painter, selection: &SelectionOverlay) {
+    let selection_fill = Color32::from_rgba_unmultiplied(46, 125, 50, 96);
+    for rect in &selection.highlight_rects {
+        painter.rect_filled(rect_from_reader(rect), 3.0, selection_fill);
+    }
+    let handle_color = Color32::from_rgb(46, 125, 50);
+    if let Some([start, end]) = selection.handles.as_ref() {
+        for handle in [start, end] {
+            let anchor = Pos2::new(handle.anchor[0], handle.anchor[1]);
+            let center = Pos2::new(handle.center[0], handle.center[1]);
+            painter.line_segment(
+                [anchor, center],
+                Stroke::new((handle.radius * 0.55).max(2.0), handle_color),
+            );
+            painter.circle_filled(center, handle.radius, handle_color);
+            painter.circle_stroke(
+                center,
+                handle.radius,
+                Stroke::new(1.5_f32, Color32::from_rgb(245, 240, 228)),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::BookEntity;
+    use crate::importer::EbookFormat;
+    use crate::ui::{unix_time_ms, LibraryCatalog, WorkspaceController};
+    use crate::ui_overlay::OverlayState;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn sample_reader_text() -> String {
+        let paragraph = "城市在清晨的雾气里慢慢醒来，图书馆的钟声穿过长廊，落在每一排书脊上。读者推门而入，翻开一本旧书，纸页间夹着昨天的批注与书签。";
+        let mut text = String::new();
+        let titles = ["第一章 起点", "第二章 转折", "第三章 归途"];
+        for title in titles {
+            text.push_str(title);
+            text.push('\n');
+            for _ in 0..18 {
+                text.push_str(paragraph);
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    fn test_book(book_id: i64, content_hash: &str, status: &str, pinned: bool, updated_at: i64) -> BookEntity {
+        BookEntity {
+            book_id,
+            title: format!("测试之书{book_id}"),
+            author: "测试作者".to_owned(),
+            category_id: 1,
+            zone: "A".to_owned(),
+            category_color_hex: "#D97706".to_owned(),
+            spine_width_mm: 30,
+            spine_height_mm: 210,
+            progress: 0.0,
+            chapter_index: 0,
+            char_offset: 0,
+            status: status.to_owned(),
+            is_pinned: pinned,
+            content_hash: content_hash.to_owned(),
+            source_device: "test-device".to_owned(),
+            imported_at: 100,
+            updated_at,
+            sync_version: 1,
+            ..BookEntity::default()
+        }
+    }
+
+    struct ReaderFixture {
+        _dir: TempDir,
+        database: Database,
+        hud: ReaderHud,
+    }
+
+    fn setup_reader(viewport: [f32; 2]) -> ReaderFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        let mut database = Database::open(dir.path().join("reader-test.db")).unwrap();
+        let content = sample_reader_text();
+        let content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+        let path = managed_book_path(&books_dir, &content_hash, EbookFormat::Txt);
+        fs::write(&path, content.as_bytes()).unwrap();
+        let book = test_book(1, &content_hash, "UNREAD", false, 100);
+        database.upsert_book(&book, "test-device", 100).unwrap();
+        let mut hud = ReaderHud::new();
+        hud.resize(viewport[0], viewport[1]);
+        hud.open_book(1, &books_dir, &database).unwrap();
+        ReaderFixture {
+            _dir: dir,
+            database,
+            hud,
+        }
+    }
+
+    fn first_line_offsets(page: &PageLayout) -> (u64, u64, u64, u64) {
+        for line in &page.lines {
+            if line.glyphs.len() >= 22 {
+                let glyphs = &line.glyphs;
+                let a_start = glyphs[1].char_offset;
+                let a_end = glyphs[7].char_offset + 1;
+                let b_start = glyphs[11].char_offset;
+                let b_end = glyphs[19].char_offset + 1;
+                return (a_start, a_end, b_start, b_end);
+            }
+        }
+        panic!("expected a text line with at least 22 glyphs");
+    }
+
+    fn select_and_apply(
+        hud: &mut ReaderHud,
+        database: &mut Database,
+        side: SpreadSide,
+        range: SelectionRange,
+        style: &str,
+        text: &str,
+        now_ms: i64,
+    ) -> NoteEntity {
+        assert!(hud.select_range(side, range), "range must be selectable");
+        hud.apply_selection_annotation(style, text, database, "test-device", now_ms)
+            .unwrap()
+            .expect("annotation saved")
+    }
+
+    fn expected_highlight_rects(
+        page: &PageLayout,
+        page_size: [f32; 2],
+        start: u64,
+        end: u64,
+    ) -> Vec<Rect> {
+        let index = GlyphHitBoxIndex::from_page_layout(page, page_size);
+        let mut rects = index.selection_rects(SelectionRange::new(start, end));
+        rects.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        rects
+    }
+
+    fn expected_stroke_runs(
+        page: &PageLayout,
+        page_size: [f32; 2],
+        start: u64,
+        end: u64,
+    ) -> Vec<Rect> {
+        let padding_x = ((page_size[0] - page.width.max(1.0)) * 0.5).max(0.0);
+        let padding_y = ((page_size[1] - page.height.max(1.0)) * 0.5).max(0.0);
+        let mut runs = Vec::new();
+        for line in &page.lines {
+            let mut current: Option<(f32, f32)> = None;
+            for glyph in &line.glyphs {
+                let inside = glyph.char_offset >= start && glyph.char_offset < end;
+                if inside {
+                    let gx = padding_x + line.x + glyph.x;
+                    let gw = glyph.width.max(0.5);
+                    match current.as_mut() {
+                        Some((_, run_end)) => {
+                            if gx + gw > *run_end {
+                                *run_end = gx + gw;
+                            }
+                        }
+                        None => current = Some((gx, gx + gw)),
+                    }
+                } else if let Some((x0, x1)) = current.take() {
+                    runs.push(Rect::new(x0, padding_y + line.y, x1 - x0, line.height));
+                }
+            }
+            if let Some((x0, x1)) = current.take() {
+                runs.push(Rect::new(x0, padding_y + line.y, x1 - x0, line.height));
+            }
+        }
+        runs
+    }
+
+    fn assert_aligned(
+        hud: &ReaderHud,
+        page: &PageLayout,
+        side: SpreadSide,
+        a_range: SelectionRange,
+        b_range: SelectionRange,
+    ) {
+        let plan = hud.current_plan().expect("plan must exist");
+        let page_size = hud.page_size();
+        let dx = if hud.mode().is_some_and(|mode| mode.is_dual()) {
+            hud.spread_viewport()
+                .side_rect(side)
+                .map(|rect| rect.x)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let expected_highlights = expected_highlight_rects(page, page_size, a_range.start_offset, a_range.end_offset);
+        let highlight_rects: Vec<Rect> = plan
+            .highlight_rects
+            .iter()
+            .map(|item| item.rect)
+            .filter(|rect| rect.x >= dx - 0.5 && rect.x <= dx + page_size[0] + 0.5)
+            .collect();
+        assert_eq!(
+            highlight_rects.len(),
+            expected_highlights.len(),
+            "highlight geometry must stay on the annotated glyph runs"
+        );
+        let mut actual_sorted = highlight_rects;
+        actual_sorted.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        for (actual, expected) in actual_sorted.iter().zip(expected_highlights.iter()) {
+            assert!((actual.x - (expected.x + dx)).abs() < 1.0, "x mismatch: {actual:?} vs {expected:?}");
+            assert!(
+                (actual.width - expected.width).abs() < 1.0,
+                "width mismatch: {actual:?} vs {expected:?}"
+            );
+            assert!(actual.y >= expected.y - 0.25 && actual.bottom() <= expected.bottom() + 0.25);
+            assert!(actual.y >= 0.0 && actual.bottom() <= page_size[1] + 0.5);
+        }
+
+        let expected_runs = expected_stroke_runs(page, page_size, b_range.start_offset, b_range.end_offset);
+        let strokes: Vec<&vplib_reader::WavyStroke> = plan
+            .underline_strokes
+            .iter()
+            .filter(|stroke| stroke.x0 >= dx - 0.5 && stroke.x1 <= dx + page_size[0] + 0.5)
+            .collect();
+        assert_eq!(strokes.len(), expected_runs.len(), "wavy underline must cover each line run");
+        for run in &expected_runs {
+            let found = strokes.iter().any(|stroke| {
+                (stroke.x0 - (run.x + dx)).abs() < 1.0
+                    && (stroke.x1 - (run.right() + dx)).abs() < 1.5
+                    && stroke.y >= run.y
+                    && stroke.y <= run.bottom() + 0.5
+            });
+            assert!(found, "missing wavy stroke aligned to run {run:?} in {strokes:?}");
+        }
+    }
+
+    #[test]
+    fn selection_annotations_match_android_styles_and_write_sync_log() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        assert_eq!(fixture.hud.mode(), Some(PageSpreadMode::Dual));
+        let visible = fixture.hud.visible_page_layouts();
+        assert!(!visible.is_empty());
+        let page = visible[0].1.clone();
+        let (a_start, a_end, b_start, b_end) = first_line_offsets(&page);
+        let chapter = page.chapter_index;
+
+        let highlight = select_and_apply(
+            &mut fixture.hud,
+            &mut fixture.database,
+            SpreadSide::Left,
+            SelectionRange::new(a_start, a_end),
+            NOTE_STYLE_HIGHLIGHT,
+            "",
+            200,
+        );
+        assert_eq!(highlight.style_type, "HIGHLIGHT");
+        assert_eq!(highlight.chapter_index, chapter as i32);
+        assert_eq!(highlight.start_char_offset, a_start as i32);
+        assert_eq!(highlight.end_char_offset, a_end as i32);
+        assert!(!highlight.selected_text.is_empty());
+        assert_eq!(highlight.note_text, "");
+
+        let underline = select_and_apply(
+            &mut fixture.hud,
+            &mut fixture.database,
+            SpreadSide::Left,
+            SelectionRange::new(b_start, b_end),
+            NOTE_STYLE_UNDERLINE,
+            "",
+            210,
+        );
+        assert_eq!(underline.style_type, "UNDERLINE");
+        assert_eq!(underline.start_char_offset, b_start as i32);
+
+        assert!(fixture.hud.select_range(
+            SpreadSide::Left,
+            SelectionRange::new(a_start + 1, a_start + 5)
+        ));
+        fixture.hud.open_note_editor();
+        assert!(fixture.hud.is_editing_note());
+        fixture
+            .hud
+            .session
+            .as_mut()
+            .unwrap()
+            .editing_note
+            .as_mut()
+            .unwrap()
+            .draft = "这是一条想法批注".to_owned();
+        let note = fixture
+            .hud
+            .commit_note_editor(&mut fixture.database, "test-device", 220)
+            .unwrap()
+            .unwrap();
+        assert_eq!(note.style_type, "NOTE");
+        assert_eq!(note.note_text, "这是一条想法批注");
+        assert!(!fixture.hud.is_editing_note());
+
+        let notes = fixture.database.load_notes().unwrap();
+        assert_eq!(notes.len(), 3);
+        assert!(notes.iter().any(|item| item.style_type == "HIGHLIGHT"));
+        assert!(notes.iter().any(|item| item.style_type == "UNDERLINE"));
+        assert!(notes.iter().any(|item| item.style_type == "NOTE"));
+
+        let log = fixture.database.load_sync_log().unwrap();
+        let note_logs: Vec<_> = log
+            .iter()
+            .filter(|entry| entry.entity_type == "note")
+            .collect();
+        assert_eq!(note_logs.len(), 3);
+        assert!(note_logs
+            .iter()
+            .all(|entry| entry.operation == "UPSERT" && entry.device_id == "test-device"));
+        assert!(note_logs
+            .iter()
+            .any(|entry| entry.entity_id == highlight.note_id));
+        assert!(note_logs
+            .iter()
+            .any(|entry| entry.entity_id == underline.note_id));
+        assert!(note_logs.iter().any(|entry| entry.entity_id == note.note_id));
+
+        // Updating the same anchor reuses the note_id instead of duplicating it.
+        let updated = select_and_apply(
+            &mut fixture.hud,
+            &mut fixture.database,
+            SpreadSide::Left,
+            SelectionRange::new(a_start, a_end),
+            NOTE_STYLE_HIGHLIGHT,
+            "更新",
+            230,
+        );
+        assert_eq!(updated.note_id, highlight.note_id);
+        assert_eq!(updated.created_at, highlight.created_at);
+        assert_eq!(updated.sync_version, highlight.sync_version + 1);
+        assert_eq!(fixture.database.load_notes().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn bookmark_toggle_persists_and_tombstones_with_sync_log() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        let added = fixture
+            .hud
+            .toggle_bookmark(&mut fixture.database, "test-device", 300)
+            .unwrap();
+        assert!(added);
+        assert!(fixture.hud.is_current_bookmarked());
+        let bookmarks = fixture.database.load_bookmarks().unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert!(!bookmarks[0].excerpt.is_empty());
+
+        let removed = fixture
+            .hud
+            .toggle_bookmark(&mut fixture.database, "test-device", 310)
+            .unwrap();
+        assert!(!removed);
+        assert!(!fixture.hud.is_current_bookmarked());
+        assert!(fixture.database.load_bookmarks().unwrap().is_empty());
+
+        let log = fixture.database.load_sync_log().unwrap();
+        let bookmark_logs: Vec<_> = log
+            .iter()
+            .filter(|entry| entry.entity_type == "bookmark")
+            .collect();
+        assert_eq!(bookmark_logs.len(), 2);
+        assert_eq!(bookmark_logs[0].operation, "UPSERT");
+        assert_eq!(bookmark_logs[1].operation, "TOMBSTONE");
+    }
+
+    #[test]
+    fn annotations_stay_aligned_across_mode_and_font_size_reflow() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        assert_eq!(fixture.hud.mode(), Some(PageSpreadMode::Dual));
+        let (side, page) = fixture.hud.visible_page_layouts()[0].clone();
+        let (a_start, a_end, b_start, b_end) = first_line_offsets(&page);
+        let chapter = page.chapter_index;
+        let a_range = SelectionRange::new(a_start, a_end);
+        let b_range = SelectionRange::new(b_start, b_end);
+        select_and_apply(
+            &mut fixture.hud,
+            &mut fixture.database,
+            side,
+            a_range,
+            NOTE_STYLE_HIGHLIGHT,
+            "",
+            400,
+        );
+        select_and_apply(
+            &mut fixture.hud,
+            &mut fixture.database,
+            side,
+            b_range,
+            NOTE_STYLE_UNDERLINE,
+            "",
+            410,
+        );
+        assert_aligned(&fixture.hud, &page, side, a_range, b_range);
+
+        // Switch to narrow portrait single-page mode.
+        fixture.hud.resize(800.0, 1000.0);
+        assert_eq!(fixture.hud.mode(), Some(PageSpreadMode::Single));
+        assert!(fixture.hud.go_to_anchor(chapter, a_start));
+        let visible = fixture.hud.visible_page_layouts();
+        assert_eq!(visible.len(), 1);
+        let (single_side, single_page) = visible[0].clone();
+        assert_eq!(single_side, SpreadSide::Left);
+        assert_aligned(&fixture.hud, &single_page, SpreadSide::Left, a_range, b_range);
+
+        // Change font size in single mode and re-verify geometry.
+        fixture.hud.set_font_size(24.0);
+        assert!((fixture.hud.font_size() - 24.0).abs() < 0.01);
+        assert!(fixture.hud.go_to_anchor(chapter, a_start));
+        let (_, resized_page) = fixture.hud.visible_page_layouts()[0].clone();
+        assert_aligned(&fixture.hud, &resized_page, SpreadSide::Left, a_range, b_range);
+
+        // Return to wide dual-page mode; annotation may now sit on either side.
+        fixture.hud.resize(1360.0, 910.0);
+        assert_eq!(fixture.hud.mode(), Some(PageSpreadMode::Dual));
+        assert!(fixture.hud.go_to_anchor(chapter, a_start));
+        let visible = fixture.hud.visible_page_layouts();
+        let (dual_side, dual_page) = visible
+            .iter()
+            .find(|(_, page)| {
+                page.chapter_index == chapter
+                    && a_start >= page.char_offset_start
+                    && a_start < page.char_offset_end.max(page.char_offset_start + 1)
+            })
+            .cloned()
+            .expect("annotated page must be visible after reflow");
+        assert_aligned(&fixture.hud, &dual_page, dual_side, a_range, b_range);
+
+        // Reload notes from SQLite: offsets remain identical regardless of layout.
+        let stored = fixture.database.load_notes().unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().any(|note| note.start_char_offset == a_start as i32
+            && note.end_char_offset == a_end as i32
+            && note.style_type == "HIGHLIGHT"));
+        assert!(stored.iter().any(|note| note.start_char_offset == b_start as i32
+            && note.end_char_offset == b_end as i32
+            && note.style_type == "UNDERLINE"));
+    }
+
+    #[test]
+    fn pointer_drag_selects_text_and_opens_floating_toolbar() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        let (side, page) = fixture.hud.visible_page_layouts()[0].clone();
+        assert_eq!(side, SpreadSide::Left);
+        let page_size = fixture.hud.page_size();
+        let index = GlyphHitBoxIndex::from_page_layout(&page, page_size);
+        let origin = fixture
+            .hud
+            .spread_viewport()
+            .side_rect(side)
+            .unwrap_or(fixture.hud.spread_viewport().single_page_rect);
+        let line = index
+            .lines()
+            .iter()
+            .find(|line| line.glyphs.len() >= 12)
+            .expect("page must have a selectable line");
+        let start_glyph = &line.glyphs[1];
+        let end_glyph = &line.glyphs[9];
+        let start = [
+            origin.x + start_glyph.rect.x + start_glyph.rect.width * 0.5,
+            origin.y + start_glyph.rect.y + start_glyph.rect.height * 0.5,
+        ];
+        let end = [
+            origin.x + end_glyph.rect.x + end_glyph.rect.width * 0.5,
+            origin.y + end_glyph.rect.y + end_glyph.rect.height * 0.5,
+        ];
+        fixture.hud.pointer_down(start[0], start[1]);
+        fixture.hud.pointer_move(end[0], end[1]);
+        fixture.hud.pointer_up(end[0], end[1]);
+        assert!(fixture.hud.selection_toolbar_visible());
+        let selection = fixture
+            .hud
+            .selected_text_selection()
+            .expect("drag must produce selection");
+        assert_eq!(selection.chapter_index, page.chapter_index as u32);
+        assert!(selection.end_char_offset >= end_glyph.char_offset as u32);
+        assert!(!selection.selected_text.is_empty());
+        // The floating toolbar supplies highlight/underline/note/bookmark actions.
+        assert!(fixture.hud.dismiss_selection());
+        assert!(!fixture.hud.selection_toolbar_visible());
+    }
+
+    #[test]
+    fn page_turning_reaches_book_end_and_progress_hits_finished() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        let initial = fixture.hud.session_summary().unwrap();
+        assert!(initial.progress < 0.5);
+        assert!(fixture.hud.handle_wheel_delta(-1.0));
+        let after_wheel = fixture.hud.session_summary().unwrap();
+        assert!(fixture.hud.handle_wheel_delta(1.0));
+        let after_back = fixture.hud.session_summary().unwrap();
+        assert_eq!(after_back.chapter_index, initial.chapter_index);
+        assert!(after_wheel.chapter_index >= initial.chapter_index);
+
+        let mut turns = 0usize;
+        while fixture.hud.next_page() {
+            turns += 1;
+            assert!(turns < 200, "pagination must make progress");
+        }
+        assert!(turns > 0);
+        let end = fixture.hud.session_summary().unwrap();
+        assert!(end.progress >= 0.999, "last page must report finished progress");
+        assert!(fixture.hud.session.is_some());
+        assert!(fixture.hud.prev_page());
+        assert!(fixture.hud.session_summary().unwrap().progress < 1.0);
+    }
+
+    #[test]
+    fn finish_reading_session_updates_status_ribbon_pinned_order_and_sync_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        let mut database = Database::open(dir.path().join("workspace-test.db")).unwrap();
+        let content = sample_reader_text();
+        let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+        let path = managed_book_path(&books_dir, &hash, EbookFormat::Txt);
+        fs::write(&path, content.as_bytes()).unwrap();
+        let book_a = test_book(1, &hash, "UNREAD", true, 100);
+        let book_b = test_book(2, "hash-b", "READING", true, 300);
+        let book_c = test_book(3, "hash-c", "UNREAD", false, 200);
+        database.upsert_book(&book_a, "test-device", 100).unwrap();
+        database.upsert_book(&book_b, "test-device", 300).unwrap();
+        database.upsert_book(&book_c, "test-device", 200).unwrap();
+
+        let catalog = LibraryCatalog::from_database(&database).unwrap();
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let before_pinned: Vec<i64> = controller
+            .catalog
+            .pinned_books()
+            .iter()
+            .map(|book| book.book_id)
+            .collect();
+        assert_eq!(before_pinned, vec![2, 1]);
+        assert!(!controller.catalog.book(1).unwrap().has_reading_ribbon());
+        assert!(!controller.catalog.book(1).unwrap().has_finished_glow());
+
+        let mut hud = ReaderHud::new();
+        hud.resize(1360.0, 910.0);
+        hud.open_book(1, &books_dir, &database).unwrap();
+        let summary = hud.session_summary().unwrap();
+        assert!(summary.progress > 0.0 && summary.progress < 1.0);
+        let mut overlay = OverlayState::default();
+        let log_before = database.load_sync_log().unwrap().len();
+        let now_ms = unix_time_ms();
+        controller
+            .finish_reading_session(
+                &mut database,
+                "test-device",
+                summary.book_id,
+                summary.chapter_index as i32,
+                summary.char_offset as i32,
+                summary.progress,
+                now_ms,
+                &mut overlay,
+            )
+            .unwrap();
+
+        let saved = database.load_book(1).unwrap().unwrap();
+        assert_eq!(saved.status, "READING");
+        assert_eq!(saved.updated_at, now_ms);
+        assert_eq!(saved.sync_version, 2);
+        assert!((saved.progress - summary.progress).abs() < 1.0e-6);
+        assert_eq!(saved.chapter_index, summary.chapter_index as i32);
+        assert_eq!(saved.char_offset, summary.char_offset as i32);
+        let book_view = controller.catalog.book(1).unwrap();
+        assert!(book_view.has_reading_ribbon());
+        assert!(!book_view.has_finished_glow());
+        let pinned: Vec<i64> = controller
+            .catalog
+            .pinned_books()
+            .iter()
+            .map(|book| book.book_id)
+            .collect();
+        assert_eq!(pinned.first(), Some(&1), "updated pinned book moves to the top");
+        assert_eq!(controller.highlighted_book_id, Some(1));
+        let shelf_id = controller.topology.shelf_for_category(1).unwrap().id;
+        assert!(controller.shelf_contains_book(shelf_id, 1));
+        assert!(overlay.status_message.is_some());
+
+        let log = database.load_sync_log().unwrap();
+        assert!(log.len() > log_before);
+        let entry = log.last().unwrap();
+        assert_eq!(entry.entity_type, "book");
+        assert_eq!(entry.entity_id, "1");
+        assert_eq!(entry.operation, "UPSERT");
+
+        // Finishing the book marks it FINISHED for the gold glow status.
+        controller
+            .finish_reading_session(
+                &mut database,
+                "test-device",
+                3,
+                2,
+                4096,
+                1.0,
+                now_ms + 10,
+                &mut overlay,
+            )
+            .unwrap();
+        let finished = database.load_book(3).unwrap().unwrap();
+        assert_eq!(finished.status, "FINISHED");
+        let finished_view = controller.catalog.book(3).unwrap();
+        assert!(finished_view.has_finished_glow());
+        assert!(!finished_view.has_reading_ribbon());
+    }
+}

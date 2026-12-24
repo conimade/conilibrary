@@ -14,6 +14,7 @@
 
 pub mod book_detail;
 pub mod category_panel;
+pub mod reader_hud;
 pub mod service_desk;
 
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,7 @@ use crate::ui_overlay::OverlayState;
 
 pub use book_detail::BookDetailState;
 pub use category_panel::CategoryPanelState;
+pub use reader_hud::ReaderHud;
 pub use service_desk::{search_books, SearchField, SearchHit, ServiceDeskState};
 
 /// Canonical Chinese display names for the five fixed A~E colour zones.
@@ -117,6 +119,16 @@ pub struct LibraryBook {
 impl LibraryBook {
     pub fn note_count(&self) -> usize {
         self.notes.len()
+    }
+
+    /// True when the spine should render the red/gold reading bookmark ribbon.
+    pub fn has_reading_ribbon(&self) -> bool {
+        self.status == "READING"
+    }
+
+    /// True when the spine should render the finished golden glow.
+    pub fn has_finished_glow(&self) -> bool {
+        self.status == "FINISHED"
     }
 
     /// Status label in the desktop UI.
@@ -751,6 +763,53 @@ impl WorkspaceController {
             format!("已将《{}》移出常用书架", entity.title)
         });
         Ok(pinned)
+    }
+
+    /// Persists the final reading position/status of an L3 session (T43) and
+    /// refreshes the catalog, shelf deck, reading ribbon status and pinned
+    /// "常用书架" ordering. The book upsert appends a `book` entry to `sync_log`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_reading_session(
+        &mut self,
+        database: &mut Database,
+        device_id: &str,
+        book_id: i64,
+        chapter_index: i32,
+        char_offset: i32,
+        progress_value: f64,
+        now_ms: i64,
+        overlay: &mut OverlayState,
+    ) -> Result<(), WorkspaceError> {
+        let mut entity = database
+            .load_book(book_id)?
+            .ok_or(WorkspaceError::BookNotFound(book_id))?;
+        if entity.is_deleted {
+            return Err(WorkspaceError::BookDeleted(book_id));
+        }
+        let progress = if progress_value.is_finite() {
+            progress_value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let status = if progress >= 0.999 { "FINISHED" } else { "READING" };
+        entity.progress = progress;
+        entity.chapter_index = chapter_index.max(0);
+        entity.char_offset = char_offset.max(0);
+        entity.status = status.to_owned();
+        entity.updated_at = now_ms;
+        entity.sync_version = entity.sync_version.max(1).saturating_add(1);
+        database.upsert_book(&entity, device_id, now_ms)?;
+        self.catalog.reload_from_database(database)?;
+        self.reload_deck()?;
+        self.highlighted_book_id = Some(book_id);
+        self.highlighted_category_id = Some(entity.category_id);
+        overlay.category_panel.highlighted_category_id = Some(entity.category_id);
+        overlay.status_message = Some(if status == "FINISHED" {
+            format!("已读完《{}》，书架已更新并写入同步日志", entity.title)
+        } else {
+            format!("已保存《{}》的阅读进度与批注并写入同步日志", entity.title)
+        });
+        Ok(())
     }
 
     /// Keeps transient overlay flags aligned with the current scene frame.
