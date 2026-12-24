@@ -147,7 +147,7 @@
 
 ## 阶段六：微信读书/多看级 Rust + wgpu 自研阅读内核（M4 · `vplib-reader`）
 
-- [ ] **T21：实现 EPUB 容器解包与语义清洗管线（Semantic Sanitizer）**
+- [x] **T21：实现 EPUB 容器解包与语义清洗管线（Semantic Sanitizer）**
   - **前置依赖**：T02, T05
   - **目标路径**：`rust-core/crates/vplib-reader/src/{epub_loader.rs,sanitizer.rs,txt_loader.rs}`
   - **实现要求**：

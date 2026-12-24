@@ -12,6 +12,9 @@ zip.workspace = true
 roxmltree.workspace = true
 html5ever.workspace = true
 lightningcss.workspace = true
+encoding_rs.workspace = true
+regex.workspace = true
+thiserror.workspace = true
 log.workspace = true
 
 [lints]
