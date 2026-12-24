@@ -189,7 +189,7 @@
 
 ## 阶段七：多设备服务发现与局域网同步（M5）
 
-- [ ] **T26：实现 mDNS/DNS-SD 局域网服务注册与自动发现**
+- [x] **T26：实现 mDNS/DNS-SD 局域网服务注册与自动发现**
   - **前置依赖**：T02, T05
   - **目标路径**：`rust-core/crates/vplib-sync/src/discovery.rs`、`app/src/main/java/com/vplib/sync/MulticastLockManager.kt`
   - **实现要求**：在 Rust 侧使用 `mdns-sd` 注册并监听 `_vplib._tcp.local.` 服务（TXT 携带 `deviceId`、`deviceName`、`deviceType`、`port`、`certFp`）；Android 宿主侧在进入同步页或开启后台发现时安全申请/释放 `WifiManager.MulticastLock`。
