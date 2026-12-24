@@ -345,3 +345,7 @@
     1. 在 `egui` 中开发桌面端「附近设备与多端同步」面板，展示局域网内发现的 Android 手机/平板与电脑节点，支持显示配对二维码/6位配对码、输入对端配对码、选择同步策略及冲突裁决弹窗；同步完成后局部刷新受影响的 3D 书架。
     2. 编写 `scripts/build-windows.ps1` 编译 `x86_64-pc-windows-msvc` Release 版本（开启 LTO 与符号剥离），验证输出 `ConiLibrary.exe` 体积 `≤ 15MB`。
   - **验收标准（DoD）**：Windows 桌面端与 Android 设备在同一局域网内完成配对，双向互传电子书、阅读进度与划线笔记零丢失，且双方 3D 书架实时更新。
+
+
+- [ ] **T45: build.cmd**
+      请使用 build-cmd-gui skill，为当前项目创建根目录的 build.cmd 和 tools\build_gui.ps1。 构建目标：1 = 全部，2 = Windows，3 = Android；依赖 例如:   Rust、MSVC、JDK 17+、Android SDK, 其它依赖也采用这样处理。
