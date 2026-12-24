@@ -79,8 +79,89 @@ impl VplibRuntime {
             callbacks.remove(&handle);
         }
     }
+
+    /// Fans out a selection event to every registered UniFFI callback.
+    ///
+    /// The callback interface is already part of the UDL contract
+    /// (`LibraryEventCallback.on_text_selected`); this helper lets the reader
+    /// pipeline deliver selections without taking locks while calling Kotlin.
+    pub fn emit_text_selected(&self, selection: TextSelectionDto) {
+        let callbacks: Vec<Arc<dyn LibraryEventCallback>> = match self.callbacks.lock() {
+            Ok(callbacks) => callbacks.values().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        for callback in callbacks {
+            callback.on_text_selected(selection.clone());
+        }
+    }
+
+    /// Converts a reader-engine selection into a DTO and emits it through the
+    /// UniFFI `on_text_selected` callback channel.
+    pub fn emit_reader_selection(
+        &self,
+        book_id: u64,
+        selection: &vplib_reader::ReaderTextSelection,
+    ) -> TextSelectionDto {
+        let dto = TextSelectionDto::from_reader_selection(book_id, selection);
+        self.emit_text_selected(dto.clone());
+        dto
+    }
 }
 
 // Generated UniFFI scaffolding: FFI glue for the DTOs, `VplibRuntime`,
 // `LibraryEventCallback` and the exported checksum/contract symbols.
 uniffi::include_scaffolding!("vplib");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SelectionRecorder {
+        seen: Arc<Mutex<Vec<TextSelectionDto>>>,
+    }
+
+    impl LibraryEventCallback for SelectionRecorder {
+        fn on_library_changed(&self) {}
+        fn on_book_selected(&self, _book_id: u64) {}
+        fn on_landmark_clicked(&self, _landmark_id: String) {}
+        fn on_text_selected(&self, selection: TextSelectionDto) {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(selection);
+            }
+        }
+        fn on_sync_state_changed(&self, _state: String, _progress: f64) {}
+    }
+
+    #[test]
+    fn emit_reader_selection_reaches_registered_callback() {
+        let runtime = VplibRuntime::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handle = runtime.register_event_callback(Box::new(SelectionRecorder {
+            seen: seen.clone(),
+        }));
+
+        let selection = vplib_reader::ReaderTextSelection {
+            chapter_index: 3,
+            start_char_offset: 120,
+            end_char_offset: 126,
+            selected_text: "长按划词测试".to_string(),
+            paragraph_text: "长按划词测试段落".to_string(),
+        };
+        let emitted = runtime.emit_reader_selection(42, &selection);
+        assert_eq!(emitted.book_id, 42);
+        assert_eq!(emitted.chapter_index, 3);
+        assert_eq!(emitted.start_char_offset, 120);
+        assert_eq!(emitted.end_char_offset, 126);
+        assert_eq!(emitted.selected_text, "长按划词测试");
+
+        {
+            let recorded = seen.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0], emitted);
+        }
+
+        runtime.unregister_event_callback(handle);
+        runtime.emit_reader_selection(42, &selection);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}

@@ -9,6 +9,7 @@ pub mod paginator;
 pub mod pdf_bridge;
 pub mod render_pass;
 pub mod sanitizer;
+pub mod selection;
 pub mod txt_loader;
 
 pub use cjk_rules::{
@@ -39,6 +40,12 @@ pub use render_pass::{
     DEFAULT_WAVE_WAVELENGTH, FOOTER_BAR_HEIGHT, HEADER_BAR_HEIGHT, PAGE_CURL_WGSL,
 };
 pub use sanitizer::{sanitize_xhtml, Sanitizer, SemanticBlock, TextSpan, TextStyle};
+pub use selection::{
+    segment_cjk_run, GlyphHitBox, GlyphHitBoxIndex, HandleKind, LineHitBoxes,
+    ReaderTextSelection, SelectionController, SelectionHandle, SelectionRange, SelectionState,
+    SelectionVisual, DEFAULT_DRAG_SLOP, DEFAULT_HANDLE_HIT_PADDING, DEFAULT_HANDLE_RADIUS,
+    DEFAULT_HANDLE_TIP_LENGTH,
+};
 pub use txt_loader::{decode_text, load_txt, TextEncoding, TxtBook, TxtChapter};
 
 pub fn crate_ready() -> bool {

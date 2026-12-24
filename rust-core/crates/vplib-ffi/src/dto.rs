@@ -124,6 +124,23 @@ pub trait LibraryEventCallback: Send + Sync {
     fn on_sync_state_changed(&self, state: String, progress: f64);
 }
 
+impl TextSelectionDto {
+    /// Builds the UniFFI DTO from the reader selection engine payload.
+    pub fn from_reader_selection(
+        book_id: u64,
+        selection: &vplib_reader::ReaderTextSelection,
+    ) -> Self {
+        Self {
+            book_id,
+            chapter_index: selection.chapter_index,
+            start_char_offset: selection.start_char_offset,
+            end_char_offset: selection.end_char_offset,
+            selected_text: selection.selected_text.clone(),
+            paragraph_text: selection.paragraph_text.clone(),
+        }
+    }
+}
+
 impl ReaderThemeDto {
     /// Default parchment reader theme.
     pub fn parchment_default() -> Self {

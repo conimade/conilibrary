@@ -171,7 +171,7 @@
     2. 编写 `page_curl.wgsl` 离屏双纹理（`TexCurrent` / `TexNext`）圆柱体卷曲映射与动态投影着色器，支持仿真 3D 卷曲翻页、平滑覆盖与上下滚动三种模式。
   - **验收标准（DoD）**：真机拖动仿真翻页帧率稳定 `≥ 60fps`，支持羊皮纸与纯黑夜间主题无缝切换。
 
-- [ ] **T24：实现长按划词状态机、水滴光标与跨字号笔记持久化**
+- [x] **T24：实现长按划词状态机、水滴光标与跨字号笔记持久化**
   - **前置依赖**：T22, T23
   - **目标路径**：`rust-core/crates/vplib-reader/src/selection.rs`、`app/src/main/java/com/vplib/ui/reader/ReaderOverlayUi.kt`
   - **实现要求**：
