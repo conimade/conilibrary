@@ -3,6 +3,7 @@
 //! wgpu-based 3D rendering engine for Virtual Personal Library.
 
 pub mod context;
+pub mod instancing;
 pub mod l1_pass;
 pub mod loop_runner;
 pub mod mesh;
@@ -11,6 +12,13 @@ pub use context::{
     backend_attempts, backend_label, choose_present_mode, choose_surface_format, BackendAttempt,
     FrameOutcome, GpuContext, RenderError, RenderMode, RendererContext, SurfaceWindow,
     LIBRARY_WARM_WOOD_SRGB, READER_PARCHMENT_SRGB,
+};
+pub use instancing::{
+    category_spine_color_linear, srgb_channel_to_linear, srgb_hex_to_linear_rgba,
+    srgb_u8_to_linear_rgba, zone_color_linear, Frustum, SpineBatch, SpineInstanceRaw,
+    SpineRenderPass, CATEGORY_SPINE_COLORS_SRGB, DEFAULT_INSTANCE_CAPACITY,
+    MAX_FRAME_DRAW_CALLS, MIN_TARGET_FPS, SPINE_FLAG_ALL, SPINE_FLAG_READING_RIBBON,
+    SPINE_FLAG_READ_GLOW, SPINE_FLAG_SEARCH_HIGHLIGHT,
 };
 pub use l1_pass::{
     build_highlight_geometry, build_l1_geometry, screen_point_to_ray, world_point_to_screen,

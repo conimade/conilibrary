@@ -91,7 +91,7 @@
   - **实现要求**：程序化生成暖木色书架框架（5列×6层隔板与背板）及带微倒角边缘的单位书脊立方体 Mesh（含法线与 UV 坐标）。
   - **验收标准（DoD）**：单元测试验证生成网格的顶点法线归一化且无退化三角形。
 
-- [ ] **T13：实现书脊 GPU Instancing 批量渲染管线**
+- [x] **T13：实现书脊 GPU Instancing 批量渲染管线**
   - **前置依赖**：T11, T12
   - **目标路径**：`rust-core/crates/vplib-renderer/src/instancing.rs`、`rust-core/crates/vplib-renderer/shaders/book_spine.wgsl`
   - **实现要求**：定义每实例数据结构 `SpineInstanceRaw`（世界矩阵、宽/高/厚缩放、21分类颜色 RGBA、图集 UV 偏移、状态位掩码：在读红金丝带/已读微光/搜索高亮闪烁）；实现视锥剔除与单次 `draw_indexed` 批量绘制。
