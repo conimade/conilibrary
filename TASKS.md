@@ -179,7 +179,7 @@
     2. 选中后通过 UniFFI `on_text_selected` 回调 Kotlin Compose 弹出悬浮工具条（复制 / 荧光划线 / 波浪线 / 写想法 / 查词），并将 `(chapter_index, start_char_offset, end_char_offset)` 存入 Room `notes` 表。
   - **验收标准（DoD）**：划线并添加批注后，调整字号重新分页，原划线与波浪线仍 100% 精准覆盖在对应文字下方。
 
-- [ ] **T25：打通退出 L3 阅读 -> Room 增量日志 -> 3D 书脊丝带实时刷新闭环**
+- [x] **T25：打通退出 L3 阅读 -> Room 增量日志 -> 3D 书脊丝带实时刷新闭环**
   - **前置依赖**：T16, T20, T24
   - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/LibraryViewModel.kt`
   - **实现要求**：退出 L3 阅读模式时（收起书页动画返回 L2 书架），事务写入最新 `progress`、`chapter_index`、`char_offset`、`status`（`READING`/`FINISHED`）及 `sync_log`；调用 `apply_incremental_sync` 刷新目标书脊红/金书签丝带，并将该书置顶至中央「常用书架」。

@@ -52,7 +52,18 @@ data class LibraryBook(
     val coverPath: String? = null,
     val isPinned: Boolean = false,
     val progress: Double = 0.0,
-)
+    val status: String = ReaderBookStatus.UNREAD,
+    val chapterIndex: Int = 0,
+    val charOffset: Int = 0,
+) {
+    val hasSpineRibbon: Boolean
+        get() = ribbonFlags() != 0
+
+    val isFinished: Boolean
+        get() = status == ReaderBookStatus.FINISHED
+
+    fun ribbonFlags(): Int = spineRibbonFlagsForStatus(status)
+}
 
 /** Note text indexed by the service desk search. */
 data class LibraryNote(
@@ -160,6 +171,9 @@ suspend fun loadLibraryScreenData(
             coverPath = entity.coverPath,
             isPinned = entity.isPinned,
             progress = entity.progress,
+            status = entity.status,
+            chapterIndex = entity.chapterIndex,
+            charOffset = entity.charOffset,
         )
     }
     val notes = database.noteDao().getAllIncludingDeleted()
@@ -404,18 +418,36 @@ private fun PinnedShelfBar(
                 )
             } else {
                 pinnedBooks.take(2).forEach { book ->
-                    Text(
-                        text = book.title,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onBookClick(book) }
                             .padding(horizontal = 4.dp, vertical = 2.dp)
-                            .widthIn(max = 120.dp)
                             .testTag("pinned_book_${book.id}"),
-                        maxLines = 1,
-                    )
+                    ) {
+                        Text(
+                            text = book.title,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.widthIn(max = 120.dp),
+                            maxLines = 1,
+                        )
+                        if (book.hasSpineRibbon) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (book.isFinished) "金书签" else "红书签",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (book.isFinished) {
+                                    Color(0xFFF59E0B)
+                                } else {
+                                    Color(0xFFB91C1C)
+                                },
+                                maxLines = 1,
+                                modifier = Modifier.testTag("pinned_ribbon_${book.id}"),
+                            )
+                        }
+                    }
                 }
                 if (pinnedBooks.size > 2) {
                     Text(
