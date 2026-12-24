@@ -3490,12 +3490,15 @@ dependencies = [
 name = "vplib-reader"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cosmic-text",
  "encoding_rs",
  "glyphon",
  "html5ever",
+ "jni 0.21.1",
  "lightningcss",
  "log",
+ "naga",
  "regex",
  "roxmltree 0.20.0",
  "thiserror 1.0.69",

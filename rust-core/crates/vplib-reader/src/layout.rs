@@ -273,7 +273,7 @@ impl Default for TextMeasurer {
     }
 }
 
-fn configure_system_fonts(font_system: &mut FontSystem) {
+pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
     // Prioritise Android system fonts (especially CJK families) explicitly.
     let mut loaded_any = false;
     for dir in SYSTEM_FONT_DIRS {

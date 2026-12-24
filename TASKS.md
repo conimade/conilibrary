@@ -163,7 +163,7 @@
     2. 实现后台双队列分页器：打开书籍时高优队列优先计算当前章及前后各 1 章（`< 30ms`），低优线程池静默计算全书页数；字号/行距变更时锚定当前段落 `char_offset` 重新定位，确保阅读位置零漂移。
   - **验收标准（DoD）**：加载 10MB 长篇小说首屏分页耗时 `< 50ms`；单元测试验证行首绝不出现禁则标点，连续切换字号后当前页首字偏移量一致。
 
-- [ ] **T23：实现 `glyphon` 文本渲染管线与 `page_curl.wgsl` 物理级 3D 仿真翻页**
+- [x] **T23：实现 `glyphon` 文本渲染管线与 `page_curl.wgsl` 物理级 3D 仿真翻页**
   - **前置依赖**：T07, T11, T22
   - **目标路径**：`rust-core/crates/vplib-reader/src/{render_pass.rs,pdf_bridge.rs}`、`rust-core/crates/vplib-reader/shaders/page_curl.wgsl`
   - **实现要求**：

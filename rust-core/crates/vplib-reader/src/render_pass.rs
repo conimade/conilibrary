@@ -1,0 +1,2766 @@
+//! Reader L3 render pass: glyphon text + paper background + highlights +
+//! images + header/footer chrome, composited through the page-curl shader.
+//!
+//! The CPU-side models (theme, plan, overlays, wave geometry, uniform layout
+//! and shader validation) are deliberately GPU independent so they can be
+//! unit tested on every host. The GPU half builds two offscreen page targets
+//! (current/next) once and re-renders them only when their content or theme
+//! changes; theme switches update uniforms/plans without rebuilding any GPU
+//! pipeline or offscreen texture.
+
+use std::collections::HashMap;
+use std::mem::size_of;
+
+use bytemuck::{Pod, Zeroable};
+use cosmic_text::{
+    Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping,
+    Style as CosmicStyle, SwashCache, Weight, Wrap,
+};
+use glyphon::{
+    Cache as GlyphonCache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer,
+    Viewport,
+};
+use thiserror::Error;
+
+use crate::layout::{LayoutLine, LayoutLineKind, PageLayout};
+use crate::sanitizer::TextStyle;
+
+/// Embedded WGSL shader for the two-page curl / cover / scroll composite.
+pub const PAGE_CURL_WGSL: &str = include_str!("../shaders/page_curl.wgsl");
+/// Height of the optional header status bar in page pixels.
+pub const HEADER_BAR_HEIGHT: f32 = 30.0;
+/// Height of the optional footer status bar in page pixels.
+pub const FOOTER_BAR_HEIGHT: f32 = 32.0;
+/// Default wave amplitude for wavy underlines.
+pub const DEFAULT_WAVE_AMPLITUDE: f32 = 1.5;
+/// Default wave wavelength for wavy underlines.
+pub const DEFAULT_WAVE_WAVELENGTH: f32 = 6.0;
+/// Default stroke thickness for wavy underlines.
+pub const DEFAULT_WAVE_THICKNESS: f32 = 1.4;
+
+const PAGE_TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+fn srgb_channel_to_linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Straight (non-premultiplied) sRGB color with 8-bit channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RgbaColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl RgbaColor {
+    pub const fn opaque(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Parses #RRGGBB or #RRGGBBAA (leading # optional).
+    pub fn from_hex(hex: &str) -> Result<Self, ThemeError> {
+        let trimmed = hex.trim();
+        let raw = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if raw.len() != 6 && raw.len() != 8 {
+            return Err(ThemeError::InvalidHex(hex.to_string()));
+        }
+        if !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ThemeError::InvalidHex(hex.to_string()));
+        }
+        let parse = |range: std::ops::Range<usize>| -> Result<u8, ThemeError> {
+            u8::from_str_radix(&raw[range], 16)
+                .map_err(|_| ThemeError::InvalidHex(hex.to_string()))
+        };
+        let r = parse(0..2)?;
+        let g = parse(2..4)?;
+        let b = parse(4..6)?;
+        let a = if raw.len() == 8 { parse(6..8)? } else { 255 };
+        Ok(Self { r, g, b, a })
+    }
+
+    pub fn to_hex(self) -> String {
+        if self.a == 255 {
+            format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+        } else {
+            format!("#{:02X}{:02X}{:02X}{:02X}", self.r, self.g, self.b, self.a)
+        }
+    }
+
+    pub fn with_alpha(self, alpha: u8) -> Self {
+        Self {
+            a: alpha,
+            ..self
+        }
+    }
+
+    /// Converts sRGB bytes into linear RGB + linear alpha for shader math.
+    pub fn to_linear(self) -> [f32; 4] {
+        [
+            srgb_channel_to_linear(self.r),
+            srgb_channel_to_linear(self.g),
+            srgb_channel_to_linear(self.b),
+            f32::from(self.a) / 255.0,
+        ]
+    }
+
+    pub fn to_cosmic(self) -> CosmicColor {
+        CosmicColor::rgba(self.r, self.g, self.b, self.a)
+    }
+
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |x: u8, y: u8| -> u8 {
+            (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Self {
+            r: mix(a.r, b.r),
+            g: mix(a.g, b.g),
+            b: mix(a.b, b.b),
+            a: mix(a.a, b.a),
+        }
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ThemeError {
+    #[error("invalid hex color: {0}")]
+    InvalidHex(String),
+}
+
+/// Procedural paper background style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaperStyle {
+    #[default]
+    Parchment,
+    EyeCare,
+    Night,
+}
+
+impl PaperStyle {
+    pub fn shader_mode(self) -> f32 {
+        match self {
+            Self::Parchment => 0.0,
+            Self::EyeCare => 1.0,
+            Self::Night => 2.0,
+        }
+    }
+
+    pub fn is_pure_black(self) -> bool {
+        matches!(self, Self::Night)
+    }
+}
+
+/// Complete reader theme (paper, ink, accents, highlight/underline colors,
+/// chrome bars and curl backside tint).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReaderTheme {
+    pub id: String,
+    pub name: String,
+    pub style: PaperStyle,
+    pub background: RgbaColor,
+    pub foreground: RgbaColor,
+    pub accent: RgbaColor,
+    pub highlight: RgbaColor,
+    pub underline: RgbaColor,
+    pub chrome_bar: RgbaColor,
+    pub chrome_foreground: RgbaColor,
+    pub paper_back: RgbaColor,
+    pub grain_strength: f32,
+    pub vignette_strength: f32,
+    pub font_size_sp: f32,
+    pub line_height: f32,
+}
+
+fn build_theme(
+    id: &str,
+    name: &str,
+    style: PaperStyle,
+    background: RgbaColor,
+    foreground: RgbaColor,
+    accent: RgbaColor,
+    grain_strength: f32,
+    vignette_strength: f32,
+) -> ReaderTheme {
+    let back_mix = if style.is_pure_black() { 0.055 } else { 0.07 };
+    ReaderTheme {
+        id: id.to_string(),
+        name: name.to_string(),
+        style,
+        background,
+        foreground,
+        accent,
+        highlight: accent.with_alpha(0x45),
+        underline: accent,
+        chrome_bar: RgbaColor::lerp(background, foreground, 0.07).with_alpha(255),
+        chrome_foreground: RgbaColor::lerp(foreground, background, 0.28).with_alpha(255),
+        paper_back: RgbaColor::lerp(background, RgbaColor::opaque(255, 255, 255), back_mix)
+            .with_alpha(255),
+        grain_strength,
+        vignette_strength,
+        font_size_sp: 18.0,
+        line_height: 1.6,
+    }
+}
+
+impl ReaderTheme {
+    /// Warm parchment preset matching the default ReaderThemeDto contract.
+    pub fn parchment() -> Self {
+        build_theme(
+            "parchment",
+            "羊皮纸",
+            PaperStyle::Parchment,
+            RgbaColor::opaque(0xF5, 0xEC, 0xD7),
+            RgbaColor::opaque(0x3B, 0x2F, 0x23),
+            RgbaColor::opaque(0xB8, 0x86, 0x0B),
+            0.055,
+            0.16,
+        )
+    }
+
+    /// Soft eye-care green preset.
+    pub fn eye_care() -> Self {
+        build_theme(
+            "eye_care",
+            "护眼绿",
+            PaperStyle::EyeCare,
+            RgbaColor::opaque(0xC7, 0xED, 0xCC),
+            RgbaColor::opaque(0x26, 0x35, 0x28),
+            RgbaColor::opaque(0x3F, 0x7D, 0x4E),
+            0.022,
+            0.09,
+        )
+    }
+
+    /// Pure-black night preset (#000000 background, no grain/vignette lift).
+    pub fn night() -> Self {
+        build_theme(
+            "night",
+            "纯黑夜间",
+            PaperStyle::Night,
+            RgbaColor::opaque(0x00, 0x00, 0x00),
+            RgbaColor::opaque(0xC9, 0xC9, 0xC9),
+            RgbaColor::opaque(0xD4, 0xAF, 0x37),
+            0.0,
+            0.0,
+        )
+    }
+
+    pub fn preset(id: &str) -> Option<Self> {
+        let key = id.trim().to_ascii_lowercase().replace('-', "_");
+        match key.as_str() {
+            "parchment" | "paper" | "default" => Some(Self::parchment()),
+            "eye_care" | "eyecare" | "green" => Some(Self::eye_care()),
+            "night" | "black" | "pure_black" | "night_black" => Some(Self::night()),
+            _ => None,
+        }
+    }
+
+    /// Builds a theme from the DTO hex fields, deriving overlay/chrome colors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hex(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        background_hex: &str,
+        foreground_hex: &str,
+        accent_hex: &str,
+        font_size_sp: f32,
+        line_height: f32,
+    ) -> Result<Self, ThemeError> {
+        let background = RgbaColor::from_hex(background_hex)?.with_alpha(255);
+        let foreground = RgbaColor::from_hex(foreground_hex)?.with_alpha(255);
+        let accent = RgbaColor::from_hex(accent_hex)?.with_alpha(255);
+        let style = if background.r == 0 && background.g == 0 && background.b == 0 {
+            PaperStyle::Night
+        } else if background.g > background.r && background.g >= background.b {
+            PaperStyle::EyeCare
+        } else {
+            PaperStyle::Parchment
+        };
+        let (grain_strength, vignette_strength) = match style {
+            PaperStyle::Parchment => (0.055, 0.16),
+            PaperStyle::EyeCare => (0.022, 0.09),
+            PaperStyle::Night => (0.0, 0.0),
+        };
+        let mut theme = build_theme(
+            &id.into(),
+            &name.into(),
+            style,
+            background,
+            foreground,
+            accent,
+            grain_strength,
+            vignette_strength,
+        );
+        theme.font_size_sp = if font_size_sp.is_finite() {
+            font_size_sp.max(1.0)
+        } else {
+            18.0
+        };
+        theme.line_height = if line_height.is_finite() {
+            line_height.max(1.0)
+        } else {
+            1.6
+        };
+        Ok(theme)
+    }
+
+    pub fn is_pure_black_background(&self) -> bool {
+        self.style.is_pure_black()
+            && self.background.r == 0
+            && self.background.g == 0
+            && self.background.b == 0
+    }
+
+    /// True when switching from self to next only changes colors, not GPU
+    /// resources (all themes share the same pipeline/target formats).
+    pub fn can_hot_switch_to(&self, next: &Self) -> bool {
+        self.font_size_sp == next.font_size_sp || (self.font_size_sp > 0.0 && next.font_size_sp > 0.0)
+    }
+}
+
+/// Axis-aligned rectangle in page pixels (top-left origin).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.width > 0.0 && self.height > 0.0
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x <= self.right() && y >= self.y && y <= self.bottom()
+    }
+}
+
+/// Reader page-turn mode selected by the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageTurnMode {
+    #[default]
+    Curl3D,
+    SmoothCover,
+    VerticalScroll,
+}
+
+impl PageTurnMode {
+    pub fn shader_mode(self) -> u32 {
+        match self {
+            Self::Curl3D => 0,
+            Self::SmoothCover => 1,
+            Self::VerticalScroll => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Curl3D => "Curl3D",
+            Self::SmoothCover => "SmoothCover",
+            Self::VerticalScroll => "VerticalScroll",
+        }
+    }
+}
+
+/// Per-frame page turn state driving the page-curl shader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageCurlState {
+    pub mode: PageTurnMode,
+    pub progress: f32,
+    pub pointer_start: [f32; 2],
+    pub pointer_current: [f32; 2],
+    pub radius: f32,
+    pub shadow_strength: f32,
+    pub vertical_offset: f32,
+}
+
+impl Default for PageCurlState {
+    fn default() -> Self {
+        Self {
+            mode: PageTurnMode::Curl3D,
+            progress: 0.0,
+            pointer_start: [0.0, 0.0],
+            pointer_current: [0.0, 0.0],
+            radius: 72.0,
+            shadow_strength: 0.85,
+            vertical_offset: 0.0,
+        }
+    }
+}
+
+impl PageCurlState {
+    pub fn new(mode: PageTurnMode, progress: f32) -> Self {
+        Self {
+            mode,
+            progress,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_pointer(mut self, start: [f32; 2], current: [f32; 2]) -> Self {
+        self.pointer_start = start;
+        self.pointer_current = current;
+        self
+    }
+
+    pub fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    pub fn with_shadow(mut self, shadow_strength: f32) -> Self {
+        self.shadow_strength = shadow_strength;
+        self
+    }
+
+    pub fn with_vertical_offset(mut self, offset: f32) -> Self {
+        self.vertical_offset = offset;
+        self
+    }
+
+    fn sanitize_pair(pair: [f32; 2]) -> [f32; 2] {
+        [
+            if pair[0].is_finite() { pair[0] } else { 0.0 },
+            if pair[1].is_finite() { pair[1] } else { 0.0 },
+        ]
+    }
+
+    pub fn clamped(&self) -> Self {
+        let progress = if self.progress.is_finite() {
+            self.progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let radius = if self.radius.is_finite() {
+            self.radius.clamp(1.0, 4096.0)
+        } else {
+            72.0
+        };
+        let shadow = if self.shadow_strength.is_finite() {
+            self.shadow_strength.clamp(0.0, 1.0)
+        } else {
+            0.85
+        };
+        let vertical = if self.vertical_offset.is_finite() {
+            self.vertical_offset.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            mode: self.mode,
+            progress,
+            pointer_start: Self::sanitize_pair(self.pointer_start),
+            pointer_current: Self::sanitize_pair(self.pointer_current),
+            radius,
+            shadow_strength: shadow,
+            vertical_offset: vertical,
+        }
+    }
+
+    /// Progress value actually used for the current mode.
+    pub fn applied_progress(&self) -> f32 {
+        let clamped = self.clamped();
+        match clamped.mode {
+            PageTurnMode::VerticalScroll => clamped.vertical_offset,
+            _ => clamped.progress,
+        }
+    }
+
+    /// True when no page turn overlay needs to remain active.
+    pub fn is_settled(&self) -> bool {
+        let progress = self.applied_progress();
+        progress <= 0.0001 || progress >= 0.9999
+    }
+
+    /// Builds the exact 80-byte uniform consumed by page_curl.wgsl.
+    pub fn to_uniform(
+        &self,
+        width: f32,
+        height: f32,
+        paper_tint: [f32; 4],
+        encode_srgb: bool,
+    ) -> PageCurlUniform {
+        let state = self.clamped();
+        PageCurlUniform {
+            screen_size: [width.max(1.0), height.max(1.0)],
+            pointer_start: state.pointer_start,
+            pointer_current: state.pointer_current,
+            progress: state.progress,
+            radius: state.radius,
+            shadow_strength: state.shadow_strength,
+            mode: state.mode.shader_mode(),
+            vertical_offset: state.vertical_offset,
+            encode_srgb: if encode_srgb { 1.0 } else { 0.0 },
+            _pad1: 0.0,
+            _pad2: 0.0,
+            _pad3: 0.0,
+            _pad4: 0.0,
+            paper_tint,
+        }
+    }
+}
+
+/// Uniform layout shared with page_curl.wgsl (80 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct PageCurlUniform {
+    pub screen_size: [f32; 2],
+    pub pointer_start: [f32; 2],
+    pub pointer_current: [f32; 2],
+    pub progress: f32,
+    pub radius: f32,
+    pub shadow_strength: f32,
+    pub mode: u32,
+    pub vertical_offset: f32,
+    pub encode_srgb: f32,
+    pub _pad1: f32,
+    pub _pad2: f32,
+    pub _pad3: f32,
+    pub _pad4: f32,
+    pub paper_tint: [f32; 4],
+}
+
+/// Highlight/annotation range over chapter character offsets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HighlightRange {
+    pub char_offset_start: u64,
+    pub char_offset_end: u64,
+    pub color: Option<RgbaColor>,
+}
+
+impl HighlightRange {
+    pub fn new(char_offset_start: u64, char_offset_end: u64) -> Self {
+        Self {
+            char_offset_start,
+            char_offset_end,
+            color: None,
+        }
+    }
+
+    pub fn with_color(mut self, color: RgbaColor) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+/// Wavy underline range over chapter character offsets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WavyUnderlineRange {
+    pub char_offset_start: u64,
+    pub char_offset_end: u64,
+    pub color: Option<RgbaColor>,
+    pub amplitude: f32,
+    pub wavelength: f32,
+    pub thickness: f32,
+}
+
+impl WavyUnderlineRange {
+    pub fn new(char_offset_start: u64, char_offset_end: u64) -> Self {
+        Self {
+            char_offset_start,
+            char_offset_end,
+            color: None,
+            amplitude: DEFAULT_WAVE_AMPLITUDE,
+            wavelength: DEFAULT_WAVE_WAVELENGTH,
+            thickness: DEFAULT_WAVE_THICKNESS,
+        }
+    }
+
+    pub fn with_color(mut self, color: RgbaColor) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    pub fn with_wave(mut self, amplitude: f32, wavelength: f32, thickness: f32) -> Self {
+        self.amplitude = amplitude.max(0.0);
+        self.wavelength = wavelength.max(1.0);
+        self.thickness = thickness.max(0.5);
+        self
+    }
+}
+
+/// Header/footer status bar content.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReaderChrome {
+    pub header: String,
+    pub footer: String,
+    pub show_header: bool,
+    pub show_footer: bool,
+    pub progress: Option<f32>,
+}
+
+impl ReaderChrome {
+    pub fn new(header: impl Into<String>, footer: impl Into<String>) -> Self {
+        let header = header.into();
+        let footer = footer.into();
+        let show_header = !header.is_empty();
+        let show_footer = !footer.is_empty();
+        Self {
+            header,
+            footer,
+            show_header,
+            show_footer,
+            progress: None,
+        }
+    }
+
+    pub fn with_header(mut self, header: impl Into<String>) -> Self {
+        self.header = header.into();
+        self.show_header = !self.header.is_empty();
+        self
+    }
+
+    pub fn with_footer(mut self, footer: impl Into<String>) -> Self {
+        self.footer = footer.into();
+        self.show_footer = !self.footer.is_empty();
+        self
+    }
+
+    pub fn with_progress(mut self, progress: f32) -> Self {
+        self.progress = Some(if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        });
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextRole {
+    Body,
+    Header,
+    Footer,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextSpanPlan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub color: RgbaColor,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLinePlan {
+    pub spans: Vec<TextSpanPlan>,
+    pub x: f32,
+    pub y: f32,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub role: TextRole,
+    pub max_width: Option<f32>,
+}
+
+impl TextLinePlan {
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColoredRect {
+    pub rect: Rect,
+    pub color: RgbaColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WavyStroke {
+    pub x0: f32,
+    pub x1: f32,
+    pub y: f32,
+    pub amplitude: f32,
+    pub wavelength: f32,
+    pub thickness: f32,
+    pub color: RgbaColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaveSegment {
+    pub start: [f32; 2],
+    pub end: [f32; 2],
+    pub thickness: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImagePlacement {
+    pub src: String,
+    pub rect: Rect,
+}
+
+/// Fully resolved CPU render plan for one page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageRenderPlan {
+    pub size: [f32; 2],
+    pub content_origin: [f32; 2],
+    pub background: RgbaColor,
+    pub highlight_rects: Vec<ColoredRect>,
+    pub underline_strokes: Vec<WavyStroke>,
+    pub divider_rects: Vec<ColoredRect>,
+    pub image_rects: Vec<ImagePlacement>,
+    pub image_placeholder_rects: Vec<ColoredRect>,
+    pub header_bar: Option<ColoredRect>,
+    pub footer_bar: Option<ColoredRect>,
+    pub progress_track: Option<ColoredRect>,
+    pub progress_fill: Option<ColoredRect>,
+    pub text_lines: Vec<TextLinePlan>,
+}
+
+/// Input content for one page slot of the renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageContent {
+    pub layout: PageLayout,
+    pub chrome: ReaderChrome,
+    pub highlights: Vec<HighlightRange>,
+    pub underlines: Vec<WavyUnderlineRange>,
+}
+
+impl PageContent {
+    pub fn new(layout: PageLayout) -> Self {
+        Self {
+            layout,
+            chrome: ReaderChrome::default(),
+            highlights: Vec::new(),
+            underlines: Vec::new(),
+        }
+    }
+
+    pub fn with_chrome(mut self, chrome: ReaderChrome) -> Self {
+        self.chrome = chrome;
+        self
+    }
+
+    pub fn with_highlights(mut self, highlights: Vec<HighlightRange>) -> Self {
+        self.highlights = highlights;
+        self
+    }
+
+    pub fn with_underlines(mut self, underlines: Vec<WavyUnderlineRange>) -> Self {
+        self.underlines = underlines;
+        self
+    }
+
+    pub fn add_highlight(&mut self, range: HighlightRange) {
+        self.highlights.push(range);
+    }
+
+    pub fn add_underline(&mut self, range: WavyUnderlineRange) {
+        self.underlines.push(range);
+    }
+}
+
+/// Converts style flags to a compact grouping key.
+fn style_key(style: TextStyle) -> (bool, bool, bool) {
+    (style.bold, style.italic, style.code)
+}
+
+/// Returns horizontal runs (absolute page x start/end) whose glyphs fall
+/// inside [start, end) for one layout line.
+fn glyph_runs_in_line(
+    line: &LayoutLine,
+    line_base_x: f32,
+    start: u64,
+    end: u64,
+) -> Vec<(f32, f32)> {
+    let mut runs = Vec::new();
+    if end <= start {
+        return runs;
+    }
+    let mut current: Option<(f32, f32)> = None;
+    for glyph in &line.glyphs {
+        let inside = glyph.char_offset >= start && glyph.char_offset < end;
+        if inside {
+            let gx = line_base_x + glyph.x;
+            let gw = glyph.width.max(0.5);
+            match current.as_mut() {
+                Some((_, run_end)) => {
+                    if gx + gw > *run_end {
+                        *run_end = gx + gw;
+                    }
+                }
+                None => current = Some((gx, gx + gw)),
+            }
+        } else if let Some(run) = current.take() {
+            runs.push(run);
+        }
+    }
+    if let Some(run) = current {
+        runs.push(run);
+    }
+    runs
+}
+
+fn clip_rect(rect: Rect, page: [f32; 2]) -> Option<Rect> {
+    let x0 = rect.x.max(0.0);
+    let y0 = rect.y.max(0.0);
+    let x1 = rect.right().min(page[0]);
+    let y1 = rect.bottom().min(page[1]);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+/// Builds the complete render plan for one page.
+pub fn build_page_plan(
+    content: &PageContent,
+    theme: &ReaderTheme,
+    page_size: [f32; 2],
+) -> PageRenderPlan {
+    let page_w = page_size[0].max(1.0);
+    let page_h = page_size[1].max(1.0);
+    let layout = &content.layout;
+    let content_w = layout.width.max(1.0);
+    let content_h = layout.height.max(1.0);
+    let padding_x = ((page_w - content_w) * 0.5).max(0.0);
+    let padding_y = ((page_h - content_h) * 0.5).max(0.0);
+
+    let mut highlight_rects = Vec::new();
+    let mut underline_strokes = Vec::new();
+    let mut divider_rects = Vec::new();
+    let mut image_rects = Vec::new();
+    let mut image_placeholder_rects = Vec::new();
+    let mut text_lines = Vec::new();
+
+    for line in &layout.lines {
+        let line_base_x = padding_x + line.x;
+        let line_base_y = padding_y + line.y;
+        match &line.kind {
+            LayoutLineKind::Text => {
+                // Highlight rectangles.
+                for range in &content.highlights {
+                    let color = range.color.unwrap_or(theme.highlight);
+                    for (run_start, run_end) in glyph_runs_in_line(
+                        line,
+                        line_base_x,
+                        range.char_offset_start,
+                        range.char_offset_end,
+                    ) {
+                        let rect = Rect::new(
+                            run_start,
+                            line_base_y + line.height * 0.08,
+                            (run_end - run_start).max(1.0),
+                            (line.height * 0.84).max(1.0),
+                        );
+                        if let Some(rect) = clip_rect(rect, [page_w, page_h]) {
+                            highlight_rects.push(ColoredRect { rect, color });
+                        }
+                    }
+                }
+
+                // Wavy underline strokes.
+                for range in &content.underlines {
+                    let color = range.color.unwrap_or(theme.underline);
+                    let baseline = line_base_y + line.height * 0.86;
+                    for (run_start, run_end) in glyph_runs_in_line(
+                        line,
+                        line_base_x,
+                        range.char_offset_start,
+                        range.char_offset_end,
+                    ) {
+                        if run_end - run_start < 0.5 {
+                            continue;
+                        }
+                        underline_strokes.push(WavyStroke {
+                            x0: run_start,
+                            x1: run_end,
+                            y: baseline,
+                            amplitude: range.amplitude.max(0.0),
+                            wavelength: range.wavelength.max(1.0),
+                            thickness: range.thickness.max(0.5),
+                            color,
+                        });
+                    }
+                }
+
+                // Body text spans grouped by consecutive style.
+                let mut spans: Vec<TextSpanPlan> = Vec::new();
+                for glyph in &line.glyphs {
+                    let key = style_key(glyph.style);
+                    let extend = spans.last().is_some_and(|span| {
+                        (span.bold, span.italic, span.code) == key
+                    });
+                    if extend {
+                        if let Some(span) = spans.last_mut() {
+                            span.text.push(glyph.ch);
+                        }
+                    } else {
+                        spans.push(TextSpanPlan {
+                            text: glyph.ch.to_string(),
+                            bold: key.0,
+                            italic: key.1,
+                            code: key.2,
+                            color: theme.foreground,
+                        });
+                    }
+                }
+                if !spans.is_empty() {
+                    text_lines.push(TextLinePlan {
+                        spans,
+                        x: line_base_x,
+                        y: line_base_y,
+                        font_size: line.font_size.max(1.0),
+                        line_height: line.height.max(line.font_size.max(1.0) * 1.05),
+                        role: TextRole::Body,
+                        max_width: Some((content_w - line.x).max(1.0)),
+                    });
+                }
+            }
+            LayoutLineKind::Image { src } => {
+                let rect = Rect::new(
+                    line_base_x,
+                    line_base_y,
+                    line.width.max(1.0),
+                    line.height.max(1.0),
+                );
+                image_placeholder_rects.push(ColoredRect {
+                    rect,
+                    color: theme.chrome_bar.with_alpha(210),
+                });
+                image_rects.push(ImagePlacement {
+                    src: src.clone(),
+                    rect,
+                });
+            }
+            LayoutLineKind::Divider => {
+                let width = (line.width.max(1.0) * 0.62).max(1.0);
+                let x = line_base_x + (line.width.max(1.0) - width) * 0.5;
+                let y = line_base_y + line.height * 0.5 - 0.75;
+                divider_rects.push(ColoredRect {
+                    rect: Rect::new(x, y, width, 1.5),
+                    color: theme.foreground.with_alpha(90),
+                });
+            }
+        }
+    }
+
+    // Header / footer status bars.
+    let chrome_px = padding_x.max(12.0);
+    let mut header_bar = None;
+    if content.chrome.show_header && !content.chrome.header.is_empty() {
+        let rect = Rect::new(0.0, 0.0, page_w, HEADER_BAR_HEIGHT);
+        header_bar = Some(ColoredRect {
+            rect,
+            color: theme.chrome_bar,
+        });
+        text_lines.push(TextLinePlan {
+            spans: vec![TextSpanPlan {
+                text: content.chrome.header.clone(),
+                bold: false,
+                italic: false,
+                code: false,
+                color: theme.chrome_foreground,
+            }],
+            x: chrome_px,
+            y: 7.0,
+            font_size: 11.0,
+            line_height: 16.0,
+            role: TextRole::Header,
+            max_width: Some((page_w - chrome_px * 2.0).max(1.0)),
+        });
+    }
+
+    let mut footer_bar = None;
+    if content.chrome.show_footer && !content.chrome.footer.is_empty() {
+        let rect = Rect::new(0.0, page_h - FOOTER_BAR_HEIGHT, page_w, FOOTER_BAR_HEIGHT);
+        footer_bar = Some(ColoredRect {
+            rect,
+            color: theme.chrome_bar,
+        });
+        text_lines.push(TextLinePlan {
+            spans: vec![TextSpanPlan {
+                text: content.chrome.footer.clone(),
+                bold: false,
+                italic: false,
+                code: false,
+                color: theme.chrome_foreground,
+            }],
+            x: chrome_px,
+            y: page_h - FOOTER_BAR_HEIGHT + 7.0,
+            font_size: 11.0,
+            line_height: 16.0,
+            role: TextRole::Footer,
+            max_width: Some((page_w - chrome_px * 2.0).max(1.0)),
+        });
+    }
+
+    let mut progress_track = None;
+    let mut progress_fill = None;
+    if let Some(progress) = content.chrome.progress {
+        let p = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let track = Rect::new(0.0, page_h - 3.0, page_w, 3.0);
+        progress_track = Some(ColoredRect {
+            rect: track,
+            color: theme.chrome_bar.with_alpha(190),
+        });
+        if p > 0.0 {
+            progress_fill = Some(ColoredRect {
+                rect: Rect::new(0.0, page_h - 3.0, page_w * p, 3.0),
+                color: theme.accent,
+            });
+        }
+    }
+
+    PageRenderPlan {
+        size: [page_w, page_h],
+        content_origin: [padding_x, padding_y],
+        background: theme.background,
+        highlight_rects,
+        underline_strokes,
+        divider_rects,
+        image_rects,
+        image_placeholder_rects,
+        header_bar,
+        footer_bar,
+        progress_track,
+        progress_fill,
+        text_lines,
+    }
+}
+
+/// Expands a wavy underline stroke into short line segments following a sine
+/// wave. Segment count stays bounded even for very long underlines.
+pub fn expand_wavy_stroke(stroke: &WavyStroke) -> Vec<WaveSegment> {
+    let mut segments = Vec::new();
+    let span = stroke.x1 - stroke.x0;
+    if span <= 0.0 || !span.is_finite() {
+        return segments;
+    }
+    let wavelength = stroke.wavelength.max(1.0);
+    let step = (wavelength / 8.0).max(0.75);
+    let raw_steps = (span / step).ceil();
+    let steps = if raw_steps.is_finite() {
+        (raw_steps as usize).clamp(1, 4096)
+    } else {
+        1
+    };
+    let amplitude = if stroke.amplitude.is_finite() {
+        stroke.amplitude.max(0.0)
+    } else {
+        0.0
+    };
+    let thickness = stroke.thickness.max(0.5);
+    let mut prev = [stroke.x0, stroke.y];
+    for index in 1..=steps {
+        let t = index as f32 / steps as f32;
+        let x = stroke.x0 + span * t;
+        let phase = (x - stroke.x0) / wavelength * std::f32::consts::TAU;
+        let y = stroke.y + phase.sin() * amplitude;
+        let point = [x, y];
+        segments.push(WaveSegment {
+            start: prev,
+            end: point,
+            thickness,
+        });
+        prev = point;
+    }
+    segments
+}
+
+fn to_ndc(x: f32, y: f32, page_size: [f32; 2]) -> [f32; 2] {
+    let w = page_size[0].max(1.0);
+    let h = page_size[1].max(1.0);
+    [x / w * 2.0 - 1.0, 1.0 - y / h * 2.0]
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct OverlayVertex {
+    pos: [f32; 2],
+    color: [f32; 4],
+}
+
+impl OverlayVertex {
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+            wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &ATTRIBUTES,
+        }
+    }
+}
+
+fn push_colored_quad(
+    vertices: &mut Vec<OverlayVertex>,
+    rect: Rect,
+    color: [f32; 4],
+    page_size: [f32; 2],
+) {
+    if !rect.is_valid() {
+        return;
+    }
+    let tl = to_ndc(rect.x, rect.y, page_size);
+    let tr = to_ndc(rect.right(), rect.y, page_size);
+    let br = to_ndc(rect.right(), rect.bottom(), page_size);
+    let bl = to_ndc(rect.x, rect.bottom(), page_size);
+    let vertex = |pos: [f32; 2]| OverlayVertex { pos, color };
+    vertices.push(vertex(tl));
+    vertices.push(vertex(tr));
+    vertices.push(vertex(br));
+    vertices.push(vertex(tl));
+    vertices.push(vertex(br));
+    vertices.push(vertex(bl));
+}
+
+fn push_wave_segment(
+    vertices: &mut Vec<OverlayVertex>,
+    segment: WaveSegment,
+    color: [f32; 4],
+    page_size: [f32; 2],
+) {
+    let dx = segment.end[0] - segment.start[0];
+    let dy = segment.end[1] - segment.start[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 0.0001 {
+        return;
+    }
+    let nx = -dy / len * segment.thickness * 0.5;
+    let ny = dx / len * segment.thickness * 0.5;
+    let a = to_ndc(segment.start[0] + nx, segment.start[1] + ny, page_size);
+    let b = to_ndc(segment.end[0] + nx, segment.end[1] + ny, page_size);
+    let c = to_ndc(segment.end[0] - nx, segment.end[1] - ny, page_size);
+    let d = to_ndc(segment.start[0] - nx, segment.start[1] - ny, page_size);
+    let vertex = |pos: [f32; 2]| OverlayVertex { pos, color };
+    vertices.push(vertex(a));
+    vertices.push(vertex(b));
+    vertices.push(vertex(c));
+    vertices.push(vertex(a));
+    vertices.push(vertex(c));
+    vertices.push(vertex(d));
+}
+
+/// Converts the CPU plan's solid/wavy overlays into GPU overlay vertices.
+pub(crate) fn build_overlay_vertices(
+    plan: &PageRenderPlan,
+    page_size: [f32; 2],
+) -> Vec<OverlayVertex> {
+    let mut vertices = Vec::new();
+    for colored in &plan.highlight_rects {
+        push_colored_quad(
+            &mut vertices,
+            colored.rect,
+            colored.color.to_linear(),
+            page_size,
+        );
+    }
+    for colored in &plan.image_placeholder_rects {
+        push_colored_quad(
+            &mut vertices,
+            colored.rect,
+            colored.color.to_linear(),
+            page_size,
+        );
+    }
+    for colored in &plan.divider_rects {
+        push_colored_quad(
+            &mut vertices,
+            colored.rect,
+            colored.color.to_linear(),
+            page_size,
+        );
+    }
+    for stroke in &plan.underline_strokes {
+        let color = stroke.color.to_linear();
+        for segment in expand_wavy_stroke(stroke) {
+            push_wave_segment(&mut vertices, segment, color, page_size);
+        }
+    }
+    for colored in [&plan.header_bar, &plan.footer_bar]
+        .into_iter()
+        .flatten()
+    {
+        push_colored_quad(
+            &mut vertices,
+            colored.rect,
+            colored.color.to_linear(),
+            page_size,
+        );
+    }
+    for colored in [&plan.progress_track, &plan.progress_fill]
+        .into_iter()
+        .flatten()
+    {
+        push_colored_quad(
+            &mut vertices,
+            colored.rect,
+            colored.color.to_linear(),
+            page_size,
+        );
+    }
+    vertices
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct ImageVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+}
+
+impl ImageVertex {
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+            wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &ATTRIBUTES,
+        }
+    }
+}
+
+fn build_image_vertices(placement: &ImagePlacement, page_size: [f32; 2]) -> [ImageVertex; 6] {
+    let rect = placement.rect;
+    let tl = to_ndc(rect.x, rect.y, page_size);
+    let tr = to_ndc(rect.right(), rect.y, page_size);
+    let br = to_ndc(rect.right(), rect.bottom(), page_size);
+    let bl = to_ndc(rect.x, rect.bottom(), page_size);
+    [
+        ImageVertex {
+            pos: tl,
+            uv: [0.0, 0.0],
+        },
+        ImageVertex {
+            pos: tr,
+            uv: [1.0, 0.0],
+        },
+        ImageVertex {
+            pos: br,
+            uv: [1.0, 1.0],
+        },
+        ImageVertex {
+            pos: tl,
+            uv: [0.0, 0.0],
+        },
+        ImageVertex {
+            pos: br,
+            uv: [1.0, 1.0],
+        },
+        ImageVertex {
+            pos: bl,
+            uv: [0.0, 1.0],
+        },
+    ]
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct PaperUniform {
+    base_color: [f32; 4],
+    grain_color: [f32; 4],
+    accent: [f32; 4],
+    screen_size: [f32; 2],
+    paper_mode: f32,
+    vignette: f32,
+}
+
+fn paper_uniform_for_theme(theme: &ReaderTheme, width: f32, height: f32) -> PaperUniform {
+    let base_color = theme.background.to_linear();
+    let grain_rgb = match theme.style {
+        PaperStyle::Parchment => RgbaColor::lerp(theme.foreground, theme.background, 0.55),
+        PaperStyle::EyeCare => RgbaColor::lerp(theme.accent, theme.background, 0.6),
+        PaperStyle::Night => RgbaColor::opaque(0, 0, 0),
+    };
+    let linear = grain_rgb.to_linear();
+    let grain_alpha = if theme.style.is_pure_black() {
+        0.0
+    } else {
+        theme.grain_strength.max(0.0)
+    };
+    PaperUniform {
+        base_color,
+        grain_color: [linear[0], linear[1], linear[2], grain_alpha],
+        accent: theme.accent.to_linear(),
+        screen_size: [width.max(1.0), height.max(1.0)],
+        paper_mode: theme.style.shader_mode(),
+        vignette: if theme.style.is_pure_black() {
+            0.0
+        } else {
+            theme.vignette_strength.max(0.0)
+        },
+    }
+}
+
+const PAPER_WGSL: &str = r#"
+struct PaperUniform {
+    base_color: vec4<f32>,
+    grain_color: vec4<f32>,
+    accent: vec4<f32>,
+    screen_size: vec2<f32>,
+    paper_mode: f32,
+    vignette: f32,
+};
+
+@group(0) @binding(0) var<uniform> paper: PaperUniform;
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let corner = corners[vertex_index];
+    var out: VertexOutput;
+    out.clip_position = vec4<f32>(corner, 0.0, 1.0);
+    out.uv = vec2<f32>((corner.x + 1.0) * 0.5, (1.0 - corner.y) * 0.5);
+    return out;
+}
+
+fn hash21(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 = p3 + dot(p3, vec3<f32>(p3.y, p3.z, p3.x) + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let size = max(paper.screen_size, vec2<f32>(1.0));
+    let pixel = in.uv * size;
+    var color = paper.base_color.rgb;
+
+    if (paper.paper_mode < 0.5) {
+        // Parchment: warm mottled fibres plus a faint centered glow.
+        let broad = value_noise(pixel / 90.0);
+        let fine = value_noise(pixel / 14.0 + vec2<f32>(7.3, 2.1));
+        let streak = value_noise(vec2<f32>(pixel.x / 140.0, pixel.y / 6.0));
+        let grain = (broad * 0.55 + fine * 0.30 + streak * 0.15) - 0.5;
+        color = color + paper.grain_color.rgb * grain * paper.grain_color.a;
+        let center = smoothstep(0.9, 0.0, length(in.uv - vec2<f32>(0.5)));
+        color = color * (1.0 + 0.03 * center);
+        let edge = smoothstep(0.35, 1.0, length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.05, 1.12)));
+        color = color * (1.0 - paper.vignette * edge);
+    } else if (paper.paper_mode < 1.5) {
+        // Eye-care green: gentle vertical gradient with minimal grain.
+        let t = clamp(in.uv.y, 0.0, 1.0);
+        color = mix(color * 1.02, color * 0.97, t);
+        let noise = value_noise(pixel / 42.0) - 0.5;
+        color = color + paper.grain_color.rgb * noise * paper.grain_color.a;
+        let edge = smoothstep(0.4, 1.0, length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.05, 1.12)));
+        color = color * (1.0 - paper.vignette * edge);
+    } else {
+        // Pure black night: exact base color with no grain or vignette lift.
+        color = paper.base_color.rgb;
+    }
+    color = max(color, vec3<f32>(0.0));
+    return vec4<f32>(color, 1.0);
+}
+"#;
+
+const OVERLAY_WGSL: &str = r#"
+struct VertexInput {
+    @location(0) position: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.clip_position = vec4<f32>(in.position, 0.0, 1.0);
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+
+const IMAGE_WGSL: &str = r#"
+struct VertexInput {
+    @location(0) position: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(0) @binding(0) var image_texture: texture_2d<f32>;
+@group(0) @binding(1) var image_sampler: sampler;
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.clip_position = vec4<f32>(in.position, 0.0, 1.0);
+    out.uv = in.uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(image_texture, image_sampler, in.uv);
+}
+"#;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ImageUploadError {
+    #[error("invalid image dimensions: {width}x{height}")]
+    InvalidDimensions { width: u32, height: u32 },
+    #[error("image RGBA buffer length {actual} does not match expected {expected}")]
+    InvalidLength { expected: usize, actual: usize },
+}
+
+struct ImageResource {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+fn build_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    vertex_buffers: &[wgpu::VertexBufferLayout<'static>],
+    target_format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: vertex_buffers,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn create_page_targets(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> ([wgpu::Texture; 2], [wgpu::TextureView; 2]) {
+    let create = || {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vplib-reader-page-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: PAGE_TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    };
+    let (t0, v0) = create();
+    let (t1, v1) = create();
+    ([t0, t1], [v0, v1])
+}
+
+/// GPU renderer for L3 reader pages. Owns two offscreen page targets and the
+/// page-curl composite pipeline.
+pub struct ReaderRenderPass {
+    format: wgpu::TextureFormat,
+    page_size: [u32; 2],
+    theme: ReaderTheme,
+    encode_srgb_output: bool,
+
+    page_textures: [wgpu::Texture; 2],
+    page_views: [wgpu::TextureView; 2],
+
+    paper_pipeline: wgpu::RenderPipeline,
+    paper_bind_group: wgpu::BindGroup,
+    paper_uniform: wgpu::Buffer,
+
+    overlay_pipeline: wgpu::RenderPipeline,
+
+    image_pipeline: wgpu::RenderPipeline,
+    image_bind_group_layout: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    images: HashMap<String, ImageResource>,
+
+    curl_pipeline: wgpu::RenderPipeline,
+    curl_bind_group: wgpu::BindGroup,
+    curl_uniform: wgpu::Buffer,
+    curl_bind_group_layout: wgpu::BindGroupLayout,
+
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    text_atlas: TextAtlas,
+    text_renderer: TextRenderer,
+    text_viewport: Viewport,
+
+    contents: [Option<PageContent>; 2],
+    plans: [Option<PageRenderPlan>; 2],
+    page_dirty: [bool; 2],
+}
+
+impl ReaderRenderPass {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        output_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        theme: ReaderTheme,
+    ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+
+        // ---- Paper procedural background pipeline ----
+        let paper_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vplib-reader-paper-shader"),
+            source: wgpu::ShaderSource::Wgsl(PAPER_WGSL.into()),
+        });
+        let paper_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vplib-reader-paper-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let paper_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vplib-reader-paper-pipeline-layout"),
+            bind_group_layouts: &[&paper_bgl],
+            push_constant_ranges: &[],
+        });
+        let paper_pipeline = build_pipeline(
+            device,
+            "vplib-reader-paper-pipeline",
+            &paper_shader,
+            &paper_layout,
+            &[],
+            PAGE_TARGET_FORMAT,
+            wgpu::BlendState::REPLACE,
+        );
+        let paper_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vplib-reader-paper-uniform"),
+            size: size_of::<PaperUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let initial_paper = paper_uniform_for_theme(&theme, width as f32, height as f32);
+        queue.write_buffer(&paper_uniform, 0, bytemuck::bytes_of(&initial_paper));
+        let paper_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vplib-reader-paper-bind-group"),
+            layout: &paper_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: paper_uniform.as_entire_binding(),
+            }],
+        });
+
+        // ---- Overlay (rects + wavy underlines) pipeline ----
+        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vplib-reader-overlay-shader"),
+            source: wgpu::ShaderSource::Wgsl(OVERLAY_WGSL.into()),
+        });
+        let overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vplib-reader-overlay-pipeline-layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+        let overlay_vertex_layouts = [OverlayVertex::layout()];
+        let overlay_pipeline = build_pipeline(
+            device,
+            "vplib-reader-overlay-pipeline",
+            &overlay_shader,
+            &overlay_layout,
+            &overlay_vertex_layouts,
+            PAGE_TARGET_FORMAT,
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+
+        // ---- Image pipeline ----
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vplib-reader-image-shader"),
+            source: wgpu::ShaderSource::Wgsl(IMAGE_WGSL.into()),
+        });
+        let image_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vplib-reader-image-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vplib-reader-image-pipeline-layout"),
+            bind_group_layouts: &[&image_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let image_vertex_layouts = [ImageVertex::layout()];
+        let image_pipeline = build_pipeline(
+            device,
+            "vplib-reader-image-pipeline",
+            &image_shader,
+            &image_layout,
+            &image_vertex_layouts,
+            PAGE_TARGET_FORMAT,
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vplib-reader-image-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        // ---- Page curl composite pipeline ----
+        let curl_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vplib-reader-page-curl-shader"),
+            source: wgpu::ShaderSource::Wgsl(PAGE_CURL_WGSL.into()),
+        });
+        let curl_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vplib-reader-page-curl-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let curl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vplib-reader-page-curl-pipeline-layout"),
+            bind_group_layouts: &[&curl_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let curl_pipeline = build_pipeline(
+            device,
+            "vplib-reader-page-curl-pipeline",
+            &curl_shader,
+            &curl_layout,
+            &[],
+            output_format,
+            wgpu::BlendState::REPLACE,
+        );
+        let curl_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vplib-reader-page-curl-uniform"),
+            size: size_of::<PageCurlUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let initial_curl = PageCurlState::default().to_uniform(
+            width as f32,
+            height as f32,
+            theme.paper_back.to_linear(),
+            !output_format.is_srgb(),
+        );
+        queue.write_buffer(&curl_uniform, 0, bytemuck::bytes_of(&initial_curl));
+        let page_textures_views = create_page_targets(device, width, height);
+        let page_textures = page_textures_views.0;
+        let page_views = page_textures_views.1;
+        let curl_bind_group = Self::create_curl_bind_group(
+            device,
+            &curl_bind_group_layout,
+            &curl_uniform,
+            &page_views,
+            &image_sampler,
+        );
+
+        // ---- glyphon text pipeline ----
+        let mut font_system = FontSystem::new();
+        crate::layout::configure_system_fonts(&mut font_system);
+        let swash_cache = SwashCache::new();
+        let text_cache = GlyphonCache::new(device);
+        let mut text_atlas = TextAtlas::with_color_mode(
+            device,
+            queue,
+            &text_cache,
+            PAGE_TARGET_FORMAT,
+            ColorMode::Accurate,
+        );
+        let mut text_viewport = Viewport::new(device, &text_cache);
+        text_viewport.update(
+            queue,
+            Resolution {
+                width,
+                height,
+            },
+        );
+        let text_renderer = TextRenderer::new(
+            &mut text_atlas,
+            device,
+            wgpu::MultisampleState::default(),
+            None,
+        );
+
+        Self {
+            format: output_format,
+            page_size: [width, height],
+            encode_srgb_output: !output_format.is_srgb(),
+            theme,
+            page_textures,
+            page_views,
+            paper_pipeline,
+            paper_bind_group,
+            paper_uniform,
+            overlay_pipeline,
+            image_pipeline,
+            image_bind_group_layout,
+            image_sampler,
+            images: HashMap::new(),
+            curl_pipeline,
+            curl_bind_group,
+            curl_uniform,
+            curl_bind_group_layout,
+            font_system,
+            swash_cache,
+            text_atlas,
+            text_renderer,
+            text_viewport,
+            contents: [None, None],
+            plans: [None, None],
+            page_dirty: [true, true],
+        }
+    }
+
+    fn create_curl_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        views: &[wgpu::TextureView; 2],
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vplib-reader-page-curl-bind-group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&views[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&views[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    pub fn theme(&self) -> &ReaderTheme {
+        &self.theme
+    }
+
+    pub fn page_size(&self) -> [u32; 2] {
+        self.page_size
+    }
+
+    pub fn output_format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    pub fn plan(&self, slot: usize) -> Option<&PageRenderPlan> {
+        self.plans.get(slot).and_then(|plan| plan.as_ref())
+    }
+
+    pub fn is_page_dirty(&self, slot: usize) -> bool {
+        self.page_dirty.get(slot).copied().unwrap_or(false)
+    }
+
+    /// Hot-swaps theme colors. Pipelines, samplers, font system, glyphon
+    /// atlas and offscreen targets are reused; only uniforms and plans are
+    /// rebuilt so parchment <-> pure-black switching is seamless.
+    pub fn set_theme(&mut self, queue: &wgpu::Queue, theme: ReaderTheme) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        let [width, height] = self.page_size;
+        let uniform = paper_uniform_for_theme(&self.theme, width as f32, height as f32);
+        queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&uniform));
+        let contents = self.contents.clone();
+        let page_size = [width as f32, height as f32];
+        for (index, content) in contents.iter().enumerate() {
+            self.plans[index] = content
+                .as_ref()
+                .map(|content| build_page_plan(content, &self.theme, page_size));
+            self.page_dirty[index] = true;
+        }
+    }
+
+    /// Recreates the offscreen page targets after a viewport size change.
+    pub fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.page_size == [width, height] {
+            return;
+        }
+        self.page_size = [width, height];
+        let (textures, views) = create_page_targets(device, width, height);
+        self.page_textures = textures;
+        self.page_views = views;
+        self.curl_bind_group = Self::create_curl_bind_group(
+            device,
+            &self.curl_bind_group_layout,
+            &self.curl_uniform,
+            &self.page_views,
+            &self.image_sampler,
+        );
+        self.text_viewport.update(
+            queue,
+            Resolution {
+                width,
+                height,
+            },
+        );
+        let paper = paper_uniform_for_theme(&self.theme, width as f32, height as f32);
+        queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&paper));
+        let contents = self.contents.clone();
+        let page_size = [width as f32, height as f32];
+        for (index, content) in contents.iter().enumerate() {
+            self.plans[index] = content
+                .as_ref()
+                .map(|content| build_page_plan(content, &self.theme, page_size));
+            self.page_dirty[index] = true;
+        }
+    }
+
+    /// Sets the current page (slot 0). Pass None to clear the slot.
+    pub fn set_current_page(&mut self, content: Option<&PageContent>) {
+        self.set_slot(0, content);
+    }
+
+    /// Sets the next page (slot 1) used as the reveal target during a turn.
+    pub fn set_next_page(&mut self, content: Option<&PageContent>) {
+        self.set_slot(1, content);
+    }
+
+    /// Sets both page slots at once.
+    pub fn set_pages(&mut self, current: Option<&PageContent>, next: Option<&PageContent>) {
+        self.set_slot(0, current);
+        self.set_slot(1, next);
+    }
+
+    fn set_slot(&mut self, slot: usize, content: Option<&PageContent>) {
+        if slot >= 2 {
+            return;
+        }
+        self.contents[slot] = content.cloned();
+        let page_size = [self.page_size[0] as f32, self.page_size[1] as f32];
+        self.plans[slot] = content.map(|content| build_page_plan(content, &self.theme, page_size));
+        self.page_dirty[slot] = true;
+    }
+
+    /// Uploads or replaces an image texture used by PageLayout image lines.
+    pub fn update_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), ImageUploadError> {
+        if width == 0 || height == 0 {
+            return Err(ImageUploadError::InvalidDimensions { width, height });
+        }
+        let expected = width as usize * height as usize * 4;
+        if rgba.len() != expected {
+            return Err(ImageUploadError::InvalidLength {
+                expected,
+                actual: rgba.len(),
+            });
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vplib-reader-image-texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vplib-reader-image-bind-group"),
+            layout: &self.image_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+            ],
+        });
+        self.images.insert(
+            src.to_string(),
+            ImageResource {
+                _texture: texture,
+                bind_group,
+            },
+        );
+        self.page_dirty[0] = true;
+        self.page_dirty[1] = true;
+        Ok(())
+    }
+
+    pub fn remove_image(&mut self, src: &str) {
+        if self.images.remove(src).is_some() {
+            self.page_dirty[0] = true;
+            self.page_dirty[1] = true;
+        }
+    }
+
+    fn prepare_text(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        plan: &PageRenderPlan,
+    ) -> Result<(), glyphon::PrepareError> {
+        let mut buffers: Vec<Buffer> = Vec::with_capacity(plan.text_lines.len());
+        for line in &plan.text_lines {
+            let font_size = line.font_size.max(1.0);
+            let line_height = line.line_height.max(font_size * 1.05);
+            let metrics = Metrics::new(font_size, line_height);
+            let default_color = line
+                .spans
+                .first()
+                .map(|span| span.color)
+                .unwrap_or(self.theme.foreground);
+            let default_attrs = Attrs::new()
+                .family(Family::Serif)
+                .color(default_color.to_cosmic());
+            let mut buffer = Buffer::new_empty(metrics);
+            buffer.set_wrap(&mut self.font_system, Wrap::None);
+            let spans: Vec<(&str, Attrs)> = line
+                .spans
+                .iter()
+                .map(|span| {
+                    let attrs = Attrs::new()
+                        .family(if span.code {
+                            Family::Monospace
+                        } else {
+                            Family::Serif
+                        })
+                        .weight(if span.bold {
+                            Weight::BOLD
+                        } else {
+                            Weight::NORMAL
+                        })
+                        .style(if span.italic {
+                            CosmicStyle::Italic
+                        } else {
+                            CosmicStyle::Normal
+                        })
+                        .color(span.color.to_cosmic());
+                    (span.text.as_str(), attrs)
+                })
+                .collect();
+            buffer.set_rich_text(
+                &mut self.font_system,
+                spans,
+                default_attrs,
+                Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(&mut self.font_system, false);
+            buffers.push(buffer);
+        }
+
+        let areas: Vec<TextArea<'_>> = buffers
+            .iter()
+            .zip(plan.text_lines.iter())
+            .map(|(buffer, line)| {
+                let default_color = line
+                    .spans
+                    .first()
+                    .map(|span| span.color)
+                    .unwrap_or(self.theme.foreground);
+                TextArea {
+                    buffer,
+                    left: line.x,
+                    top: line.y,
+                    scale: 1.0,
+                    bounds: TextBounds::default(),
+                    default_color: default_color.to_cosmic(),
+                    custom_glyphs: &[],
+                }
+            })
+            .collect();
+
+        self.text_renderer.prepare(
+            device,
+            queue,
+            &mut self.font_system,
+            &mut self.text_atlas,
+            &self.text_viewport,
+            areas,
+            &mut self.swash_cache,
+        )
+    }
+
+    fn encode_page(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: usize,
+    ) {
+        if !self.page_dirty[slot] {
+            return;
+        }
+        self.page_dirty[slot] = false;
+
+        let page_size = [self.page_size[0] as f32, self.page_size[1] as f32];
+        let background = self.theme.background.to_linear();
+        let clear = wgpu::Color {
+            r: f64::from(background[0]),
+            g: f64::from(background[1]),
+            b: f64::from(background[2]),
+            a: 1.0,
+        };
+
+        let Some(plan) = self.plans[slot].clone() else {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vplib-reader-page-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.page_views[slot],
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            return;
+        };
+
+        if let Err(err) = self.prepare_text(device, queue, &plan) {
+            log::warn!("vplib-reader: glyphon text prepare failed: {err:?}");
+        }
+
+        let overlay_vertices = build_overlay_vertices(&plan, page_size);
+        let overlay_buffer = if overlay_vertices.is_empty() {
+            None
+        } else {
+            let bytes: &[u8] = bytemuck::cast_slice(&overlay_vertices);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vplib-reader-overlay-vertices"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytes);
+            Some(buffer)
+        };
+
+        let mut image_draws: Vec<(wgpu::Buffer, String)> = Vec::new();
+        for placement in &plan.image_rects {
+            if !self.images.contains_key(&placement.src) {
+                continue;
+            }
+            let vertices = build_image_vertices(placement, page_size);
+            let bytes: &[u8] = bytemuck::cast_slice(&vertices);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vplib-reader-image-vertices"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytes);
+            image_draws.push((buffer, placement.src.clone()));
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vplib-reader-page-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.page_views[slot],
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            // 1. Procedural paper background.
+            pass.set_pipeline(&self.paper_pipeline);
+            pass.set_bind_group(0, &self.paper_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+
+            // 2. Highlights, placeholders, dividers, wavy underlines, chrome.
+            if let Some(buffer) = overlay_buffer.as_ref() {
+                pass.set_pipeline(&self.overlay_pipeline);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..overlay_vertices.len() as u32, 0..1);
+            }
+
+            // 3. Uploaded inline images.
+            if !image_draws.is_empty() {
+                pass.set_pipeline(&self.image_pipeline);
+                for (buffer, src) in &image_draws {
+                    if let Some(image) = self.images.get(src) {
+                        pass.set_bind_group(0, &image.bind_group, &[]);
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.draw(0..6, 0..1);
+                    }
+                }
+            }
+
+            // 4. glyphon shaped text.
+            if let Err(err) =
+                self.text_renderer
+                    .render(&self.text_atlas, &self.text_viewport, &mut pass)
+            {
+                log::warn!("vplib-reader: glyphon text render failed: {err:?}");
+            }
+        }
+    }
+
+    /// Records both offscreen page updates (when dirty) and composites the
+    /// current/next pair into output_view using curl.
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+        curl: &PageCurlState,
+    ) {
+        let [width, height] = self.page_size;
+        let uniform = curl.to_uniform(
+            width as f32,
+            height as f32,
+            self.theme.paper_back.to_linear(),
+            self.encode_srgb_output,
+        );
+        queue.write_buffer(&self.curl_uniform, 0, bytemuck::bytes_of(&uniform));
+
+        self.encode_page(device, queue, encoder, 0);
+        self.encode_page(device, queue, encoder, 1);
+        self.text_atlas.trim();
+
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vplib-reader-page-curl-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: output_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut pass = _pass;
+            pass.set_pipeline(&self.curl_pipeline);
+            pass.set_bind_group(0, &self.curl_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::LayoutGlyph;
+
+    fn sample_page_layout() -> PageLayout {
+        let style = TextStyle::default();
+        let bold = TextStyle {
+            bold: true,
+            ..TextStyle::default()
+        };
+        let line1 = LayoutLine {
+            kind: LayoutLineKind::Text,
+            glyphs: vec![
+                LayoutGlyph {
+                    ch: '你',
+                    char_offset: 0,
+                    x: 0.0,
+                    width: 18.0,
+                    style,
+                    font_size: 18.0,
+                },
+                LayoutGlyph {
+                    ch: '好',
+                    char_offset: 1,
+                    x: 18.0,
+                    width: 18.0,
+                    style,
+                    font_size: 18.0,
+                },
+                LayoutGlyph {
+                    ch: '!',
+                    char_offset: 2,
+                    x: 36.0,
+                    width: 9.0,
+                    style: bold,
+                    font_size: 18.0,
+                },
+            ],
+            x: 0.0,
+            y: 0.0,
+            width: 45.0,
+            height: 28.8,
+            font_size: 18.0,
+            char_offset_start: 0,
+            char_offset_end: 3,
+        };
+        let line2 = LayoutLine {
+            kind: LayoutLineKind::Text,
+            glyphs: vec![
+                LayoutGlyph {
+                    ch: '世',
+                    char_offset: 3,
+                    x: 0.0,
+                    width: 18.0,
+                    style,
+                    font_size: 18.0,
+                },
+                LayoutGlyph {
+                    ch: '界',
+                    char_offset: 4,
+                    x: 18.0,
+                    width: 18.0,
+                    style,
+                    font_size: 18.0,
+                },
+            ],
+            x: 12.0,
+            y: 28.8,
+            width: 36.0,
+            height: 28.8,
+            font_size: 18.0,
+            char_offset_start: 3,
+            char_offset_end: 5,
+        };
+        let image_line = LayoutLine {
+            kind: LayoutLineKind::Image {
+                src: "images/map.png".to_string(),
+            },
+            glyphs: Vec::new(),
+            x: 0.0,
+            y: 60.0,
+            width: 312.0,
+            height: 160.0,
+            font_size: 18.0,
+            char_offset_start: 5,
+            char_offset_end: 6,
+        };
+        let divider_line = LayoutLine {
+            kind: LayoutLineKind::Divider,
+            glyphs: Vec::new(),
+            x: 0.0,
+            y: 222.0,
+            width: 312.0,
+            height: 24.0,
+            font_size: 18.0,
+            char_offset_start: 6,
+            char_offset_end: 7,
+        };
+        PageLayout {
+            chapter_index: 2,
+            page_index: 7,
+            char_offset_start: 0,
+            char_offset_end: 7,
+            width: 312.0,
+            height: 576.0,
+            lines: vec![line1, line2, image_line, divider_line],
+        }
+    }
+
+    fn sample_page_content() -> PageContent {
+        let chrome = ReaderChrome::new("第二章 测试", "7 / 42").with_progress(0.25);
+        PageContent::new(sample_page_layout())
+            .with_chrome(chrome)
+            .with_highlights(vec![HighlightRange::new(1, 4)])
+            .with_underlines(vec![WavyUnderlineRange::new(0, 5)])
+    }
+
+    #[test]
+    fn theme_presets_match_product_contract() {
+        let parchment = ReaderTheme::parchment();
+        assert_eq!(parchment.background, RgbaColor::opaque(0xF5, 0xEC, 0xD7));
+        assert_eq!(parchment.foreground, RgbaColor::opaque(0x3B, 0x2F, 0x23));
+        assert_eq!(parchment.accent, RgbaColor::opaque(0xB8, 0x86, 0x0B));
+        assert_eq!(parchment.style, PaperStyle::Parchment);
+
+        let eye = ReaderTheme::eye_care();
+        assert!(eye.background.g > eye.background.r);
+        assert_eq!(eye.style, PaperStyle::EyeCare);
+
+        let night = ReaderTheme::night();
+        assert_eq!(night.background, RgbaColor::opaque(0x00, 0x00, 0x00));
+        assert!(night.is_pure_black_background());
+        assert_eq!(night.grain_strength, 0.0);
+        assert_eq!(night.vignette_strength, 0.0);
+        assert!(night.can_hot_switch_to(&parchment));
+
+        assert!(ReaderTheme::preset("green").is_some());
+        assert!(ReaderTheme::preset("night").is_some());
+        assert!(ReaderTheme::preset("unknown").is_none());
+    }
+
+    #[test]
+    fn theme_from_hex_and_color_parsing() {
+        let color = RgbaColor::from_hex("#F5ECD7").unwrap();
+        assert_eq!(color, RgbaColor::opaque(0xF5, 0xEC, 0xD7));
+        assert_eq!(color.to_hex(), "#F5ECD7");
+        let alpha = RgbaColor::from_hex("11223380").unwrap();
+        assert_eq!(alpha.a, 0x80);
+        assert_eq!(alpha.to_hex(), "#11223380");
+        assert!(RgbaColor::from_hex("#XYZ").is_err());
+        assert!(RgbaColor::from_hex("#12345").is_err());
+
+        let theme = ReaderTheme::from_hex(
+            "custom",
+            "自定义",
+            "#F5ECD7",
+            "#3B2F23",
+            "#B8860B",
+            20.0,
+            1.8,
+        )
+        .unwrap();
+        assert_eq!(theme.style, PaperStyle::Parchment);
+        assert_eq!(theme.font_size_sp, 20.0);
+        assert_eq!(theme.line_height, 1.8);
+        assert_eq!(theme.highlight.a, 0x45);
+
+        let night = ReaderTheme::from_hex("n", "夜", "#000000", "#FFFFFF", "#FFCC00", 18.0, 1.6).unwrap();
+        assert_eq!(night.style, PaperStyle::Night);
+        assert!(night.is_pure_black_background());
+    }
+
+    #[test]
+    fn srgb_linear_conversion_endpoints() {
+        assert_eq!(RgbaColor::opaque(0, 0, 0).to_linear()[0], 0.0);
+        assert_eq!(RgbaColor::opaque(255, 255, 255).to_linear()[0], 1.0);
+        let mid = RgbaColor::opaque(128, 128, 128).to_linear()[0];
+        assert!(mid > 0.2 && mid < 0.25);
+        assert_eq!(RgbaColor::opaque(10, 20, 30).with_alpha(64).to_linear()[3], 64.0 / 255.0);
+    }
+
+    #[test]
+    fn page_curl_uniform_layout_matches_shader_size() {
+        assert_eq!(size_of::<PageCurlUniform>(), 80);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, screen_size), 0);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, pointer_start), 8);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, pointer_current), 16);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, progress), 24);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, radius), 28);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, shadow_strength), 32);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, mode), 36);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, vertical_offset), 40);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, encode_srgb), 44);
+        assert_eq!(std::mem::offset_of!(PageCurlUniform, paper_tint), 64);
+        assert_eq!(size_of::<PaperUniform>(), 64);
+    }
+
+    #[test]
+    fn page_curl_state_clamps_and_maps_modes() {
+        let mut state = PageCurlState::new(PageTurnMode::Curl3D, 1.5)
+            .with_pointer([f32::NAN, 10.0], [20.0, 30.0])
+            .with_radius(-4.0)
+            .with_shadow(9.0);
+        let clamped = state.clamped();
+        assert_eq!(clamped.progress, 1.0);
+        assert_eq!(clamped.pointer_start, [0.0, 10.0]);
+        assert_eq!(clamped.radius, 1.0);
+        assert_eq!(clamped.shadow_strength, 1.0);
+        assert!(clamped.is_settled());
+
+        let uniform = state.to_uniform(360.0, 640.0, [0.5, 0.4, 0.3, 1.0], true);
+        assert_eq!(uniform.mode, 0);
+        assert_eq!(uniform.screen_size, [360.0, 640.0]);
+        assert_eq!(uniform.encode_srgb, 1.0);
+        assert_eq!(uniform.paper_tint, [0.5, 0.4, 0.3, 1.0]);
+
+        state.mode = PageTurnMode::SmoothCover;
+        assert_eq!(state.to_uniform(360.0, 640.0, [0.0; 4], false).mode, 1);
+        assert_eq!(
+            state.to_uniform(360.0, 640.0, [0.0; 4], false).encode_srgb,
+            0.0
+        );
+
+        let scroll = PageCurlState::new(PageTurnMode::VerticalScroll, 0.0)
+            .with_vertical_offset(0.4);
+        assert_eq!(scroll.to_uniform(360.0, 640.0, [0.0; 4], false).mode, 2);
+        assert!((scroll.applied_progress() - 0.4).abs() < 1e-6);
+        assert!(!scroll.is_settled());
+        assert_eq!(PageTurnMode::SmoothCover.label(), "SmoothCover");
+    }
+
+    #[test]
+    fn plan_maps_text_highlights_underlines_images_and_chrome() {
+        let theme = ReaderTheme::parchment();
+        let content = sample_page_content();
+        let plan = build_page_plan(&content, &theme, [360.0, 640.0]);
+        assert_eq!(plan.size, [360.0, 640.0]);
+        assert_eq!(plan.background, theme.background);
+        assert_eq!(plan.content_origin, [24.0, 32.0]);
+
+        // Text: first line has normal span + bold span, second line one span,
+        // plus header and footer chrome lines.
+        let body: Vec<_> = plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::Body)
+            .collect();
+        assert_eq!(body.len(), 2);
+        assert_eq!(body[0].text(), "你好!");
+        assert_eq!(body[0].spans.len(), 2);
+        assert!(!body[0].spans[0].bold);
+        assert!(body[0].spans[1].bold);
+        assert_eq!(body[0].x, 24.0);
+        assert_eq!(body[0].y, 32.0);
+        assert_eq!(body[1].x, 36.0);
+        assert_eq!(body[1].y, 32.0 + 28.8);
+
+        // Highlight range [1,4) covers "好!" on line 1 and "世" on line 2.
+        assert_eq!(plan.highlight_rects.len(), 2);
+        let first = plan.highlight_rects[0];
+        assert!((first.rect.x - (24.0 + 18.0)).abs() < 0.01);
+        assert!((first.rect.width - 27.0).abs() < 0.01);
+        assert_eq!(first.color, theme.highlight);
+        let second = plan.highlight_rects[1];
+        assert!((second.rect.x - (24.0 + 12.0)).abs() < 0.01);
+        assert!((second.rect.width - 18.0).abs() < 0.01);
+
+        // Wavy underlines cover ranges [0,5): two strokes (one per line).
+        assert_eq!(plan.underline_strokes.len(), 2);
+        let segments = expand_wavy_stroke(&plan.underline_strokes[0]);
+        assert!(!segments.is_empty());
+        assert!((segments.first().unwrap().start[0] - (24.0)).abs() < 0.01);
+        assert!((segments.last().unwrap().end[0] - (24.0 + 45.0)).abs() < 0.01);
+        let min_y = segments
+            .iter()
+            .flat_map(|seg| [seg.start[1], seg.end[1]])
+            .fold(f32::MAX, f32::min);
+        let max_y = segments
+            .iter()
+            .flat_map(|seg| [seg.start[1], seg.end[1]])
+            .fold(f32::MIN, f32::max);
+        let baseline = plan.underline_strokes[0].y;
+        assert!(min_y < baseline - 1.0);
+        assert!(max_y > baseline + 1.0);
+
+        // Image placement + placeholder and divider.
+        assert_eq!(plan.image_rects.len(), 1);
+        assert_eq!(plan.image_rects[0].src, "images/map.png");
+        assert_eq!(plan.image_rects[0].rect, Rect::new(24.0, 32.0 + 60.0, 312.0, 160.0));
+        assert_eq!(plan.image_placeholder_rects.len(), 1);
+        assert_eq!(plan.divider_rects.len(), 1);
+        assert!(plan.divider_rects[0].rect.width <= 312.0 * 0.63);
+
+        // Header/footer bars + chrome text + progress.
+        let header = plan.header_bar.unwrap();
+        assert_eq!(header.rect, Rect::new(0.0, 0.0, 360.0, HEADER_BAR_HEIGHT));
+        let footer = plan.footer_bar.unwrap();
+        assert_eq!(
+            footer.rect,
+            Rect::new(0.0, 640.0 - FOOTER_BAR_HEIGHT, 360.0, FOOTER_BAR_HEIGHT)
+        );
+        assert!(plan
+            .text_lines
+            .iter()
+            .any(|line| line.role == TextRole::Header && line.text() == "第二章 测试"));
+        assert!(plan
+            .text_lines
+            .iter()
+            .any(|line| line.role == TextRole::Footer && line.text() == "7 / 42"));
+        assert_eq!(plan.progress_track.unwrap().rect.width, 360.0);
+        assert!((plan.progress_fill.unwrap().rect.width - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn plan_handles_empty_pages_and_out_of_range_annotations() {
+        let theme = ReaderTheme::night();
+        let content = PageContent::new(PageLayout {
+            chapter_index: 0,
+            page_index: 0,
+            char_offset_start: 10,
+            char_offset_end: 11,
+            width: 312.0,
+            height: 576.0,
+            lines: Vec::new(),
+        })
+        .with_highlights(vec![HighlightRange::new(100, 200)])
+        .with_underlines(vec![WavyUnderlineRange::new(100, 200)]);
+        let plan = build_page_plan(&content, &theme, [360.0, 640.0]);
+        assert!(plan.highlight_rects.is_empty());
+        assert!(plan.underline_strokes.is_empty());
+        assert!(plan.text_lines.is_empty());
+        assert!(plan.image_rects.is_empty());
+        assert!(plan.header_bar.is_none());
+        assert_eq!(plan.background, RgbaColor::opaque(0, 0, 0));
+
+        // Empty/invalid wave spans expand to nothing.
+        let stroke = WavyStroke {
+            x0: 10.0,
+            x1: 10.0,
+            y: 20.0,
+            amplitude: 2.0,
+            wavelength: 6.0,
+            thickness: 1.0,
+            color: theme.underline,
+        };
+        assert!(expand_wavy_stroke(&stroke).is_empty());
+    }
+
+    #[test]
+    fn overlay_vertices_are_ndc_and_quads_have_six_vertices() {
+        let theme = ReaderTheme::parchment();
+        let content = sample_page_content();
+        let plan = build_page_plan(&content, &theme, [360.0, 640.0]);
+        let vertices = build_overlay_vertices(&plan, [360.0, 640.0]);
+        assert!(!vertices.is_empty());
+        assert_eq!(vertices.len() % 3, 0);
+        for vertex in &vertices {
+            assert!(vertex.pos[0] >= -1.001 && vertex.pos[0] <= 1.001);
+            assert!(vertex.pos[1] >= -1.001 && vertex.pos[1] <= 1.001);
+            assert!(vertex.color.iter().all(|c| c.is_finite()));
+        }
+
+        // One solid rect produces exactly 6 vertices.
+        let mut only_highlight = PageRenderPlan {
+            size: [100.0, 100.0],
+            content_origin: [0.0, 0.0],
+            background: theme.background,
+            highlight_rects: vec![ColoredRect {
+                rect: Rect::new(10.0, 20.0, 30.0, 40.0),
+                color: theme.highlight,
+            }],
+            underline_strokes: Vec::new(),
+            divider_rects: Vec::new(),
+            image_rects: Vec::new(),
+            image_placeholder_rects: Vec::new(),
+            header_bar: None,
+            footer_bar: None,
+            progress_track: None,
+            progress_fill: None,
+            text_lines: Vec::new(),
+        };
+        let quad = build_overlay_vertices(&only_highlight, [100.0, 100.0]);
+        assert_eq!(quad.len(), 6);
+        // Top-left pixel (10,20) maps to NDC (-0.8, 0.6).
+        assert!((quad[0].pos[0] - (-0.8)).abs() < 1e-5);
+        assert!((quad[0].pos[1] - 0.6).abs() < 1e-5);
+        only_highlight.highlight_rects.clear();
+
+        let placement = ImagePlacement {
+            src: "x".to_string(),
+            rect: Rect::new(0.0, 0.0, 100.0, 50.0),
+        };
+        let image_vertices = build_image_vertices(&placement, [100.0, 100.0]);
+        assert_eq!(image_vertices.len(), 6);
+        assert_eq!(image_vertices[0].pos, [-1.0, 1.0]);
+        assert_eq!(image_vertices[0].uv, [0.0, 0.0]);
+        assert_eq!(image_vertices[2].uv, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn paper_uniform_keeps_night_pure_black() {
+        let night = ReaderTheme::night();
+        let uniform = paper_uniform_for_theme(&night, 360.0, 640.0);
+        assert_eq!(uniform.paper_mode, 2.0);
+        assert_eq!(uniform.base_color[0], 0.0);
+        assert_eq!(uniform.base_color[1], 0.0);
+        assert_eq!(uniform.base_color[2], 0.0);
+        assert_eq!(uniform.grain_color[3], 0.0);
+        assert_eq!(uniform.vignette, 0.0);
+
+        let parchment = paper_uniform_for_theme(&ReaderTheme::parchment(), 360.0, 640.0);
+        assert_eq!(parchment.paper_mode, 0.0);
+        assert!(parchment.grain_color[3] > 0.0);
+        assert!(parchment.base_color[0] < 1.0 && parchment.base_color[0] > 0.8);
+    }
+
+    fn validate_wgsl(source: &str) {
+        let module = naga::front::wgsl::parse_str(source).expect("WGSL must parse");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("WGSL must validate");
+    }
+
+    #[test]
+    fn all_reader_shaders_parse_and_validate() {
+        validate_wgsl(PAGE_CURL_WGSL);
+        validate_wgsl(PAPER_WGSL);
+        validate_wgsl(OVERLAY_WGSL);
+        validate_wgsl(IMAGE_WGSL);
+        assert!(PAGE_CURL_WGSL.contains("TexCurrent") || PAGE_CURL_WGSL.contains("tex_current"));
+        assert!(PAGE_CURL_WGSL.contains("tex_next"));
+        assert!(PAGE_CURL_WGSL.contains("mode_curl"));
+        assert!(PAGE_CURL_WGSL.contains("mode_smooth_cover"));
+        assert!(PAGE_CURL_WGSL.contains("mode_vertical_scroll"));
+    }
+}

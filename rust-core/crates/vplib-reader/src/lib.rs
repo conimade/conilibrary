@@ -6,6 +6,8 @@ pub mod cjk_rules;
 pub mod epub_loader;
 pub mod layout;
 pub mod paginator;
+pub mod pdf_bridge;
+pub mod render_pass;
 pub mod sanitizer;
 pub mod txt_loader;
 
@@ -23,6 +25,18 @@ pub use layout::{
 pub use paginator::{
     AnchorRelocation, BookPaginationSummary, ChapterContent, Paginator, PaginatorBook,
     ReadingAnchor, PRIORITY_RADIUS,
+};
+pub use pdf_bridge::{
+    PdfBridgeError, PdfPageFrame, PdfPageTextureCache, PdfPixelFormat,
+    PDF_PIXEL_FORMAT_BGRA8888, PDF_PIXEL_FORMAT_RGBA8888,
+};
+pub use render_pass::{
+    build_page_plan, expand_wavy_stroke, ColoredRect, HighlightRange,
+    ImagePlacement, ImageUploadError, PageContent, PageCurlState, PageCurlUniform, PageRenderPlan,
+    PageTurnMode, PaperStyle, ReaderChrome, ReaderRenderPass, ReaderTheme, Rect, RgbaColor,
+    TextLinePlan, TextRole, TextSpanPlan, ThemeError, WaveSegment, WavyStroke,
+    WavyUnderlineRange, DEFAULT_WAVE_AMPLITUDE, DEFAULT_WAVE_THICKNESS,
+    DEFAULT_WAVE_WAVELENGTH, FOOTER_BAR_HEIGHT, HEADER_BAR_HEIGHT, PAGE_CURL_WGSL,
 };
 pub use sanitizer::{sanitize_xhtml, Sanitizer, SemanticBlock, TextSpan, TextStyle};
 pub use txt_loader::{decode_text, load_txt, TextEncoding, TxtBook, TxtChapter};
