@@ -25,7 +25,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 pub use migrations::CURRENT_VERSION;
-pub use schema::BookEntity;
+pub use schema::{BookEntity, NoteEntity};
 pub use sync_dao::{book_to_sync_record, decode_book_envelope};
 
 pub const APP_DATA_DIR: &str = "ConiLibrary";

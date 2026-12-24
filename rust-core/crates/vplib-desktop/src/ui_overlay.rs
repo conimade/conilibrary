@@ -12,6 +12,9 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 use crate::gpu_host::{GpuHost, WARM_WOOD_BACKGROUND};
+use crate::ui::{
+    BookDetailState, CategoryPanelState, ServiceDeskState, WorkspaceAction, WorkspaceController,
+};
 
 /// Actions emitted by the overlay or global shortcut router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,13 +32,32 @@ pub struct OverlayState {
     pub nearby_devices: usize,
     pub search_open: bool,
     pub status_message: Option<String>,
+    /// Service-desk search field state (query, search scope, focus request).
+    pub search: ServiceDeskState,
+    /// Right-bottom 21-category legend + pinned-book quick-list state.
+    pub category_panel: CategoryPanelState,
+    /// Pulled-book detail overlay state (including category reassignment).
+    pub book_detail: BookDetailState,
 }
 
 impl OverlayState {
+    /// Opens the service-desk search panel and requests immediate text focus.
+    pub fn open_search(&mut self) {
+        self.search_open = true;
+        self.search.open();
+        self.book_detail.close_reclassify();
+        self.status_message = None;
+    }
+
     /// Closes the topmost floating popup; returns true when one was closed.
     pub fn close_top_popup(&mut self) -> bool {
+        if self.book_detail.reclassify_open {
+            self.book_detail.close_reclassify();
+            return true;
+        }
         if self.search_open {
             self.search_open = false;
+            self.search.close();
             return true;
         }
         false
@@ -49,6 +71,9 @@ impl Default for OverlayState {
             nearby_devices: 0,
             search_open: false,
             status_message: None,
+            search: ServiceDeskState::default(),
+            category_panel: CategoryPanelState::default(),
+            book_detail: BookDetailState::default(),
         }
     }
 }
@@ -57,6 +82,7 @@ impl Default for OverlayState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayOutcome {
     pub actions: Vec<OverlayAction>,
+    pub workspace_actions: Vec<WorkspaceAction>,
     pub repaint_after: Option<Duration>,
 }
 
@@ -152,13 +178,21 @@ impl UiOverlay {
         &mut self,
         gpu: &GpuHost,
         window: &Window,
-        state: &OverlayState,
+        controller: &WorkspaceController,
+        state: &mut OverlayState,
     ) -> Result<OverlayOutcome, OverlayRenderError> {
         let raw_input = self.winit_state.take_egui_input(window);
         let mut actions = Vec::new();
+        let mut workspace_actions = Vec::new();
         let ctx = self.context.clone();
-        let full_output = ctx.run(raw_input, |_ui| {
-            draw_overlay_static(&ctx, state, &mut actions);
+        let full_output = ctx.run(raw_input, |ui_ctx| {
+            draw_overlay_static(
+                ui_ctx,
+                state,
+                controller,
+                &mut actions,
+                &mut workspace_actions,
+            );
         });
         self.winit_state
             .handle_platform_output(window, full_output.platform_output);
@@ -237,13 +271,21 @@ impl UiOverlay {
 
         Ok(OverlayOutcome {
             actions,
+            workspace_actions,
             repaint_after,
         })
     }
 }
 
-/// Draws the control bar and optional service-desk window.
-fn draw_overlay_static(ctx: &Context, state: &OverlayState, actions: &mut Vec<OverlayAction>) {
+/// Draws the control bar and all workspace overlays (service desk, category
+/// legend, pinned shelf and pulled-book detail card).
+fn draw_overlay_static(
+    ctx: &Context,
+    state: &mut OverlayState,
+    controller: &WorkspaceController,
+    actions: &mut Vec<OverlayAction>,
+    workspace_actions: &mut Vec<WorkspaceAction>,
+) {
     let frame = Frame::window(&ctx.style())
         .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 224))
         .stroke(Stroke::new(
@@ -317,16 +359,7 @@ fn draw_overlay_static(ctx: &Context, state: &OverlayState, actions: &mut Vec<Ov
             });
         });
 
-    if state.search_open {
-        egui::Window::new("服务台检索")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_TOP, [0.0, 96.0])
-            .show(ctx, |ui| {
-                ui.label("输入书名、作者或笔记关键词进行全局检索");
-                ui.label("按 Esc 逐级返回");
-            });
-    }
+    crate::ui::draw_overlays(ctx, controller, state, workspace_actions);
 
     if let Some(message) = &state.status_message {
         egui::Area::new(Id::new("conilibrary_status_toast"))

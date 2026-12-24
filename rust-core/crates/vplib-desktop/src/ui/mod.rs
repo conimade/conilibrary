@@ -1,0 +1,1382 @@
+//! Desktop workspace UI: service-desk search, 21-category index panels,
+//! pinned-shelf shortcuts and pulled-book detail/classification overlays.
+//!
+//! The modules in this folder render with `egui` and are driven by the pure
+//! [`WorkspaceController`], which keeps the L1/L2/L3 scene transition, shelf
+//! deck, search catalog and highlighted book synchronized. All state changes
+//! that navigate the 3D library go through this controller so the complete
+//! `service desk search -> L2 shelf -> pull book -> detail -> L3 reading`
+//! chain is covered by deterministic unit tests without requiring a GPU.
+//!
+//! T40 keeps the SQLite schema untouched: classification changes update the
+//! existing `category_id`, `zone`, `category_color_hex`, `updated_at` and
+//! `sync_version` columns through the atomic WAL `upsert_book` journal path.
+
+pub mod book_detail;
+pub mod category_panel;
+pub mod service_desk;
+
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use thiserror::Error;
+
+use vplib_scene::{
+    category_spec, L1Camera, L2ShelfDeck, L2ShelfError, LibraryTopology, SceneState, SceneTransition,
+    ShelfLayoutConfig, SpineBook, TransitionDirection, TransitionError, Zone, L2_SHELF_HEIGHT_MM,
+    L2_SHELF_TIERS, SPINE_MAX_WIDTH_MM, SPINE_MIN_WIDTH_MM,
+};
+
+use crate::db::{BookEntity, Database, DbError, NoteEntity};
+use crate::importer::ImportReport;
+use crate::ui_overlay::OverlayState;
+
+pub use book_detail::BookDetailState;
+pub use category_panel::CategoryPanelState;
+pub use service_desk::{search_books, SearchField, SearchHit, ServiceDeskState};
+
+/// Canonical Chinese display names for the five fixed A~E colour zones.
+pub fn zone_display_name(zone: Zone) -> &'static str {
+    match zone {
+        Zone::A => "人文与语言",
+        Zone::B => "社会与经管",
+        Zone::C => "自然科学",
+        Zone::D => "工程科技",
+        Zone::E => "生活与艺术",
+    }
+}
+
+/// Parses a `#RRGGBB` colour string into sRGB bytes.
+pub fn parse_srgb_hex(hex: &str) -> Option<[u8; 3]> {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let parse = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).ok();
+    Some([parse(0..2)?, parse(2..4)?, parse(4..6)?])
+}
+
+/// Returns the display name of a category id (`1..=21`).
+pub fn category_display_name(category_id: i32) -> &'static str {
+    u32::try_from(category_id)
+        .ok()
+        .and_then(category_spec)
+        .map(|spec| spec.name)
+        .unwrap_or("未分类")
+}
+
+/// User-visible commands emitted by the desktop workspace overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceAction {
+    CloseServiceDesk,
+    SelectSearchHit { book_id: i64 },
+    SelectCategory { category_id: i32 },
+    SelectPinnedBook { book_id: i64 },
+    StartReading { book_id: i64 },
+    ReclassifyBook { book_id: i64, category_id: i32 },
+    TogglePinnedBook { book_id: i64 },
+    ReshelveSelectedBook,
+}
+
+/// One persisted annotation attached to a catalog book (used for search).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryNote {
+    pub note_id: String,
+    pub chapter_index: i32,
+    pub style_type: String,
+    pub selected_text: String,
+    pub note_text: String,
+}
+
+/// Read model of an active desktop book plus its searchable notes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryBook {
+    pub book_id: i64,
+    pub title: String,
+    pub author: String,
+    /// ISBN metadata captured from import/report or sync (empty when unknown).
+    pub isbn: String,
+    pub category_id: i32,
+    pub zone: String,
+    pub color_hex: String,
+    pub spine_width_mm: i32,
+    pub spine_height_mm: i32,
+    pub progress: f64,
+    pub chapter_index: i32,
+    pub char_offset: i32,
+    pub status: String,
+    pub is_pinned: bool,
+    pub content_hash: String,
+    pub source_device: String,
+    pub cover_path: Option<String>,
+    pub imported_at: i64,
+    pub updated_at: i64,
+    pub notes: Vec<LibraryNote>,
+}
+
+impl LibraryBook {
+    pub fn note_count(&self) -> usize {
+        self.notes.len()
+    }
+
+    /// Status label in the desktop UI.
+    pub fn status_label(&self) -> &'static str {
+        match self.status.as_str() {
+            "READING" => "在读",
+            "FINISHED" => "已读完",
+            _ => "未读",
+        }
+    }
+}
+
+/// Per-category statistics for the right-bottom legend and sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryStat {
+    pub category_id: i32,
+    pub name: String,
+    pub zone: String,
+    pub color_hex: String,
+    pub total: usize,
+    pub unread: usize,
+    pub reading: usize,
+    pub finished: usize,
+}
+
+/// In-memory catalog built from the lossless SQLite store.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LibraryCatalog {
+    books: Vec<LibraryBook>,
+    isbn_by_book_id: HashMap<i64, String>,
+    revision: u64,
+}
+
+impl LibraryCatalog {
+    /// Empty catalog used when no books have been imported yet.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Loads all active books and notes from `database` (newest import first).
+    pub fn from_database(database: &Database) -> Result<Self, DbError> {
+        let books = database.load_books()?;
+        let notes = database.load_notes()?;
+        Ok(Self {
+            books: Self::build_books(books, notes),
+            isbn_by_book_id: HashMap::new(),
+            revision: 1,
+        })
+    }
+
+    /// Builds a catalog from raw rows (handy for tests and sync ingestion).
+    pub fn from_records(books: Vec<BookEntity>, notes: Vec<NoteEntity>) -> Self {
+        Self {
+            books: Self::build_books(books, notes),
+            isbn_by_book_id: HashMap::new(),
+            revision: 1,
+        }
+    }
+
+    /// Reloads rows from `database`, preserving in-session ISBN metadata for
+    /// books that are still present. Bumps [`LibraryCatalog::revision`].
+    pub fn reload_from_database(&mut self, database: &Database) -> Result<(), DbError> {
+        let books = database.load_books()?;
+        let notes = database.load_notes()?;
+        self.books = Self::build_books(books, notes);
+        let live_ids: HashSet<i64> = self.books.iter().map(|book| book.book_id).collect();
+        self.isbn_by_book_id.retain(|book_id, _| live_ids.contains(book_id));
+        for book in &mut self.books {
+            if let Some(isbn) = self.isbn_by_book_id.get(&book.book_id) {
+                book.isbn = isbn.clone();
+            }
+        }
+        self.bump_revision();
+        Ok(())
+    }
+
+    fn build_books(books: Vec<BookEntity>, notes: Vec<NoteEntity>) -> Vec<LibraryBook> {
+        let mut active: Vec<BookEntity> = books
+            .into_iter()
+            .filter(|book| !book.is_deleted)
+            .collect();
+        active.sort_by(|a, b| {
+            b.imported_at
+                .cmp(&a.imported_at)
+                .then_with(|| a.book_id.cmp(&b.book_id))
+        });
+        let live_ids: HashSet<i64> = active.iter().map(|book| book.book_id).collect();
+
+        let mut notes_by_book: HashMap<i64, Vec<LibraryNote>> = HashMap::new();
+        for note in notes.into_iter().filter(|note| !note.is_deleted) {
+            if !live_ids.contains(&note.book_id) {
+                continue;
+            }
+            notes_by_book.entry(note.book_id).or_default().push(LibraryNote {
+                note_id: note.note_id,
+                chapter_index: note.chapter_index,
+                style_type: note.style_type,
+                selected_text: note.selected_text,
+                note_text: note.note_text,
+            });
+        }
+        for book_notes in notes_by_book.values_mut() {
+            book_notes.sort_by(|a, b| {
+                a.chapter_index
+                    .cmp(&b.chapter_index)
+                    .then_with(|| a.note_id.cmp(&b.note_id))
+            });
+        }
+
+        active
+            .into_iter()
+            .map(|book| {
+                let notes = notes_by_book.remove(&book.book_id).unwrap_or_default();
+                LibraryBook {
+                    book_id: book.book_id,
+                    title: book.title,
+                    author: book.author,
+                    isbn: String::new(),
+                    category_id: book.category_id,
+                    zone: book.zone,
+                    color_hex: book.category_color_hex,
+                    spine_width_mm: book.spine_width_mm,
+                    spine_height_mm: book.spine_height_mm,
+                    progress: book.progress,
+                    chapter_index: book.chapter_index,
+                    char_offset: book.char_offset,
+                    status: book.status,
+                    is_pinned: book.is_pinned,
+                    content_hash: book.content_hash,
+                    source_device: book.source_device,
+                    cover_path: book.cover_path,
+                    imported_at: book.imported_at,
+                    updated_at: book.updated_at,
+                    notes,
+                }
+            })
+            .collect()
+    }
+
+    /// Records ISBN metadata discovered during import without altering the
+    /// database schema. Existing valid ISBN values are kept for the session.
+    pub fn set_isbn(&mut self, book_id: i64, isbn: impl Into<String>) {
+        let isbn = isbn.into();
+        let trimmed = isbn.trim();
+        let changed = if trimmed.is_empty() {
+            self.isbn_by_book_id.remove(&book_id).is_some()
+        } else if self.isbn_by_book_id.get(&book_id).map(String::as_str) != Some(trimmed) {
+            self.isbn_by_book_id
+                .insert(book_id, trimmed.to_owned());
+            true
+        } else {
+            false
+        };
+        if let Some(book) = self.books.iter_mut().find(|book| book.book_id == book_id) {
+            book.isbn = trimmed.to_owned();
+        }
+        if changed {
+            self.bump_revision();
+        }
+    }
+
+    /// Applies ISBN metadata from a completed background import report.
+    pub fn apply_import_report(&mut self, report: &ImportReport) {
+        for imported in &report.imported {
+            if !imported.isbn.trim().is_empty() {
+                self.set_isbn(imported.book_id, imported.isbn.clone());
+            }
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn books(&self) -> &[LibraryBook] {
+        &self.books
+    }
+
+    pub fn book(&self, book_id: i64) -> Option<&LibraryBook> {
+        self.books.iter().find(|book| book.book_id == book_id)
+    }
+
+    /// Always returns all 21 fixed categories in canonical id order, including
+    /// zero-count categories, so the index legend stays stable.
+    pub fn category_stats(&self) -> Vec<CategoryStat> {
+        vplib_scene::CATEGORIES
+            .iter()
+            .map(|spec| {
+                let mut stat = CategoryStat {
+                    category_id: spec.id as i32,
+                    name: spec.name.to_owned(),
+                    zone: spec.zone.as_str().to_owned(),
+                    color_hex: spec.color_hex().to_owned(),
+                    total: 0,
+                    unread: 0,
+                    reading: 0,
+                    finished: 0,
+                };
+                for book in &self.books {
+                    if book.category_id as u32 != spec.id {
+                        continue;
+                    }
+                    stat.total += 1;
+                    match book.status.as_str() {
+                        "READING" => stat.reading += 1,
+                        "FINISHED" => stat.finished += 1,
+                        _ => stat.unread += 1,
+                    }
+                }
+                stat
+            })
+            .collect()
+    }
+
+    /// Pinned books shown by the central "常用书架" quick list.
+    pub fn pinned_books(&self) -> Vec<&LibraryBook> {
+        let mut pinned: Vec<&LibraryBook> = self
+            .books
+            .iter()
+            .filter(|book| book.is_pinned)
+            .collect();
+        pinned.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.book_id.cmp(&b.book_id))
+        });
+        pinned
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+}
+
+/// Errors returned by desktop workspace navigation and classification.
+#[derive(Debug, Error)]
+pub enum WorkspaceError {
+    #[error("database error: {0}")]
+    Database(#[from] DbError),
+    #[error("shelf layout error: {0}")]
+    Shelf(#[from] L2ShelfError),
+    #[error("scene transition error: {0}")]
+    Transition(#[from] TransitionError),
+    #[error("book {0} was not found")]
+    BookNotFound(i64),
+    #[error("book {0} is deleted")]
+    BookDeleted(i64),
+    #[error("category {0} is not one of the 21 fixed categories")]
+    UnknownCategory(i32),
+    #[error("this action is not available in the current scene state")]
+    InvalidScene,
+    #[error("book {requested} is not the selected book ({selected:?})")]
+    WrongSelectedBook {
+        requested: i64,
+        selected: Option<i64>,
+    },
+}
+
+/// Pure host-side controller for workspace navigation, detail and reading
+/// transitions. It owns the L1 camera, scene state machine, L2 shelf deck and
+/// catalog so both the winit event loop and headless tests exercise the same
+/// interaction path.
+#[derive(Debug)]
+pub struct WorkspaceController {
+    pub topology: LibraryTopology,
+    pub camera: L1Camera,
+    pub scene: SceneTransition,
+    pub deck: L2ShelfDeck,
+    pub catalog: LibraryCatalog,
+    pub highlighted_book_id: Option<i64>,
+    pub highlighted_category_id: Option<i32>,
+    viewport_width: f32,
+    viewport_height: f32,
+}
+
+impl WorkspaceController {
+    pub fn new(
+        viewport_width: f32,
+        viewport_height: f32,
+        catalog: LibraryCatalog,
+    ) -> Result<Self, WorkspaceError> {
+        let viewport_width = sanitize_dimension(viewport_width);
+        let viewport_height = sanitize_dimension(viewport_height);
+        let topology = LibraryTopology::generate_l1();
+        let mut camera = L1Camera::new(topology.bounds);
+        camera.fit_overview(&topology.bounds, viewport_width / viewport_height);
+        let scene = SceneTransition::from_l1_camera(&camera);
+
+        let max_books = vplib_scene::CATEGORIES
+            .iter()
+            .map(|spec| {
+                catalog
+                    .books()
+                    .iter()
+                    .filter(|book| book.category_id as u32 == spec.id)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        let columns = max_books
+            .div_ceil(L2_SHELF_TIERS)
+            .clamp(vplib_scene::L2_SHELF_COLUMNS, 32);
+        let config = ShelfLayoutConfig {
+            columns,
+            tiers: L2_SHELF_TIERS,
+            ..ShelfLayoutConfig::default()
+        };
+        let deck = L2ShelfDeck::new(&topology, config)?;
+        let mut controller = Self {
+            topology,
+            camera,
+            scene,
+            deck,
+            catalog,
+            highlighted_book_id: None,
+            highlighted_category_id: None,
+            viewport_width,
+            viewport_height,
+        };
+        controller.reload_deck()?;
+        Ok(controller)
+    }
+
+    pub fn viewport(&self) -> (f32, f32) {
+        (self.viewport_width, self.viewport_height)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.viewport_width = width as f32;
+            self.viewport_height = height as f32;
+        }
+    }
+
+    pub fn aspect(&self) -> f32 {
+        (self.viewport_width / self.viewport_height).clamp(0.25, 8.0)
+    }
+
+    /// Rebuilds every category-zone shelf layout from the current catalog.
+    pub fn reload_deck(&mut self) -> Result<(), WorkspaceError> {
+        let config = self.deck.config();
+        let capacity = config.columns * config.tiers;
+        let groups: Vec<(u64, u32)> = self
+            .topology
+            .shelf_groups
+            .iter()
+            .map(|group| (group.id, group.category_id))
+            .collect();
+        for (shelf_id, category_id) in groups {
+            let mut books: Vec<&LibraryBook> = self
+                .catalog
+                .books()
+                .iter()
+                .filter(|book| book.category_id as u32 == category_id)
+                .collect();
+            books.sort_by(|a, b| {
+                a.imported_at
+                    .cmp(&b.imported_at)
+                    .then_with(|| a.book_id.cmp(&b.book_id))
+            });
+            let mut spines = Vec::with_capacity(books.len().min(capacity));
+            for book in books.into_iter().take(capacity) {
+                let Ok(book_id) = u64::try_from(book.book_id) else {
+                    continue;
+                };
+                if book_id == 0 {
+                    continue;
+                }
+                let width =
+                    (book.spine_width_mm as f32).clamp(SPINE_MIN_WIDTH_MM, SPINE_MAX_WIDTH_MM);
+                let height = (book.spine_height_mm as f32).clamp(80.0, L2_SHELF_HEIGHT_MM);
+                spines.push(SpineBook::new(book_id, width, height));
+            }
+            self.deck.load_books(shelf_id, &spines)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the service-desk search overlay and requests text-field focus.
+    pub fn open_service_desk(&mut self, overlay: &mut OverlayState) {
+        overlay.open_search();
+        overlay.book_detail.reclassify_open = false;
+    }
+
+    /// Closes the service-desk search overlay.
+    pub fn close_service_desk(&mut self, overlay: &mut OverlayState) {
+        overlay.search_open = false;
+        overlay.search.focus_requested = false;
+    }
+
+    /// Flies from L1/L2 to the selected category's shelf group and highlights it.
+    pub fn focus_category(
+        &mut self,
+        category_id: i32,
+        overlay: &mut OverlayState,
+    ) -> Result<u64, WorkspaceError> {
+        let category_u32 =
+            u32::try_from(category_id).map_err(|_| WorkspaceError::UnknownCategory(category_id))?;
+        if category_spec(category_u32).is_none() {
+            return Err(WorkspaceError::UnknownCategory(category_id));
+        }
+        let shelf_id = self
+            .topology
+            .shelf_for_category(category_u32)
+            .ok_or(WorkspaceError::UnknownCategory(category_id))?
+            .id;
+        self.scene
+            .fly_to_shelf(&self.topology, shelf_id, self.aspect())?;
+        self.deck.set_current_shelf(shelf_id)?;
+        self.highlighted_category_id = Some(category_id);
+        self.highlighted_book_id = None;
+        overlay.category_panel.highlighted_category_id = Some(category_id);
+        overlay.book_detail.reclassify_open = false;
+        Ok(shelf_id)
+    }
+
+    /// Flies to a book's category shelf, highlights its spine and closes the
+    /// service-desk overlay (used by search results and pinned shortcuts).
+    pub fn focus_book(
+        &mut self,
+        book_id: i64,
+        overlay: &mut OverlayState,
+    ) -> Result<(i32, u64), WorkspaceError> {
+        let (category_id, shelf_id) = {
+            let book = self
+                .catalog
+                .book(book_id)
+                .ok_or(WorkspaceError::BookNotFound(book_id))?;
+            let category_u32 = u32::try_from(book.category_id)
+                .map_err(|_| WorkspaceError::UnknownCategory(book.category_id))?;
+            if category_spec(category_u32).is_none() {
+                return Err(WorkspaceError::UnknownCategory(book.category_id));
+            }
+            let shelf_id = self
+                .topology
+                .shelf_for_category(category_u32)
+                .ok_or(WorkspaceError::UnknownCategory(book.category_id))?
+                .id;
+            (book.category_id, shelf_id)
+        };
+        self.scene
+            .fly_to_shelf(&self.topology, shelf_id, self.aspect())?;
+        self.deck.set_current_shelf(shelf_id)?;
+        self.highlighted_book_id = Some(book_id);
+        self.highlighted_category_id = Some(category_id);
+        overlay.category_panel.highlighted_category_id = Some(category_id);
+        overlay.search_open = false;
+        overlay.search.focus_requested = false;
+        overlay.book_detail.reclassify_open = false;
+        Ok((category_id, shelf_id))
+    }
+
+    /// Book id whose detail card is currently shown after an L2 pull.
+    pub fn detail_book_id(&self) -> Option<i64> {
+        if self.scene.state() != SceneState::BookPulledOut
+            || self.scene.direction() != TransitionDirection::Forward
+        {
+            return None;
+        }
+        self.scene
+            .book_id()
+            .and_then(|book_id| i64::try_from(book_id).ok())
+    }
+
+    pub fn detail_book(&self) -> Option<&LibraryBook> {
+        let book_id = self.detail_book_id()?;
+        self.catalog.book(book_id)
+    }
+
+    /// True when the 250 ms pull-out animation has finished and the "开始阅读"
+    /// button may open the book into L3.
+    pub fn book_detail_ready(&self) -> bool {
+        self.detail_book_id().is_some()
+            && self.scene.book_pull_progress() >= 1.0 - 1.0e-4
+            && !self.scene.is_animating()
+    }
+
+    /// Opens the pulled book from the detail card into the L3 reading view.
+    pub fn start_reading(
+        &mut self,
+        book_id: i64,
+        overlay: &mut OverlayState,
+    ) -> Result<(), WorkspaceError> {
+        if self.scene.state() != SceneState::BookPulledOut
+            || self.scene.direction() != TransitionDirection::Forward
+        {
+            return Err(WorkspaceError::InvalidScene);
+        }
+        let selected = self
+            .scene
+            .book_id()
+            .and_then(|selected| i64::try_from(selected).ok());
+        if selected != Some(book_id) {
+            return Err(WorkspaceError::WrongSelectedBook {
+                requested: book_id,
+                selected,
+            });
+        }
+        self.scene.open_book()?;
+        overlay.book_detail.reclassify_open = false;
+        overlay.status_message = None;
+        Ok(())
+    }
+
+    /// Returns the currently pulled book to its shelf (detail "放回书架").
+    pub fn reshelve_selected(&mut self, overlay: &mut OverlayState) -> Result<(), WorkspaceError> {
+        if self.scene.state() != SceneState::BookPulledOut
+            || self.scene.direction() != TransitionDirection::Forward
+        {
+            return Err(WorkspaceError::InvalidScene);
+        }
+        self.scene.request_back()?;
+        overlay.book_detail.reclassify_open = false;
+        Ok(())
+    }
+
+    /// Returns the local shelf-bay pixel coordinate at the centre of a spine
+    /// in the currently displayed shelf layout.
+    pub fn spine_center_px(&self, book_id: i64) -> Option<(f32, f32)> {
+        let target = u64::try_from(book_id).ok()?;
+        let layout = self.deck.current_layout()?;
+        for slot in &layout.slots {
+            for span in &slot.books {
+                if span.book_id == target {
+                    let x = slot.origin_x_px + (span.start_px + span.end_px) * 0.5;
+                    let y = slot.origin_y_px + slot.height_px * 0.5;
+                    return Some((x, y));
+                }
+            }
+        }
+        None
+    }
+
+    /// Checks whether a book currently occupies a shelf bay layout.
+    pub fn shelf_contains_book(&self, shelf_id: u64, book_id: i64) -> bool {
+        let Ok(target) = u64::try_from(book_id) else {
+            return false;
+        };
+        self.deck
+            .shelf_layout(shelf_id)
+            .map(|layout| {
+                layout
+                    .slots
+                    .iter()
+                    .any(|slot| slot.books.iter().any(|span| span.book_id == target))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Persists a manual classification change and reflows the 3D shelves.
+    pub fn reclassify_book(
+        &mut self,
+        database: &mut Database,
+        device_id: &str,
+        book_id: i64,
+        category_id: i32,
+        now_ms: i64,
+        overlay: &mut OverlayState,
+    ) -> Result<(), WorkspaceError> {
+        let category_u32 =
+            u32::try_from(category_id).map_err(|_| WorkspaceError::UnknownCategory(category_id))?;
+        let spec = category_spec(category_u32).ok_or(WorkspaceError::UnknownCategory(category_id))?;
+        let mut entity = database
+            .load_book(book_id)?
+            .ok_or(WorkspaceError::BookNotFound(book_id))?;
+        if entity.is_deleted {
+            return Err(WorkspaceError::BookDeleted(book_id));
+        }
+        let changed = entity.category_id != category_id;
+        if changed {
+            entity.category_id = category_id;
+            entity.zone = spec.zone.as_str().to_owned();
+            entity.category_color_hex = spec.color_hex().to_owned();
+            entity.updated_at = now_ms;
+            entity.sync_version = entity.sync_version.max(1).saturating_add(1);
+            database.upsert_book(&entity, device_id, now_ms)?;
+            self.catalog.reload_from_database(database)?;
+            self.reload_deck()?;
+        }
+
+        self.highlighted_category_id = Some(category_id);
+        self.highlighted_book_id = None;
+        overlay.category_panel.highlighted_category_id = Some(category_id);
+        overlay.book_detail.reclassify_open = false;
+        if self.scene.state() == SceneState::BookPulledOut
+            && self.scene.book_id() == Some(book_id as u64)
+        {
+            let _ = self.scene.request_back();
+        }
+        overlay.status_message = Some(if changed {
+            format!(
+                "已将《{}》调整至 {} 区 · {}",
+                entity.title,
+                spec.zone.as_str(),
+                spec.name
+            )
+        } else {
+            format!("《{}》已属于 {} 区 · {}", entity.title, spec.zone.as_str(), spec.name)
+        });
+        Ok(())
+    }
+
+    /// Toggles whether a book appears in the central "常用书架" shortcut list.
+    pub fn toggle_pinned_book(
+        &mut self,
+        database: &mut Database,
+        device_id: &str,
+        book_id: i64,
+        now_ms: i64,
+        overlay: &mut OverlayState,
+    ) -> Result<bool, WorkspaceError> {
+        let mut entity = database
+            .load_book(book_id)?
+            .ok_or(WorkspaceError::BookNotFound(book_id))?;
+        if entity.is_deleted {
+            return Err(WorkspaceError::BookDeleted(book_id));
+        }
+        entity.is_pinned = !entity.is_pinned;
+        entity.updated_at = now_ms;
+        entity.sync_version = entity.sync_version.max(1).saturating_add(1);
+        database.upsert_book(&entity, device_id, now_ms)?;
+        self.catalog.reload_from_database(database)?;
+        self.reload_deck()?;
+        if self.highlighted_book_id == Some(book_id) {
+            // Pinning does not move the book between category shelves.
+        }
+        let pinned = entity.is_pinned;
+        overlay.status_message = Some(if pinned {
+            format!("已将《{}》加入常用书架", entity.title)
+        } else {
+            format!("已将《{}》移出常用书架", entity.title)
+        });
+        Ok(pinned)
+    }
+
+    /// Keeps transient overlay flags aligned with the current scene frame.
+    pub fn sync_overlay(&mut self, overlay: &mut OverlayState) {
+        if self.scene.state() == SceneState::OverviewL1 {
+            self.highlighted_book_id = None;
+            self.highlighted_category_id = None;
+        }
+        overlay.category_panel.highlighted_category_id = self.highlighted_category_id;
+        if self.detail_book_id().is_none() {
+            overlay.book_detail.reclassify_open = false;
+        }
+        if !overlay.search_open {
+            overlay.search.focus_requested = false;
+        }
+    }
+
+    /// Advances camera/scene and shelf-pull animations together. Hosts call
+    /// this once per frame before drawing the workspace overlays.
+    pub fn advance(&mut self, dt_seconds: f32) {
+        self.scene.update(dt_seconds);
+        self.deck.update(dt_seconds);
+    }
+
+    /// Dispatches a UI-emitted workspace action through the same navigation
+    /// and persistence paths used by keyboard/mouse input and tests.
+    pub fn apply_workspace_action(
+        &mut self,
+        action: WorkspaceAction,
+        database: &mut Database,
+        device_id: &str,
+        overlay: &mut OverlayState,
+    ) -> Result<(), WorkspaceError> {
+        match action {
+            WorkspaceAction::CloseServiceDesk => {
+                self.close_service_desk(overlay);
+                Ok(())
+            }
+            WorkspaceAction::SelectSearchHit { book_id }
+            | WorkspaceAction::SelectPinnedBook { book_id } => {
+                self.focus_book(book_id, overlay)?;
+                overlay.status_message = None;
+                Ok(())
+            }
+            WorkspaceAction::SelectCategory { category_id } => {
+                self.focus_category(category_id, overlay)?;
+                overlay.status_message = None;
+                Ok(())
+            }
+            WorkspaceAction::StartReading { book_id } => self.start_reading(book_id, overlay),
+            WorkspaceAction::ReclassifyBook {
+                book_id,
+                category_id,
+            } => self.reclassify_book(
+                database,
+                device_id,
+                book_id,
+                category_id,
+                unix_time_ms(),
+                overlay,
+            ),
+            WorkspaceAction::TogglePinnedBook { book_id } => {
+                let _ = self.toggle_pinned_book(
+                    database,
+                    device_id,
+                    book_id,
+                    unix_time_ms(),
+                    overlay,
+                )?;
+                Ok(())
+            }
+            WorkspaceAction::ReshelveSelectedBook => self.reshelve_selected(overlay),
+        }
+    }
+
+    /// Reloads catalog + shelf decks after the background importer finished.
+    pub fn reload_after_import(
+        &mut self,
+        database: &Database,
+        report: &ImportReport,
+    ) -> Result<(), WorkspaceError> {
+        self.catalog.reload_from_database(database)?;
+        self.catalog.apply_import_report(report);
+        self.reload_deck()?;
+        Ok(())
+    }
+}
+
+/// Draws every workspace overlay owned by `OverlayState` in z-order: global
+/// search on top of the category legend / pinned shelf, with the pulled-book
+/// detail card above the scene. All clicks are emitted as [`WorkspaceAction`].
+pub fn draw_overlays(
+    ctx: &egui::Context,
+    controller: &WorkspaceController,
+    overlay: &mut OverlayState,
+    actions: &mut Vec<WorkspaceAction>,
+) {
+    let search_open = overlay.search_open;
+    service_desk::draw(
+        ctx,
+        search_open,
+        &mut overlay.search,
+        &controller.catalog,
+        actions,
+    );
+    category_panel::draw(
+        ctx,
+        &mut overlay.category_panel,
+        &controller.catalog,
+        actions,
+    );
+    book_detail::draw(
+        ctx,
+        &mut overlay.book_detail,
+        controller.detail_book(),
+        controller.book_detail_ready(),
+        actions,
+    );
+}
+
+/// Current Unix time in milliseconds (saturating at 0 on clock errors).
+pub fn unix_time_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn sanitize_dimension(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{BookEntity, Database, NoteEntity};
+    use crate::input_mapper::{InputEffect, InputMapper, MappedKey};
+    use vplib_scene::{
+        shelf_view_pose_by_id, BOOK_PULL_DURATION, FLY_TO_SHELF_DURATION, OPEN_BOOK_DURATION,
+    };
+
+    fn test_book(
+        book_id: i64,
+        title: &str,
+        author: &str,
+        category_id: i32,
+        zone: &str,
+        color_hex: &str,
+        status: &str,
+        imported_at: i64,
+    ) -> BookEntity {
+        BookEntity {
+            book_id,
+            title: title.to_owned(),
+            author: author.to_owned(),
+            category_id,
+            zone: zone.to_owned(),
+            category_color_hex: color_hex.to_owned(),
+            spine_width_mm: 30,
+            spine_height_mm: 210,
+            progress: if status == "FINISHED" { 1.0 } else { 0.25 },
+            chapter_index: 2,
+            char_offset: 128,
+            status: status.to_owned(),
+            content_hash: format!("hash-{book_id}"),
+            source_device: "test-device".to_owned(),
+            imported_at,
+            updated_at: imported_at,
+            sync_version: 1,
+            ..BookEntity::default()
+        }
+    }
+
+    fn test_note(note_id: &str, book_id: i64, selected: &str, note: &str) -> NoteEntity {
+        NoteEntity {
+            note_id: note_id.to_owned(),
+            book_id,
+            chapter_index: 1,
+            start_char_offset: 10,
+            end_char_offset: 20,
+            style_type: "highlight".to_owned(),
+            selected_text: selected.to_owned(),
+            note_text: note.to_owned(),
+            created_at: 100,
+            updated_at: 100,
+            sync_version: 1,
+            ..NoteEntity::default()
+        }
+    }
+
+    fn open_temp_db() -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-test-library.db");
+        let database = Database::open(path).unwrap();
+        (dir, database)
+    }
+
+    #[test]
+    fn service_desk_search_matches_title_author_isbn_and_notes() {
+        let mut catalog = LibraryCatalog::from_records(
+            vec![
+                test_book(101, "Rust 编程", "Steve", 13, "D", "#7C3AED", "UNREAD", 300),
+                test_book(102, "人类简史", "尤瓦尔", 2, "A", "#D97706", "READING", 200),
+                test_book(103, "三体", "刘慈欣", 1, "A", "#D97706", "FINISHED", 100),
+            ],
+            vec![test_note(
+                "note-1",
+                102,
+                "认知革命",
+                "农业革命改变了人类社会的组织方式",
+            )],
+        );
+        catalog.set_isbn(101, "978-7-111-12345-6");
+
+        let title_hits = search_books(&catalog, "rust", SearchField::All);
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].book_id, 101);
+        assert_eq!(title_hits[0].matched_field, SearchField::Title);
+
+        let author_hits = search_books(&catalog, "刘慈欣", SearchField::All);
+        assert_eq!(author_hits.len(), 1);
+        assert_eq!(author_hits[0].book_id, 103);
+        assert_eq!(author_hits[0].matched_field, SearchField::Author);
+
+        let isbn_hits = search_books(&catalog, "9787111123456", SearchField::All);
+        assert_eq!(isbn_hits.len(), 1);
+        assert_eq!(isbn_hits[0].book_id, 101);
+        assert_eq!(isbn_hits[0].matched_field, SearchField::Isbn);
+
+        let note_hits = search_books(&catalog, "农业革命", SearchField::All);
+        assert_eq!(note_hits.len(), 1);
+        assert_eq!(note_hits[0].book_id, 102);
+        assert_eq!(note_hits[0].matched_field, SearchField::Notes);
+        assert!(note_hits[0]
+            .snippet
+            .as_deref()
+            .unwrap_or("")
+            .contains("农业革命"));
+
+        assert!(search_books(&catalog, "rust", SearchField::Notes).is_empty());
+        assert!(search_books(&catalog, "不存在的词", SearchField::All).is_empty());
+
+        let all_books = search_books(&catalog, "   ", SearchField::All);
+        assert_eq!(all_books.len(), 3);
+        assert!(all_books.iter().all(|hit| hit.matched_field == SearchField::All));
+    }
+
+    #[test]
+    fn category_stats_always_cover_all_21_fixed_categories() {
+        let catalog = LibraryCatalog::from_records(
+            vec![
+                test_book(1, "在读一", "甲", 1, "A", "#D97706", "READING", 1),
+                test_book(2, "读完二", "乙", 1, "A", "#D97706", "FINISHED", 2),
+                test_book(3, "工程书", "丙", 13, "D", "#7C3AED", "UNREAD", 3),
+            ],
+            Vec::new(),
+        );
+        let stats = catalog.category_stats();
+        assert_eq!(stats.len(), vplib_scene::CATEGORY_COUNT);
+        for (index, stat) in stats.iter().enumerate() {
+            assert_eq!(stat.category_id, index as i32 + 1);
+            let spec = vplib_scene::CATEGORIES[index];
+            assert_eq!(stat.name, spec.name);
+            assert_eq!(stat.zone, spec.zone.as_str());
+            assert_eq!(stat.color_hex, spec.zone.color_hex());
+        }
+        assert_eq!(
+            (
+                stats[0].total,
+                stats[0].unread,
+                stats[0].reading,
+                stats[0].finished
+            ),
+            (2, 0, 1, 1)
+        );
+        assert_eq!(
+            (
+                stats[12].total,
+                stats[12].unread,
+                stats[12].reading,
+                stats[12].finished
+            ),
+            (1, 1, 0, 0)
+        );
+        assert!(stats
+            .iter()
+            .filter(|stat| stat.category_id != 1 && stat.category_id != 13)
+            .all(|stat| stat.total == 0));
+    }
+
+    #[test]
+    fn service_desk_search_to_l2_pull_detail_and_l3_reading_full_chain() {
+        let (_dir, mut database) = open_temp_db();
+        let book = test_book(
+            42,
+            "深入理解计算机系统",
+            "Randal",
+            13,
+            "D",
+            "#7C3AED",
+            "UNREAD",
+            500,
+        );
+        database.upsert_book(&book, "desktop-test", 500).unwrap();
+        database
+            .upsert_note(
+                &test_note("note-cs", 42, "虚拟内存", "分页缓存与页表遍历"),
+                "desktop-test",
+                500,
+            )
+            .unwrap();
+        let catalog = LibraryCatalog::from_database(&database).unwrap();
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+        let mut input = InputMapper::new(1360.0, 910.0);
+
+        // Ctrl+F opens the service desk and focuses the live search field.
+        let effect = input.on_key_pressed(
+            MappedKey::CtrlF,
+            false,
+            &controller.topology,
+            &mut controller.scene,
+            &mut controller.deck,
+            &mut overlay,
+        );
+        assert_eq!(effect, InputEffect::OpenSearch);
+        assert!(overlay.search_open);
+        assert!(overlay.search.focus_requested);
+
+        overlay.search.query = "页表".to_owned();
+        let hits = search_books(&controller.catalog, &overlay.search.query, overlay.search.field);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].book_id, 42);
+        assert_eq!(hits[0].matched_field, SearchField::Notes);
+
+        // Selecting the result flies the L1 camera into category 13's L2 shelf.
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::SelectSearchHit { book_id: 42 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        assert!(!overlay.search_open);
+        assert_eq!(controller.scene.state(), SceneState::FlyingToShelf);
+        let shelf_id = controller.topology.shelf_for_category(13).unwrap().id;
+        assert_eq!(shelf_id, 112);
+        assert_eq!(controller.scene.shelf_id(), Some(shelf_id));
+        assert_eq!(controller.deck.current_shelf_id(), shelf_id);
+        assert_eq!(controller.highlighted_book_id, Some(42));
+        assert_eq!(controller.highlighted_category_id, Some(13));
+        assert_eq!(overlay.category_panel.highlighted_category_id, Some(13));
+
+        controller.advance(FLY_TO_SHELF_DURATION);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
+        assert_eq!(controller.scene.direction(), TransitionDirection::Forward);
+        assert_eq!(
+            controller.scene.camera_pose(),
+            shelf_view_pose_by_id(&controller.topology, shelf_id, 1360.0 / 910.0).unwrap()
+        );
+
+        // The highlighted spine is present and pickable at its computed centre.
+        assert!(controller.shelf_contains_book(shelf_id, 42));
+        let (spine_x, spine_y) = controller.spine_center_px(42).expect("spine center");
+        let pick = controller.deck.select_current_at(spine_x, spine_y).unwrap();
+        assert_eq!(pick.book_id, 42);
+        controller.scene.pull_book(pick.book_id).unwrap();
+        assert_eq!(controller.scene.state(), SceneState::BookPulledOut);
+        assert_eq!(controller.detail_book_id(), Some(42));
+        assert_eq!(
+            controller.detail_book().unwrap().title,
+            "深入理解计算机系统"
+        );
+        assert!(!controller.book_detail_ready());
+
+        // Start Reading cannot skip the 250 ms pull-out animation.
+        let early = controller.apply_workspace_action(
+            WorkspaceAction::StartReading { book_id: 42 },
+            &mut database,
+            "desktop-test",
+            &mut overlay,
+        );
+        assert!(matches!(early, Err(WorkspaceError::Transition(_))));
+
+        controller.advance(BOOK_PULL_DURATION);
+        assert!(controller.book_detail_ready());
+        assert!(controller.deck.pull_pose().unwrap().completed);
+
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::StartReading { book_id: 42 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        assert_eq!(controller.scene.state(), SceneState::OpeningBook);
+        assert!(!overlay.book_detail.reclassify_open);
+        controller.advance(OPEN_BOOK_DURATION);
+        assert_eq!(controller.scene.state(), SceneState::ReadingL3);
+        assert_eq!(controller.scene.book_id(), Some(42));
+    }
+
+    #[test]
+    fn category_legend_selection_flies_to_category_shelf_in_l2() {
+        let (_dir, mut database) = open_temp_db();
+        let book = test_book(7, "算法导论", "Cormen", 13, "D", "#7C3AED", "UNREAD", 10);
+        database.upsert_book(&book, "desktop-test", 10).unwrap();
+        let catalog = LibraryCatalog::from_database(&database).unwrap();
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::SelectCategory { category_id: 13 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        let shelf_id = controller.deck.current_shelf_id();
+        assert_eq!(shelf_id, 112);
+        assert_eq!(controller.scene.state(), SceneState::FlyingToShelf);
+        assert_eq!(controller.highlighted_category_id, Some(13));
+        assert_eq!(overlay.category_panel.highlighted_category_id, Some(13));
+        controller.advance(FLY_TO_SHELF_DURATION);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
+        assert!(controller.shelf_contains_book(shelf_id, 7));
+
+        // Category jumps also work from another L2 shelf.
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::SelectCategory { category_id: 1 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        assert_eq!(controller.deck.current_shelf_id(), 100);
+        assert_eq!(controller.scene.state(), SceneState::FlyingToShelf);
+        controller.advance(FLY_TO_SHELF_DURATION);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
+
+        let mut panel = CategoryPanelState::default();
+        assert!(!panel.collapsed);
+        panel.toggle_collapsed();
+        assert!(panel.collapsed);
+        panel.toggle_pinned_list();
+        assert!(!panel.pinned_list_open);
+    }
+
+    #[test]
+    fn detail_reclassification_persists_without_data_loss_and_reflows_shelves() {
+        let (_dir, mut database) = open_temp_db();
+        let mut book = test_book(501, "计算机组成原理", "唐朔飞", 1, "A", "#D97706", "READING", 500);
+        book.is_pinned = false;
+        database.upsert_book(&book, "desktop-test", 500).unwrap();
+        database
+            .upsert_note(
+                &test_note("note-501", 501, "指令周期", "取指、译码、执行"),
+                "desktop-test",
+                500,
+            )
+            .unwrap();
+
+        let mut catalog = LibraryCatalog::from_database(&database).unwrap();
+        catalog.set_isbn(501, "978-7-04-000000-1");
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+
+        // Pull the book so the detail card is visible, then open the reclassify popup.
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::SelectSearchHit { book_id: 501 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        controller.advance(FLY_TO_SHELF_DURATION);
+        let (x, y) = controller.spine_center_px(501).unwrap();
+        let pick = controller.deck.select_current_at(x, y).unwrap();
+        controller.scene.pull_book(pick.book_id).unwrap();
+        controller.advance(BOOK_PULL_DURATION);
+        assert!(controller.book_detail_ready());
+        assert_eq!(controller.detail_book_id(), Some(501));
+        assert_eq!(
+            controller.detail_book().unwrap().isbn,
+            "978-7-04-000000-1"
+        );
+
+        overlay.book_detail.open_reclassify();
+        overlay.search_open = true;
+        let mut popup_state = overlay.clone();
+        assert!(popup_state.close_top_popup());
+        assert!(!popup_state.book_detail.reclassify_open);
+        assert!(popup_state.search_open);
+        assert!(popup_state.close_top_popup());
+        assert!(!popup_state.search_open);
+        overlay.search_open = false;
+        overlay.book_detail.open_reclassify();
+
+        let old_shelf = controller.topology.shelf_for_category(1).unwrap().id;
+        let new_shelf = controller.topology.shelf_for_category(13).unwrap().id;
+        assert!(controller.shelf_contains_book(old_shelf, 501));
+        assert!(!controller.shelf_contains_book(new_shelf, 501));
+
+        let logs_before = database.load_sync_log().unwrap().len();
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::ReclassifyBook {
+                    book_id: 501,
+                    category_id: 13,
+                },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+
+        let row = database.load_book(501).unwrap().unwrap();
+        assert_eq!(row.category_id, 13);
+        assert_eq!(row.zone, "D");
+        assert_eq!(row.category_color_hex, "#7C3AED");
+        assert_eq!(row.sync_version, 2);
+        assert!(row.updated_at >= 500);
+        assert_eq!(database.load_notes().unwrap().len(), 1);
+        assert_eq!(database.load_notes().unwrap()[0].note_id, "note-501");
+
+        let logs = database.load_sync_log().unwrap();
+        assert_eq!(logs.len(), logs_before + 1);
+        let last_log = logs.last().unwrap();
+        assert_eq!(last_log.entity_type, "book");
+        assert_eq!(last_log.entity_id, "501");
+        assert_eq!(last_log.operation, "UPSERT");
+        let decoded = crate::db::decode_book_envelope(&last_log.payload_msgpack).unwrap();
+        assert_eq!(decoded.record.category_id, 13);
+        assert_eq!(decoded.record.zone, "D");
+
+        let moved = controller.catalog.book(501).unwrap();
+        assert_eq!(moved.category_id, 13);
+        assert_eq!(moved.zone, "D");
+        assert_eq!(moved.isbn, "978-7-04-000000-1");
+        assert!(!controller.shelf_contains_book(old_shelf, 501));
+        assert!(controller.shelf_contains_book(new_shelf, 501));
+        assert_eq!(controller.highlighted_category_id, Some(13));
+        assert!(overlay
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("计算机组成原理"));
+        assert!(!overlay.book_detail.reclassify_open);
+        assert_eq!(controller.scene.state(), SceneState::BookPulledOut);
+        assert_eq!(controller.scene.direction(), TransitionDirection::Reverse);
+        controller.advance(BOOK_PULL_DURATION);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
+
+        // Pinning is persisted through the same lossless book upsert path.
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::TogglePinnedBook { book_id: 501 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        assert!(database.load_book(501).unwrap().unwrap().is_pinned);
+        assert_eq!(
+            controller
+                .catalog
+                .pinned_books()
+                .iter()
+                .filter(|book| book.book_id == 501)
+                .count(),
+            1
+        );
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::TogglePinnedBook { book_id: 501 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        assert!(!database.load_book(501).unwrap().unwrap().is_pinned);
+        assert!(controller
+            .catalog
+            .pinned_books()
+            .iter()
+            .all(|book| book.book_id != 501));
+    }
+
+    #[test]
+    fn unknown_reclassification_is_rejected_without_touching_database() {
+        let (_dir, mut database) = open_temp_db();
+        let book = test_book(88, "保持原位", "甲", 1, "A", "#D97706", "UNREAD", 20);
+        database.upsert_book(&book, "desktop-test", 20).unwrap();
+        let catalog = LibraryCatalog::from_database(&database).unwrap();
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+        let logs_before = database.load_sync_log().unwrap().len();
+
+        for bad_category in [0, 22, -3] {
+            let error = controller
+                .apply_workspace_action(
+                    WorkspaceAction::ReclassifyBook {
+                        book_id: 88,
+                        category_id: bad_category,
+                    },
+                    &mut database,
+                    "desktop-test",
+                    &mut overlay,
+                )
+                .unwrap_err();
+            assert!(matches!(error, WorkspaceError::UnknownCategory(id) if id == bad_category));
+        }
+        let row = database.load_book(88).unwrap().unwrap();
+        assert_eq!(row.category_id, 1);
+        assert_eq!(row.zone, "A");
+        assert_eq!(row.sync_version, 1);
+        assert_eq!(database.load_sync_log().unwrap().len(), logs_before);
+        assert_eq!(controller.catalog.book(88).unwrap().category_id, 1);
+    }
+}

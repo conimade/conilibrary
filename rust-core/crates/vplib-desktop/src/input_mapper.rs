@@ -395,8 +395,7 @@ impl InputMapper {
                 }
             }
             HitTarget::Landmark(LANDMARK_SERVICE_DESK) => {
-                overlay.search_open = true;
-                overlay.status_message = None;
+                overlay.open_search();
                 InputEffect::OpenSearch
             }
             HitTarget::Landmark(_) => InputEffect::None,
@@ -547,8 +546,7 @@ impl InputMapper {
             MappedKey::F11 => InputEffect::ToggleFullscreen,
             MappedKey::Escape => self.handle_back(scene, overlay),
             MappedKey::CtrlF => {
-                overlay.search_open = true;
-                overlay.status_message = None;
+                overlay.open_search();
                 InputEffect::OpenSearch
             }
             MappedKey::KeyA => {

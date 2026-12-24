@@ -5123,6 +5123,7 @@ checksum = "65dd7eed29412da847b0f78bcec0ac98588165988a8cfe41d4ea1d429f8ccfff"
 name = "vplib-desktop"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "egui",
  "egui-wgpu",
  "egui-winit",
@@ -5130,16 +5131,19 @@ dependencies = [
  "glam",
  "rfd",
  "rmp-serde",
+ "roxmltree 0.20.0",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "vplib-reader",
  "vplib-scene",
  "vplib-sync",
  "wgpu",
  "windows",
  "winit",
+ "zip",
 ]
 
 [[package]]

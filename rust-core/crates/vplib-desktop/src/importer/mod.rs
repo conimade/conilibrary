@@ -19,9 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
-pub use classifier::{
-    BookClassificationInput, CategoryClassification, CategoryClassifier, ClassifierError,
-};
+pub use classifier::{BookClassificationInput, CategoryClassifier, ClassifierError};
 
 use crate::db::{BookEntity, Database, DbError};
 

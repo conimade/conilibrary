@@ -301,7 +301,7 @@
     2. 支持通过 `rfd` 唤起 Windows 原生文件/文件夹选择对话框，以及监听 `winit` 的 `WindowEvent::DroppedFile` 实现从资源管理器直接拖入单本、多本或整个文件夹批量上架。
   - **验收标准（DoD）**：单元测试覆盖全部 21 个分类关键词命中率 100%；后台线程批量导入 50 本电子书不阻塞主渲染循环。
 
-- [ ] **T40：开发桌面端「服务台检索」、「21 分类索引侧栏」与「书籍详情浮层」**
+- [x] **T40：开发桌面端「服务台检索」、「21 分类索引侧栏」与「书籍详情浮层」**
   - **前置依赖**：T37, T39
   - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、5 节）、`docs/PRD_V1.1.md`（第 4.4 节）
   - **目标路径**：`rust-core/crates/vplib-desktop/src/ui/{service_desk.rs,category_panel.rs,book_detail.rs}`

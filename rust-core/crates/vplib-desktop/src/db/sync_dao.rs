@@ -857,6 +857,19 @@ impl Database {
         Ok(books)
     }
 
+    /// Loads all active (non-deleted) note rows, newest update first.
+    pub fn load_notes(&self) -> Result<Vec<NoteEntity>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM notes WHERE is_deleted = 0 ORDER BY updated_at DESC, note_id ASC",
+        )?;
+        let rows = stmt.query_map([], NoteEntity::from_row)?;
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row?);
+        }
+        Ok(notes)
+    }
+
     /// Loads the append-only sync journal ordered by insertion sequence.
     pub fn load_sync_log(&self) -> Result<Vec<SyncLogEntity>, DbError> {
         let mut stmt = self
