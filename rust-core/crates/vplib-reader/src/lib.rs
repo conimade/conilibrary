@@ -3,6 +3,7 @@
 //! Self-developed EPUB/TXT reader, CJK typesetting and page-curl renderer.
 
 pub mod cjk_rules;
+pub mod dual_page;
 pub mod epub_loader;
 pub mod layout;
 pub mod paginator;
@@ -17,6 +18,15 @@ pub use cjk_rules::{
     is_fullwidth_punctuation, is_latin_alnum, is_line_end_prohibited, is_line_start_prohibited,
     needs_quarter_space, should_compress_punctuation, QUARTER_SPACE_EM,
     PUNCTUATION_COMPRESSION_RATIO,
+};
+pub use dual_page::{
+    compose_spread_plan, dual_page_layout_config, offset_visible_in_mode,
+    spread_mode_for_viewport, spread_pair_for_page, spread_selection_for_anchor,
+    spine_shadow_strips, viewport_aspect_ratio, AdaptiveSpreadLayout, PageSpreadMode,
+    SpineGutter, SpreadChrome, SpreadPageContent, SpreadPaneChrome, SpreadReflow,
+    SpreadSelection, SpreadSide, SpreadViewport, DUAL_PAGE_ASPECT_THRESHOLD,
+    SPREAD_CURL_SHADER_MODE, SPINE_GUTTER_HALF_WIDTH_FRACTION, SPINE_GUTTER_STRENGTH,
+    SPREAD_GUTTER_STRIPS, SPINE_X_FRACTION,
 };
 pub use epub_loader::{load_epub, load_epub_reader, EpubBook, EpubChapter, ReaderError};
 pub use layout::{

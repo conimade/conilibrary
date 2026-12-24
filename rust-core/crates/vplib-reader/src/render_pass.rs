@@ -22,6 +22,7 @@ use glyphon::{
 };
 use thiserror::Error;
 
+use crate::dual_page::{compose_spread_plan, SpreadPageContent};
 use crate::layout::{LayoutLine, LayoutLineKind, PageLayout};
 use crate::sanitizer::TextStyle;
 
@@ -373,6 +374,8 @@ pub enum PageTurnMode {
     Curl3D,
     SmoothCover,
     VerticalScroll,
+    /// Dual-page spread curl hinged at the centre spine (`x = 0.5`).
+    SpreadCurl,
 }
 
 impl PageTurnMode {
@@ -381,7 +384,12 @@ impl PageTurnMode {
             Self::Curl3D => 0,
             Self::SmoothCover => 1,
             Self::VerticalScroll => 2,
+            Self::SpreadCurl => 3,
         }
+    }
+
+    pub fn is_spread(self) -> bool {
+        matches!(self, Self::SpreadCurl)
     }
 
     pub fn label(self) -> &'static str {
@@ -389,6 +397,7 @@ impl PageTurnMode {
             Self::Curl3D => "Curl3D",
             Self::SmoothCover => "SmoothCover",
             Self::VerticalScroll => "VerticalScroll",
+            Self::SpreadCurl => "SpreadCurl",
         }
     }
 }
@@ -735,6 +744,8 @@ pub struct PageRenderPlan {
     pub footer_bar: Option<ColoredRect>,
     pub progress_track: Option<ColoredRect>,
     pub progress_fill: Option<ColoredRect>,
+    /// Soft spine gutter shadow strips for composed dual-page spreads.
+    pub gutter_shadow_rects: Vec<ColoredRect>,
     pub text_lines: Vec<TextLinePlan>,
 }
 
@@ -1051,6 +1062,7 @@ pub fn build_page_plan(
         footer_bar,
         progress_track,
         progress_fill,
+        gutter_shadow_rects: Vec::new(),
         text_lines,
     }
 }
@@ -1191,6 +1203,14 @@ pub(crate) fn build_overlay_vertices(
         );
     }
     for colored in &plan.divider_rects {
+        push_colored_quad(
+            &mut vertices,
+            colored.rect,
+            colored.color.to_linear(),
+            page_size,
+        );
+    }
+    for colored in &plan.gutter_shadow_rects {
         push_colored_quad(
             &mut vertices,
             colored.rect,
@@ -1568,6 +1588,8 @@ pub struct ReaderRenderPass {
     contents: [Option<PageContent>; 2],
     plans: [Option<PageRenderPlan>; 2],
     page_dirty: [bool; 2],
+    spread_enabled: bool,
+    spread_contents: [Option<SpreadPageContent>; 2],
 }
 
 impl ReaderRenderPass {
@@ -1842,6 +1864,8 @@ impl ReaderRenderPass {
             contents: [None, None],
             plans: [None, None],
             page_dirty: [true, true],
+            spread_enabled: false,
+            spread_contents: [None, None],
         }
     }
 
@@ -1907,14 +1931,7 @@ impl ReaderRenderPass {
         let [width, height] = self.page_size;
         let uniform = paper_uniform_for_theme(&self.theme, width as f32, height as f32);
         queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&uniform));
-        let contents = self.contents.clone();
-        let page_size = [width as f32, height as f32];
-        for (index, content) in contents.iter().enumerate() {
-            self.plans[index] = content
-                .as_ref()
-                .map(|content| build_page_plan(content, &self.theme, page_size));
-            self.page_dirty[index] = true;
-        }
+        self.rebuild_all_plans();
     }
 
     /// Recreates the offscreen page targets after a viewport size change.
@@ -1944,14 +1961,7 @@ impl ReaderRenderPass {
         );
         let paper = paper_uniform_for_theme(&self.theme, width as f32, height as f32);
         queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&paper));
-        let contents = self.contents.clone();
-        let page_size = [width as f32, height as f32];
-        for (index, content) in contents.iter().enumerate() {
-            self.plans[index] = content
-                .as_ref()
-                .map(|content| build_page_plan(content, &self.theme, page_size));
-            self.page_dirty[index] = true;
-        }
+        self.rebuild_all_plans();
     }
 
     /// Sets the current page (slot 0). Pass None to clear the slot.
@@ -1964,19 +1974,75 @@ impl ReaderRenderPass {
         self.set_slot(1, content);
     }
 
-    /// Sets both page slots at once.
+    /// Sets both page slots at once (single-page mode).
     pub fn set_pages(&mut self, current: Option<&PageContent>, next: Option<&PageContent>) {
-        self.set_slot(0, current);
-        self.set_slot(1, next);
+        self.spread_enabled = false;
+        self.contents[0] = current.cloned();
+        self.contents[1] = next.cloned();
+        self.rebuild_all_plans();
+    }
+
+    /// Enables or disables dual-page spread compositing. In spread mode the
+    /// slots hold left/right pans that are packed into full-viewport plans
+    /// with the centered spine gutter and rendered with `SpreadCurl`.
+    pub fn set_spread_enabled(&mut self, enabled: bool) {
+        if self.spread_enabled == enabled {
+            return;
+        }
+        self.spread_enabled = enabled;
+        self.rebuild_all_plans();
+    }
+
+    pub fn spread_enabled(&self) -> bool {
+        self.spread_enabled
+    }
+
+    /// Sets both spread slots (current spread and next spread).
+    pub fn set_spread_pages(
+        &mut self,
+        current: Option<&SpreadPageContent>,
+        next: Option<&SpreadPageContent>,
+    ) {
+        self.spread_enabled = true;
+        self.spread_contents[0] = current.cloned();
+        self.spread_contents[1] = next.cloned();
+        self.rebuild_all_plans();
+    }
+
+    fn build_slot_plan(&self, slot: usize) -> Option<PageRenderPlan> {
+        let page_size = [self.page_size[0] as f32, self.page_size[1] as f32];
+        if self.spread_enabled {
+            self.spread_contents.get(slot).and_then(|slot| slot.as_ref()).map(
+                |spread| {
+                    compose_spread_plan(
+                        spread.left.as_ref(),
+                        spread.right.as_ref(),
+                        &self.theme,
+                        page_size,
+                    )
+                },
+            )
+        } else {
+            self.contents.get(slot).and_then(|slot| slot.as_ref()).map(
+                |content| build_page_plan(content, &self.theme, page_size),
+            )
+        }
+    }
+
+    fn rebuild_all_plans(&mut self) {
+        for slot in 0..2 {
+            self.plans[slot] = self.build_slot_plan(slot);
+            self.page_dirty[slot] = true;
+        }
     }
 
     fn set_slot(&mut self, slot: usize, content: Option<&PageContent>) {
         if slot >= 2 {
             return;
         }
+        self.spread_enabled = false;
         self.contents[slot] = content.cloned();
-        let page_size = [self.page_size[0] as f32, self.page_size[1] as f32];
-        self.plans[slot] = content.map(|content| build_page_plan(content, &self.theme, page_size));
+        self.plans[slot] = self.build_slot_plan(slot);
         self.page_dirty[slot] = true;
     }
 
@@ -2290,7 +2356,13 @@ impl ReaderRenderPass {
         curl: &PageCurlState,
     ) {
         let [width, height] = self.page_size;
-        let uniform = curl.to_uniform(
+        let mut effective_curl = curl.clone();
+        if self.spread_enabled && effective_curl.mode == PageTurnMode::Curl3D {
+            effective_curl.mode = PageTurnMode::SpreadCurl;
+        } else if !self.spread_enabled && effective_curl.mode.is_spread() {
+            effective_curl.mode = PageTurnMode::Curl3D;
+        }
+        let uniform = effective_curl.to_uniform(
             width as f32,
             height as f32,
             self.theme.paper_back.to_linear(),
@@ -2555,6 +2627,14 @@ mod tests {
         assert!((scroll.applied_progress() - 0.4).abs() < 1e-6);
         assert!(!scroll.is_settled());
         assert_eq!(PageTurnMode::SmoothCover.label(), "SmoothCover");
+
+        let spread = PageCurlState::new(PageTurnMode::SpreadCurl, 0.5);
+        assert_eq!(spread.to_uniform(1360.0, 910.0, [0.0; 4], false).mode, 3);
+        assert_eq!(PageTurnMode::SpreadCurl.shader_mode(), 3);
+        assert_eq!(PageTurnMode::SpreadCurl.label(), "SpreadCurl");
+        assert!(PageTurnMode::SpreadCurl.is_spread());
+        assert!(!PageTurnMode::Curl3D.is_spread());
+        assert!((spread.applied_progress() - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -2705,6 +2785,7 @@ mod tests {
             footer_bar: None,
             progress_track: None,
             progress_fill: None,
+            gutter_shadow_rects: Vec::new(),
             text_lines: Vec::new(),
         };
         let quad = build_overlay_vertices(&only_highlight, [100.0, 100.0]);
@@ -2762,5 +2843,7 @@ mod tests {
         assert!(PAGE_CURL_WGSL.contains("mode_curl"));
         assert!(PAGE_CURL_WGSL.contains("mode_smooth_cover"));
         assert!(PAGE_CURL_WGSL.contains("mode_vertical_scroll"));
+        assert!(PAGE_CURL_WGSL.contains("mode_spread_curl"));
+        assert!(PAGE_CURL_WGSL.contains("spine_gutter_shadow"));
     }
 }

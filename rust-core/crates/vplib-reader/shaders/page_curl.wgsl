@@ -1,10 +1,12 @@
 // Page curl / page turn shader for the L3 reader.
 //
 // Samples two offscreen page textures (TexCurrent, TexNext) and composites
-// them onto the swapchain using one of three modes:
+// them onto the swapchain using one of four modes:
 //   0 = simulated 3D cylinder curl (drag/pointer driven)
 //   1 = smooth cover slide
 //   2 = vertical scroll
+//   3 = dual-page spread curl hinged at the center spine (x = 0.5)
+//       with a soft paper-spine gutter shadow
 //
 // Uniform layout (80 bytes, matches PageCurlUniform in render_pass.rs):
 //   vec2<f32> screen_size       @ 0
@@ -206,6 +208,75 @@ fn mode_vertical_scroll(uv: vec2<f32>) -> vec3<f32> {
     return color;
 }
 
+// Soft spine binding shadow for dual-page spreads. Mirrors SpineGutter in
+// dual_page.rs: gaussian core + quadratic falloff within +-0.028 of x = 0.5.
+fn spine_gutter_shadow(uv: vec2<f32>) -> f32 {
+    let d = abs(uv.x - 0.5) / 0.028;
+    if (d >= 1.0) {
+        return 0.0;
+    }
+    let falloff = 1.0 - d;
+    return 0.72 * exp(-6.0 * d * d) + 0.28 * falloff * falloff;
+}
+
+// Dual-page spread turn: the right-hand leaf folds around the spine binding
+// axis (x = 0.5) from right to left. TexCurrent holds the current spread
+// (even left + odd right) and TexNext holds the next spread.
+fn mode_spread_curl(uv: vec2<f32>) -> vec3<f32> {
+    let size = max(params.screen_size, vec2<f32>(1.0));
+    let progress = clamp(params.progress, 0.0, 1.0);
+    let angle = progress * 3.14159265;
+    let c = cos(angle);
+    let s = sin(angle);
+    let aa = 1.5 / size.x;
+
+    // Base layer beneath the turning leaf: current left page remains visible
+    // during the first half; the right side reveals the next right page.
+    var color: vec3<f32>;
+    if (c > 0.0 && uv.x < 0.5) {
+        color = sample_clamped(tex_current, uv);
+    } else {
+        color = sample_clamped(tex_next, uv);
+    }
+
+    // Turning leaf footprint projected from the hinge.
+    if (abs(c) > 0.0001) {
+        let denom = 0.5 * c;
+        let t = (uv.x - 0.5) / denom;
+        if (t >= -aa && t <= 1.0 + aa) {
+            let tc = clamp(t, 0.0, 1.0);
+            // Gentle cylindrical bow compresses the sheet vertically.
+            let y_uv = 0.5 + (uv.y - 0.5) * (1.0 + 0.025 * s * tc);
+            var sheet: vec3<f32>;
+            var shading: f32;
+            if (c > 0.0) {
+                // Front face of the lifted right page.
+                let leaf_uv = vec2<f32>(0.5 + tc * 0.5, y_uv);
+                sheet = sample_clamped(tex_current, leaf_uv);
+                let fold_shade = 0.86 + 0.14 * smoothstep(0.0, 0.6, abs(c));
+                let silhouette = 1.0 - 0.16 * smoothstep(0.82, 1.0, tc);
+                shading = fold_shade * silhouette;
+            } else {
+                // Back face after the vertical: reveals next spread's left page.
+                let leaf_uv = vec2<f32>(0.5 - tc * 0.5, y_uv);
+                sheet = sample_clamped(tex_next, leaf_uv);
+                let fold_shade = 0.78 + 0.16 * smoothstep(0.0, 0.7, abs(c));
+                let silhouette = 1.0 - 0.14 * smoothstep(0.82, 1.0, tc);
+                shading = fold_shade * silhouette;
+            }
+            let alpha = smoothstep(-aa, aa, t) * (1.0 - smoothstep(1.0 - aa, 1.0 + aa, t));
+            color = mix(color, sheet * shading, alpha);
+        }
+    }
+
+    // Soft contact shadow cast beneath the lifting leaf near the spine.
+    let lift = sin(angle);
+    let contact = exp(-abs(uv.x - 0.5) * 26.0) * lift;
+    color = color * (1.0 - 0.22 * params.shadow_strength * contact);
+
+    return color;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var color: vec3<f32>;
@@ -216,9 +287,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         case 2u: {
             color = mode_vertical_scroll(in.uv);
         }
+        case 3u: {
+            color = mode_spread_curl(in.uv);
+        }
         default: {
             color = mode_curl(in.uv);
         }
+    }
+    if (params.mode == 3u) {
+        let gutter = spine_gutter_shadow(in.uv);
+        color = color * (1.0 - 0.55 * params.shadow_strength * gutter);
     }
     if (params.encode_srgb > 0.5) {
         color = encode_srgb(color);

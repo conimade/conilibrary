@@ -310,7 +310,7 @@
     2. 实现右下角「图书分类索引」图例与可折叠 21 分类统计侧栏、中央「常用书架」快捷列表，以及 L2 抽书后的「书籍详情与修改分类」浮层。
   - **验收标准（DoD）**：完成从“点击服务台 / `Ctrl+F` 搜索 -> 镜头飞入 L2 书架 -> 抽书弹出详情 -> 点击开始阅读进入 L3”的全链路交互验证。
 
-- [ ] **T41：实现宽屏双页对开阅读排版（Dual-Page Spread）与中缝书脊渲染**
+- [x] **T41：实现宽屏双页对开阅读排版（Dual-Page Spread）与中缝书脊渲染**
   - **前置依赖**：T22, T23, T36
   - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 4 节）
   - **目标路径**：`rust-core/crates/vplib-reader/src/dual_page.rs`、`rust-core/crates/vplib-reader/shaders/page_curl.wgsl`
