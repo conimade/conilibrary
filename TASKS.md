@@ -207,7 +207,7 @@
   - **实现要求**：首次启动使用 `rcgen` 生成 ECDSA P-256 自签名证书，通过 `atomic_fs` 安全持久化至应用私有密钥目录；实现首次配对 6 位动态验证码握手协议，配对成功后将对端 `cert_fp` 写入 `devices` 表（`trusted = 1`），拒绝所有未信任连接。
   - **验收标准（DoD）**：单元测试验证伪造证书或错误配对码的连接请求被 TLS 握手层直接拒绝。
 
-- [ ] **T29：实现 QUIC 多路复用连接与 MessagePack 增量日志传输（Stream 0）**
+- [x] **T29：实现 QUIC 多路复用连接与 MessagePack 增量日志传输（Stream 0）**
   - **前置依赖**：T28
   - **目标路径**：`rust-core/crates/vplib-sync/src/quic_control.rs`
   - **实现要求**：基于 `quinn` 建立 QUIC 服务端与客户端；在最高优先级的 **Stream 0** 上实现双向控制协议：握手交换设备版本向量（Version Vector）-> 拉取增量 `sync_log` -> 传输 `MessagePack` 编码的元数据、阅读进度（`char_offset`）与划线笔记变更。
