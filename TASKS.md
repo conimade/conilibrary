@@ -347,7 +347,7 @@
   - **验收标准（DoD）**：Windows 桌面端与 Android 设备在同一局域网内完成配对，双向互传电子书、阅读进度与划线笔记零丢失，且双方 3D 书架实时更新。
 
 
-- [ ] **T45: build.cmd**
+- [x] **T45: build.cmd**
       请使用 build-cmd-gui skill，为当前项目创建根目录的 build.cmd 和 tools\build_gui.ps1。 构建目标：1 = 全部，2 = Windows，3 = Android；依赖 例如:   Rust、MSVC、JDK 17+、Android SDK, 其它依赖也采用这样处理。
 
 

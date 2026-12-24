@@ -18,6 +18,20 @@
 
 ---
 
+## 🛠️ 一键构建（Windows）
+
+在仓库根目录双击 `build.cmd` 或执行：
+
+```bat
+build.cmd
+```
+
+- 构建目标：`1` = 全部（Windows + Android）、`2` = Windows、`3` = Android。
+- 图形界面会自动检查构建环境（Rust、MSVC、JDK 17+、Android SDK 等），缺失时逐步确认并自动安装。
+- 也支持命令行/CI 非交互模式，例如 `build.cmd 2 -CheckOnly` 仅检查 Windows 构建环境，`build.cmd 3` 执行 Android 构建（不自动安装缺失依赖）。
+
+---
+
 ## 🏗️ 核心技术架构概览
 
 - **共享 Rust 核心引擎（100% 跨平台复用）**：
