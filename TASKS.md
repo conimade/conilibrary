@@ -225,7 +225,7 @@
   - **实现要求**：实现确定性冲突合并：`notes` 与 `bookmarks` 按 UUID 取并集（尊重 `tombstone` 删除标记）；阅读进度按配置取 `max(progress)` / 最新 `last_read_time` 或生成 `SyncConflictDto` 交由用户裁决；同书名不同 `content_hash` 自动重命名保留双副本。
   - **验收标准（DoD）**：单元测试覆盖“双端离线修改同一本书进度 + 新增不同划线 + 删除旧书签”复合冲突场景，零数据丢失。
 
-- [ ] **T32：开发「附近设备与多端同步」Compose UI 面板及 3D 局部刷新**
+- [x] **T32：开发「附近设备与多端同步」Compose UI 面板及 3D 局部刷新**
   - **前置依赖**：T27, T31
   - **目标路径**：`app/src/main/java/com/vplib/ui/sync/{SyncPanelSheet.kt,PairingDialog.kt,ConflictResolveDialog.kt}`
   - **实现要求**：开发顶部设备角标与同步抽屉，展示附近在线设备、配对码输入/扫码、同步策略切换（全量同步 / 仅元数据与进度 / 手动选书）、实时传输进度条及冲突裁决弹窗；同步完成后调用 `apply_incremental_sync` 局部刷新受影响的 3D 书架。

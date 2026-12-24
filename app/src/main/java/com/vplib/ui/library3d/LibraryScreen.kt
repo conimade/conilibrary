@@ -231,6 +231,8 @@ fun LibraryScreen(
     onBookPinnedChanged: ((LibraryBook, Boolean) -> Unit)? = null,
     onBookCategoryChanged: ((LibraryBook, Int) -> Unit)? = null,
     onShelfLayoutChanged: ((LibraryShelfLayout) -> Unit)? = null,
+    onOpenSyncPanel: (() -> Unit)? = null,
+    onSyncStateChanged: ((String, Double) -> Unit)? = null,
     surfaceContent: @Composable (Modifier) -> Unit = { surfaceModifier ->
         Library3DView(modifier = surfaceModifier)
     },
@@ -314,8 +316,10 @@ fun LibraryScreen(
                     selectedBookId = event.bookId
                 }
                 is LibraryUiEvent.LibraryChanged,
-                is LibraryUiEvent.TextSelected,
-                is LibraryUiEvent.SyncStateChanged -> Unit
+                is LibraryUiEvent.TextSelected -> Unit
+                is LibraryUiEvent.SyncStateChanged -> {
+                    onSyncStateChanged?.invoke(event.state, event.progress)
+                }
             }
         }
     }
@@ -338,6 +342,15 @@ fun LibraryScreen(
                 .align(Alignment.BottomEnd)
                 .padding(end = 16.dp, bottom = 86.dp),
         )
+
+        if (onOpenSyncPanel != null) {
+            SyncEntryCard(
+                onClick = onOpenSyncPanel,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp, bottom = 86.dp),
+            )
+        }
 
         if (showServiceDesk) {
             ServiceDeskDialog(
@@ -488,6 +501,35 @@ private fun CategoryIndexEntryCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.testTag("category_index_card_count"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SyncEntryCard(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .testTag("sync_entry_button"),
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
+            Text(
+                text = "设备同步",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "局域网配对 · 增量同步",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

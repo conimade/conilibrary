@@ -13,6 +13,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -26,6 +30,11 @@ import com.vplib.data.db.NoteDao
 import com.vplib.data.parser.CategoryRule
 import com.vplib.ui.reader.ReaderOverlayHost
 import com.vplib.ui.reader.ReaderSelectionVisual
+import com.vplib.ui.sync.SyncBookOption
+import com.vplib.ui.sync.SyncPanelController
+import com.vplib.ui.sync.SyncPanelHost
+import com.vplib.ui.sync.SyncTransport
+import com.vplib.ui.sync.UnavailableSyncTransport
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -172,6 +181,23 @@ class LibraryViewModel(
     /** Launches an asynchronous refresh from Room for Compose callers. */
     fun refresh() {
         viewModelScope.launch { refreshNow() }
+    }
+
+    /**
+     * Called after an incremental sync completes: asks Rust to refresh only
+     * the affected 3D spines, notifies UI collectors and reloads Room so the
+     * shelf ribbon and highlight notes reflect the merged state.
+     */
+    fun applySyncResult(bookIds: List<ULong>) {
+        if (bookIds.isNotEmpty()) {
+            try {
+                runtime?.applyIncrementalSync(bookIds)
+            } catch (_: Throwable) {
+                // Room state is already merged; keep the sync panel responsive.
+            }
+        }
+        eventBus?.emit(LibraryUiEvent.LibraryChanged)
+        refresh()
     }
 
     /** Reloads active books and notes from Room into [state]. */
@@ -434,6 +460,7 @@ fun LibraryViewModelHost(
     noteDao: NoteDao? = null,
     deviceId: String = LibraryViewModel.DEFAULT_LOCAL_DEVICE_ID,
     debounceMillis: Long = DEFAULT_SEARCH_DEBOUNCE_MS,
+    syncTransport: SyncTransport? = null,
     surfaceContent: @Composable (Modifier) -> Unit = { surfaceModifier ->
         Library3DView(modifier = surfaceModifier)
     },
@@ -447,6 +474,21 @@ fun LibraryViewModelHost(
     val state by viewModel.state.collectAsState()
     LaunchedEffect(viewModel) {
         viewModel.refreshNow()
+    }
+    val syncScope = rememberCoroutineScope()
+    val syncController = remember(viewModel, eventBus, syncTransport) {
+        SyncPanelController(
+            transport = syncTransport ?: UnavailableSyncTransport,
+            runtime = null,
+            scope = syncScope,
+            onSyncApplied = { bookIds -> viewModel.applySyncResult(bookIds) },
+        )
+    }
+    var showSyncPanel by remember { mutableStateOf(false) }
+    LaunchedEffect(state.books) {
+        syncController.updateAvailableBooks(
+            state.books.map { book -> SyncBookOption(book.id, book.title) },
+        )
     }
 
     val session = state.readerSession
@@ -469,8 +511,17 @@ fun LibraryViewModelHost(
                 onBookPinnedChanged = onBookPinnedChanged,
                 onBookCategoryChanged = onBookCategoryChanged,
                 onShelfLayoutChanged = onShelfLayoutChanged,
+                onOpenSyncPanel = { showSyncPanel = true },
+                onSyncStateChanged = syncController::onSyncStateChanged,
                 surfaceContent = { _ -> },
             )
+            if (showSyncPanel) {
+                SyncPanelHost(
+                    controller = syncController,
+                    onDismiss = { showSyncPanel = false },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         } else {
             Box(
                 modifier = Modifier
