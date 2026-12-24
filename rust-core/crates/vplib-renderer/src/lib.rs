@@ -2,12 +2,20 @@
 
 //! wgpu-based 3D rendering engine for Virtual Personal Library.
 
+pub mod atlas;
 pub mod context;
 pub mod instancing;
 pub mod l1_pass;
 pub mod loop_runner;
 pub mod mesh;
 
+pub use atlas::{
+    AtlasError, AtlasRect, FontdueRasterizer, RasterizedLabel, ShelfAtlasJob, SpineAtlas,
+    SpineAtlasConfig, SpineAtlasEntry, SpineAtlasService, SpineFont, SpineLabelSpec,
+    SpineRasterizer, SpineTextStyle, TextLinePlacement, DEFAULT_ATLAS_CACHE_SHELVES,
+    DEFAULT_RASTER_WORKERS, SPINE_ATLAS_BYTES, SPINE_ATLAS_CHANNELS, SPINE_ATLAS_SIZE,
+    SYSTEM_CHINESE_FONT_PATHS,
+};
 pub use context::{
     backend_attempts, backend_label, choose_present_mode, choose_surface_format, BackendAttempt,
     FrameOutcome, GpuContext, RenderError, RenderMode, RendererContext, SurfaceWindow,
