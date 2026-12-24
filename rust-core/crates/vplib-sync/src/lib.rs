@@ -5,6 +5,7 @@
 pub mod atomic_fs;
 pub mod discovery;
 pub mod file_transfer;
+pub mod merge_engine;
 pub mod quic_control;
 pub mod security;
 pub mod udp_fallback;
