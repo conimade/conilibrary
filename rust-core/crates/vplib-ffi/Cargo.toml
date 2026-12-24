@@ -20,3 +20,6 @@ vplib-sync.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
 ndk.workspace = true
+
+[lints]
+workspace = true

@@ -7,11 +7,13 @@ members = [
     "crates/vplib-ffi",
 ]
 
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Proprietary"
-repository = "https://localhost/conilibrary"
 
 [workspace.dependencies]
 # 3D rendering & math
@@ -21,7 +23,6 @@ fontdue = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 thiserror = "1"
-anyhow = "1"
 
 # Async runtime & sync engine
 mdns-sd = "0.13"
@@ -48,7 +49,6 @@ ndk = "0.9"
 vplib-renderer = { path = "crates/vplib-renderer" }
 vplib-scene = { path = "crates/vplib-scene" }
 vplib-sync = { path = "crates/vplib-sync" }
-vplib-ffi = { path = "crates/vplib-ffi" }
 
 [profile.release]
 lto = "fat"
