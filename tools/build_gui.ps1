@@ -1282,7 +1282,7 @@ function Get-BuildJobs {
         $buildWindows = Join-Path $script:Root 'scripts\build-windows.ps1'
         $jobs += @{
             Id = 'windows'
-            Title = 'Windows（Release 构建 + LTO + 符号剥离 + 15MB 体积校验）'
+            Title = 'Windows（Release 构建）'
             Steps = @(
                 @{
                     FilePath = $ps
