@@ -786,6 +786,97 @@ function Invoke-RealDeviceTests {
         return ("Pairing dialog shows local 6-digit pairing code: " + $codeDigits.Label)
     }
 
+    # ------------------------------------------------------------------ TET11
+    Invoke-TestCase -TaskId 'TET11' -Name 'cold_start_latency' -Body {
+        Start-AppFresh | Out-Null
+        Start-Sleep -Milliseconds 350
+        Invoke-AdbShell 'am force-stop com.vplib' | Out-Null
+        Start-Sleep -Milliseconds 500
+        $launch = Invoke-Adb -Arguments @('shell', 'am', 'start', '-W', '-n', $script:MainActivity)
+        if ($launch.ExitCode -ne 0 -or $launch.Output -notmatch 'Status: ok') {
+            throw ("Cold start failed: " + ($launch.Output + ' ' + $launch.Error))
+        }
+        if ($launch.Output -notmatch 'LaunchState:\s*COLD') {
+            throw ("am start -W did not report a COLD launch. Output: " + $launch.Output)
+        }
+        if ($launch.Output -notmatch 'TotalTime:\s*(\d+)') {
+            throw ("am start -W did not report TotalTime. Output: " + $launch.Output)
+        }
+        $totalMs = [int]$Matches[1]
+        Start-Sleep -Milliseconds 700
+        $hierarchy = Get-UiHierarchy -Name 'tet11-after-launch'
+        Assert-LibraryChromePresent -Hierarchy $hierarchy -FlowName 'Cold-start latency flow'
+        if ($totalMs -gt 2500) {
+            throw ("PRD requires Android cold start to visible L1 <= 2500 ms; measured TotalTime=${totalMs} ms. Missing feature: cold-start optimization.")
+        }
+        return ("Cold start to L1 chrome measured TotalTime=${totalMs} ms (<= 2500 ms)")
+    }
+
+    # ------------------------------------------------------------------ TET13
+    Invoke-TestCase -TaskId 'TET13' -Name 'l1_frame_rate' -Body {
+        Start-AppFresh | Out-Null
+        Start-Sleep -Milliseconds 900
+        $hierarchy = Get-UiHierarchy -Name 'tet13-before'
+        $surface = Get-UiSurfaceBounds -Hierarchy $hierarchy
+        $y = [int]($surface.Top + $surface.Height * 0.5)
+        for ($i = 0; $i -lt 4; $i++) {
+            Invoke-DeviceSwipe -X1 ([int]($surface.Left + $surface.Width * 0.7)) -Y1 $y -X2 ([int]($surface.Left + $surface.Width * 0.3)) -Y2 $y -DurationMs 180
+        }
+        $layer = "SurfaceView[$($script:PackageName)/$($script:Activity -replace '/', '')]#0"
+        $latency = Invoke-AdbShell "dumpsys SurfaceFlinger --latency '$layer'"
+        $frames = 0
+        $lines = @($latency.Output -split "`r?`n")
+        for ($idx = 1; $idx -lt $lines.Count; $idx++) {
+            $cols = @($lines[$idx] -split '\s+' | Where-Object { $_ -ne '' })
+            if ($cols.Count -ge 3 -and $cols[1] -match '^\d+$' -and [int64]$cols[1] -gt 0) { $frames++ }
+        }
+        $gfx = Invoke-AdbShell 'dumpsys gfxinfo com.vplib'
+        $gfxFrames = 0
+        if ($gfx.Output -match 'Total frames rendered:\s*(\d+)') { $gfxFrames = [int]$Matches[1] }
+        if ($frames -lt 5 -and $gfxFrames -lt 5) {
+            throw ("No measurable 3D/UI frame timing was captured during L1 interaction (SurfaceFlinger latency frames=$frames, gfxinfo frames=$gfxFrames). Missing feature: Android render frame diagnostics/telemetry to verify the PRD >=45-60fps target.")
+        }
+        $stats = @()
+        if ($frames -ge 5) { $stats += "surfaceFlinger_frames=$frames" }
+        if ($gfxFrames -ge 5) { $stats += "gfxinfo_frames=$gfxFrames" }
+        return ("L1 interaction captured frame timing: " + ($stats -join ', '))
+    }
+
+    # ------------------------------------------------------------------ TET12
+    Invoke-TestCase -TaskId 'TET12' -Name 'l1_rotation_rebuild' -Body {
+        $origAccel = (Invoke-AdbShell 'settings get system accelerometer_rotation').Output.Trim()
+        $origUser = (Invoke-AdbShell 'settings get system user_rotation').Output.Trim()
+        $problems = @()
+        $details = @()
+        try {
+            Start-AppFresh | Out-Null
+            Invoke-AdbShell 'settings put system accelerometer_rotation 0' | Out-Null
+            Start-Sleep -Milliseconds 700
+            foreach ($rot in @(1, 0)) {
+                Invoke-AdbShell "settings put system user_rotation $rot" | Out-Null
+                Start-Sleep -Milliseconds 900
+                $name = "tet12-rot$rot"
+                $h = Get-UiHierarchy -Name $name
+                $appPid = Get-AppPid
+                if ($appPid -le 0) { $problems += "process died after rotation to $rot" }
+                $surface = $null
+                try { $surface = Get-UiSurfaceBounds -Hierarchy $h } catch { $problems += "SurfaceView missing after rotation to $rot" }
+                $shot = Save-DeviceScreenshot -Name "$name.png"
+                $stats = Get-ImageStats -Path $shot
+                if ($stats.non_black_fraction -lt 0.2) { $problems += "black frame after rotation to $rot (non_black_fraction=$($stats.non_black_fraction))" }
+                $details += ("rot${rot}:surface=" + $(if ($surface) { $surface.BoundsText } else { 'missing' }) + ":non_black=$($stats.non_black_fraction)")
+            }
+            $log = Get-DeviceLogcat
+            if ($log -match 'VK_ERROR_SURFACE_LOST_KHR') { $problems += 'logcat contains VK_ERROR_SURFACE_LOST_KHR' }
+            if ($log -match '(?i)FATAL EXCEPTION|ANR in com\.vplib') { $problems += 'logcat contains FATAL/ANR' }
+            if ($problems.Count -gt 0) { throw ($problems -join '; ') }
+        } finally {
+            if ($origAccel -match '^[01]$') { Invoke-AdbShell "settings put system accelerometer_rotation $origAccel" | Out-Null }
+            if ($origUser -match '^[0-3]$') { Invoke-AdbShell "settings put system user_rotation $origUser" | Out-Null }
+        }
+        return ("L1 rotation landscape->portrait rebuilt the surface without black frames or surface-lost errors; " + ($details -join ', '))
+    }
+
     # ------------------------------------------------------------------ T32
     Invoke-TestCase -TaskId 'T32' -Name 'sync_panel_entry_and_pairing_ui_flow' -Body {
         Start-AppFresh | Out-Null

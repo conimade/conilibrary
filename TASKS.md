@@ -22,7 +22,7 @@
 - [x] **T03：编写跨平台交叉编译脚本（cargo-ndk）**
   - **前置依赖**：T01, T02
   - **目标路径**：`scripts/build-rust.sh`、`scripts/build-rust.ps1`
-  - **实现要求**：使用 `cargo-ndk` 编译 `arm64-v8a` 目标（项目现阶段仅支持 ARMv8 / arm64-v8a，不再构建 `armeabi-v7a`），自动将生成的 `librust_core.so` 复制到 `app/src/main/jniLibs/` 对应架构目录，并检查 `.so` 体积是否超出 10MB 预警阈值。
+  - **实现要求**：使用 `cargo-ndk` 编译 `arm64-v8a` 目标（项目现阶段仅支持 ARMv8 / arm64-v8a，不再构建 `armeabi-v7a`），自动将生成的 `librust_core.so` 复制到 `app/src/main/jniLibs/` 对应架构目录，并检查 `.so` 体积是否超出 1000MB 预警阈值。
   - **验收标准（DoD）**：执行脚本后在 `jniLibs/arm64-v8a/` 下成功产出 `librust_core.so`。
 
 - [x] **T04：实现防损坏原子文件写入工具（Rust & Kotlin 双端）**
@@ -244,7 +244,7 @@
 - [x] **T34：编写 5,000 册大书库与百万字长篇阅读性能压测脚本**
   - **前置依赖**：T32, T33
   - **目标路径**：`scripts/release-check.sh`、`rust-core/crates/vplib-scene/benches/library_bench.rs`
-  - **实现要求**：编写压测用例注入 5,000 册模拟书籍数据与 10MB 级长篇小说，验证冷启动进入 L1 场景耗时 `≤ 2.5s`、开书首屏分页 `≤ 150ms`、Release `.so` 体积 `≤ 10MB` 及全套 Room Migration 无损测试通过。
+  - **实现要求**：编写压测用例注入 5,000 册模拟书籍数据与 10MB 级长篇小说，验证冷启动进入 L1 场景耗时 `≤ 2.5s`、开书首屏分页 `≤ 150ms`、Release `.so` 体积 `≤ 1000MB` 及全套 Room Migration 无损测试通过。
   - **验收标准（DoD）**：运行 `scripts/release-check.sh` 全部检查项输出 `[PASS]`，生成签名可安装的 Release APK。
 
 

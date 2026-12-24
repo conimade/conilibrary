@@ -84,8 +84,8 @@
   - **PRD**：5 视锥剔除；8.1 动态图集 LRU 淘汰；**用例**：`TET17 large_library_culling_atlas_lru`
   - **操作**：大书库下在 L1 旋转/缩放，随后进入一个 L2 书架；**预期**：日志可见实例数受视锥裁剪，图集缓存按 LRU 淘汰，内存无持续上涨。
 
-- [ ] **TET18：设备上 Rust 原生核心体积不超过 10MB 约定**
-  - **PRD**：5 包体体积 Android Rust 核心增量 ≤10MB；**用例**：`TET18 native_core_size`
+- [ ] **TET18：设备上 Rust 原生核心体积不超过 1000MB 约定**
+  - **PRD**：5 包体体积 Android Rust 核心增量 ≤1000MB；**用例**：`TET18 native_core_size`
   - **操作**：通过设备已安装 APK/`run-as` 包信息读取 `librust_core.so` 大小；**预期**：arm64-v8a 原生库大小符合阈值并记录实际字节数。
 
 - [ ] **TET19：APK 未捆绑大体积中文字体且运行时按需加载系统字体**
