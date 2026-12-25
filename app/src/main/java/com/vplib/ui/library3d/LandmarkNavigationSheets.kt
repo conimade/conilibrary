@@ -26,9 +26,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
 
 /**
@@ -41,6 +40,7 @@ fun PinnedShelfSheet(
     books: List<LibraryBook>,
     onDismiss: () -> Unit,
     onBookSelected: (LibraryBook) -> Unit,
+    onStartReading: ((LibraryBook) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val pinned = books.filter { it.isPinned }.sortedBy { it.title.lowercase() }
@@ -51,6 +51,7 @@ fun PinnedShelfSheet(
         books = pinned,
         onDismiss = onDismiss,
         onBookSelected = onBookSelected,
+        onStartReading = onStartReading,
         modifier = modifier.testTag("pinned_shelf_sheet"),
     )
 }
@@ -64,6 +65,7 @@ fun ReadingAreaSheet(
     books: List<LibraryBook>,
     onDismiss: () -> Unit,
     onBookSelected: (LibraryBook) -> Unit,
+    onStartReading: ((LibraryBook) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val reading = books
@@ -76,6 +78,7 @@ fun ReadingAreaSheet(
         books = reading,
         onDismiss = onDismiss,
         onBookSelected = onBookSelected,
+        onStartReading = onStartReading,
         modifier = modifier.testTag("reading_area_sheet"),
     )
 }
@@ -88,12 +91,9 @@ private fun LandmarkListSheet(
     books: List<LibraryBook>,
     onDismiss: () -> Unit,
     onBookSelected: (LibraryBook) -> Unit,
+    onStartReading: ((LibraryBook) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -122,7 +122,10 @@ private fun LandmarkListSheet(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        TextButton(onClick = onDismiss) {
+                        TextButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("landmark_sheet_close"),
+                        ) {
                             Text("关闭")
                         }
                     }
@@ -143,7 +146,7 @@ private fun LandmarkListSheet(
                                 .heightIn(max = 380.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            items(books, key = { it.id }) { book ->
+                            items(books, key = { it.id.toString() }) { book ->
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -161,11 +164,15 @@ private fun LandmarkListSheet(
                                                 text = book.title,
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.Medium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                             Text(
                                                 text = book.author.ifBlank { "佚名" },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         Spacer(Modifier.width(8.dp))
@@ -179,6 +186,15 @@ private fun LandmarkListSheet(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                        if (onStartReading != null) {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            TextButton(
+                                                onClick = { onStartReading(book) },
+                                                modifier = Modifier.testTag("landmark_start_reading_${book.id}"),
+                                            ) {
+                                                Text("开始阅读")
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -187,5 +203,4 @@ private fun LandmarkListSheet(
                 }
             }
         }
-    }
 }

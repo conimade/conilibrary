@@ -800,6 +800,10 @@ fun LibraryViewModelHost(
                         error = state.readerError,
                         onPageChange = { delta -> viewModel.turnReaderPage(delta) },
                         modifier = Modifier.fillMaxSize(),
+                        bookId = session.bookId,
+                        onTextSelected = { selection ->
+                            eventBus.emit(LibraryUiEvent.TextSelected(selection))
+                        },
                     )
                 }
                 ReaderOverlayHost(

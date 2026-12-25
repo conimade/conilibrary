@@ -365,13 +365,13 @@
   - **实现要求**：提供不触碰用户真实数据的隔离测试书库机制（独立 DB 文件/应用私有测试目录，或在应用内提供显式导入入口并允许测试指定隔离输出路径），包含 EPUB/TXT/PDF 样例书与初始阅读进度；真机测试启动时自动/显式装载该隔离书库，使书架与书脊有真实数据。
   - **验收标准（DoD）**：真机 TET07/TET08/TET09（对应 T20/T24/T25）不再因无书可点而阻塞；测试可看到书籍详情、开始阅读与书脊状态。
 
-- [ ] **T48：L1 地标导航真实动作（常用书架/阅读区/入口）**
+- [x] **T48：L1 地标导航真实动作（常用书架/阅读区/入口）**
   - **前置依赖**：T09, T10, T47
   - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/{LibraryScreen.kt,LibraryViewModel.kt}`、`rust-core/crates/vplib-renderer/src/context.rs`
   - **实现要求**：点击中央「常用书架」环直接进入置顶/常用书架视图或高亮定位；点击右侧「阅读区」直达最近在读图书/阅读区；点击底部「入口」给出进入服务台/搜索引导并可继续导航。当前仅打开列表/提示浮层，未完成“直达”导航。
   - **验收标准（DoD）**：真机 `T60 l1_landmark_navigation_flow` 及对应导航断言通过，能观测到视角/选中书架或目标图书变化。
 
-- [ ] **T49：L1 分类书架组点击后镜头平滑飞入 L2**
+- [x] **T49：L1 分类书架组点击后镜头平滑飞入 L2**
   - **前置依赖**：T09, T47, T48
   - **目标路径**：`rust-core/crates/vplib-scene/src/transition.rs`、`rust-core/crates/vplib-renderer/src/`、`rust-core/crates/vplib-ffi/src/lib.rs`、`app/src/main/java/com/vplib/ui/library3d/`
   - **实现要求**：点击分类书架组命中 `HitTarget::Shelf(id)` 后，调用真实的 `VplibRuntime::navigate_to_shelf`（替换当前空桩），启动 Bezier 相机过渡并进入 L2 视角，同时通过 JNI/事件总线通知宿主当前模式；区分“进入书架”与“选中书籍”事件。
@@ -383,37 +383,37 @@
   - **实现要求**：`HitTarget::Shelf(shelf_id)` 必须通过独立的 `onNativeShelfSelected(shelfId)`（或等价 UniFFI/JNI 回调）传递，禁止复用 `onNativeBookSelected(shelfId)` 导致 Kotlin 将其当成 `bookId`；补充回归日志与测试断言。
   - **验收标准（DoD）**：点击书架组日志明确记录 `selected Shelf(id)` 且不触发“按 bookId 查找书籍”；原有 T58/T59/T61 全部通过。
 
-- [ ] **T51：L2 正面书架 5×6 渲染、分类书脊配色与动态书脊信息**
+- [x] **T51：L2 正面书架 5×6 渲染、分类书脊配色与动态书脊信息**
   - **前置依赖**：T47, T49, T50
   - **目标路径**：`rust-core/crates/vplib-renderer/src/{context.rs,l2_pass.rs}`（新增）、`rust-core/crates/vplib-scene/src/l2_shelf.rs`、`rust-core/crates/vplib-renderer/src/atlas.rs`、`rust-core/crates/vplib-renderer/src/instancing.rs`
   - **实现要求**：在共享 wgpu Surface 上实现 L2 渲染通道：暖木色正面书架 5 列 × 6 层书格；按 21 分类色渲染书籍书脊；通过 `SpineAtlas`/动态纹理图集绘制标题、作者、阅读进度、红/金书签丝带；支持相机拉近后的清晰书脊文字；LRU 缓存限制显存占用。
   - **验收标准（DoD）**：真机 `T62 l2_shelf_front_view_and_spine_details_flow` 通过：截图为非黑屏暖木书架画面，日志出现 L2/5×6/atlas 等渲染标记，UI 可读取书脊信息。
 
-- [ ] **T52：L2 手势交互：左右滑动/方向键切换相邻书架与点击书脊抽书详情**
+- [x] **T52：L2 手势交互：左右滑动/方向键切换相邻书架与点击书脊抽书详情**
   - **前置依赖**：T51
   - **目标路径**：`rust-core/crates/vplib-scene/src/l2_shelf.rs`、`rust-core/crates/vplib-renderer/src/context.rs`、`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/`
   - **实现要求**：L2 中水平滑动（或 `A/D`/方向键）平滑切换到同区相邻书架并刷新书脊；点击书脊触发抽书动画（`SPINE_PULL_OUT_FRACTION`/`SPINE_PULL_TILT_DEGREES`），动画完成后发出 `on_book_selected(book_id)` 打开书籍详情底部面板；补齐 `render_pass`/L2 点击拾取。
   - **验收标准（DoD）**：真机 `T63 l2_neighbor_shelf_swipe_and_spine_tap_flow` 与 `T53/T20 book_detail_sheet_after_scene_selection` 通过：切换后截图变化、抽书后详情面板出现且含「开始阅读」/置顶/改分类操作。
 
-- [ ] **T53：L3 同 Surface 阅读器渲染（EPUB/TXT/PDF）**
+- [x] **T53：L3 同 Surface 阅读器渲染（EPUB/TXT/PDF）**
   - **前置依赖**：T47, T51, T52
   - **目标路径**：`rust-core/crates/vplib-renderer/src/context.rs`、`rust-core/crates/vplib-reader/src/{paginator.rs,render_pass.rs,epub_loader.rs,txt_loader.rs,pdf_bridge.rs,dual_page.rs}`、`rust-core/crates/vplib-ffi/src/lib.rs`
   - **实现要求**：`open_book_in_reader` 替换空桩；进入阅读后同一 Surface 无黑屏切换到 `ReaderL3` 渲染通道：EPUB/TXT 经语义清洗与中文避头尾分页后渲染羊皮纸页面，PDF 经光栅化/纹理桥接渲染；支持单页/宽屏双页对开、页眉章节与页脚页码；提供阅读进度/章节状态并同步到 Compose HUD；`page_curl.wgsl` 卷曲翻页与翻页手势生效。
   - **验收标准（DoD）**：真机 `T64 l3_reader_open_and_page_turn_flow` 通过：阅读区非黑屏（暖纸色比例达标）、左右滑动/点击翻页前后截图明显变化、进度/章节信息更新，无崩溃或 Surface 丢失。
 
-- [ ] **T54：L3 阅读器长按/拖拽划词、选区高亮与悬浮批注工具条**
+- [x] **T54：L3 阅读器长按/拖拽划词、选区高亮与悬浮批注工具条**
   - **前置依赖**：T53
   - **目标路径**：`rust-core/crates/vplib-reader/src/selection.rs`、`rust-core/crates/vplib-renderer/src/context.rs`、`rust-core/crates/vplib-ffi/src/lib.rs`、`app/src/main/java/com/vplib/ui/reader/ReaderOverlayUi.kt`
   - **实现要求**：阅读器内长按/拖拽命中正文产生字符偏移选区（`(chapter_index, start_char_offset, end_char_offset)`），绘制选区高亮并通过事件总线发出 `TextSelected`，弹出包含复制/荧光划线/波浪线/写想法等操作的悬浮工具条；当前 Android 路径从未发出该事件且 HUD 为空壳。
   - **验收标准（DoD）**：真机 `T54 reader_long_press_selection_toolbar_flow` 通过：长按后选区出现、工具条文案可被 UIAutomator 读取并可点击操作。
 
-- [ ] **T55：退出阅读器持久化进度并刷新 3D 书脊丝带与常用书架**
+- [x] **T55：退出阅读器持久化进度并刷新 3D 书脊丝带与常用书架**
   - **前置依赖**：T47, T53, T54
   - **目标路径**：`app/src/main/java/com/vplib/data/db/`、`app/src/main/java/com/vplib/ui/library3d/{LibraryViewModel.kt,LibraryScreen.kt}`、`rust-core/crates/vplib-renderer/src/`、`rust-core/crates/vplib-scene/src/`
   - **实现要求**：阅读状态/进度变更通过无损增量迁移字段持久化并写入同步日志（遵守 AGENTS.md 软删除与原子写入）；退出 L3 回到 L2/L1 时刷新书脊红/金书签丝带、阅读进度与中央常用书架排序，并发出刷新事件。
   - **验收标准（DoD）**：真机 `T55 reader_exit_updates_ribbon_and_pinned_shelf` 通过：退出后主界面与书脊状态文本/高亮可见更新，重启应用后进度保留。
 
-- [ ] **T56：右下角「附近设备」角标与在线设备计数**
+- [x] **T56：右下角「附近设备」角标与在线设备计数**
   - **前置依赖**：T29, T30, T31
   - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/{LibraryScreen.kt,LibraryViewModel.kt}`、`app/src/main/java/com/vplib/ui/sync/`
   - **实现要求**：在 L1 场景角落提供「附近设备」角标，显示局域网在线设备数量/发现状态，点击进入附近设备列表或同步面板；当前仅有左下「设备同步」入口，缺少独立附近设备角标与自动发现状态绑定。
@@ -425,7 +425,7 @@
   - **实现要求**：在隔离测试书库下服务台搜索命中图书后展示可点击结果（书名/作者/位置）；点击结果关闭搜索浮层，调用 `navigate_to_shelf` 飞向目标书架并高亮书脊，随后可抽书查看详情；当前无书可搜且无结果导航。
   - **验收标准（DoD）**：真机服务台搜索命中与结果飞行用例（`T66` 相关流程）通过：搜索命中、点击后浮层关闭、截图镜头变化并出现目标书架高亮。
 
-- [ ] **T58：分类索引点击分类行在 3D 场景中高亮对应分类区域**
+- [x] **T58：分类索引点击分类行在 3D 场景中高亮对应分类区域**
   - **前置依赖**：T19, T47, T49
   - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/{CategoryIndexSheet.kt,LibraryScreen.kt,LibraryViewModel.kt}`、`rust-core/crates/vplib-renderer/src/context.rs`
   - **实现要求**：分类索引抽屉中点击/选择某分类行时，除了筛选列表外，还需向 Rust/场景发送高亮命令，高亮 3D 场景中该分类对应的书架/色区；清除筛选或关闭抽屉时恢复；当前仅筛选列表并提示空态。
@@ -437,7 +437,7 @@
   - **实现要求**：`LibraryViewModelHost` 不再传入 `runtime = null`，通过 UniFFI 实例化并注入 `VplibRuntime`；实现并接线 `navigate_to_shelf`、`open_book_in_reader`、`apply_incremental_sync`、场景事件回调与阅读器状态回调，替换所有空桩；保证 JNI 线程安全与生命周期释放。
   - **验收标准（DoD）**：真机点击书架/开始阅读/退出/搜索等操作日志可看到对应 Rust 运行时调用与回调；Rust/Android 端无未处理异常。
 
-- [ ] **T60：设备同步本机 6 位配对码、自动发现与 QUIC 配对/同步真实接线**
+- [x] **T60：设备同步本机 6 位配对码、自动发现与 QUIC 配对/同步真实接线**
   - **前置依赖**：T26–T32, T59
   - **目标路径**：`app/src/main/java/com/vplib/ui/sync/{SyncPanelSheet.kt,PairingDialog.kt}`、`rust-core/crates/vplib-sync/`、`rust-core/crates/vplib-ffi/src/lib.rs`
   - **实现要求**：同步面板展示本机动态 6 位配对码/二维码，接入 mDNS 自动发现与 QUIC/TLS 配对、设备信任与增量同步；替换当前仅 UI 占位与自动化假数据；同步完成后局部刷新受影响 3D 书架。

@@ -12,14 +12,36 @@
             Invoke-DeviceSwipe -X1 ([int]($surface.Left + $surface.Width * 0.7)) -Y1 $y -X2 ([int]($surface.Left + $surface.Width * 0.3)) -Y2 $y -DurationMs 180
         }
         Start-Sleep -Milliseconds 250
-        $layer = "SurfaceView[$($script:PackageName)/$($script:Activity -replace '/', '')]#0"
-        $latency = Invoke-AdbShell "dumpsys SurfaceFlinger --latency '$layer'"
+        $pkg = $script:PackageName
+        $activity = $script:Activity
+        $component = $activity
+        if ($activity -match '^(?<pkg>[^/]+)/(?<name>.+)$') {
+            $pkgPart = $Matches['pkg']
+            $namePart = $Matches['name']
+            if ($namePart.StartsWith('.')) {
+                $component = "$pkgPart/$pkgPart$namePart"
+            }
+        }
+        $layerCandidates = @(
+            "SurfaceView[$component](BLAST)#0",
+            "SurfaceView[$component]#0",
+            "SurfaceView[$component](BLAST)#1",
+            "SurfaceView[$component]#1"
+        )
         $presentNs = New-Object System.Collections.Generic.List[long]
-        $lines = @($latency.Output -split "`r?`n")
-        for ($idx = 1; $idx -lt $lines.Count; $idx++) {
-            $cols = @($lines[$idx] -split '\s+' | Where-Object { $_ -ne '' })
-            if ($cols.Count -ge 3 -and $cols[1] -match '^\d+$' -and [int64]$cols[1] -gt 0) {
-                $presentNs.Add([int64]$cols[1])
+        foreach ($layer in $layerCandidates) {
+            $latency = Invoke-AdbShell "dumpsys SurfaceFlinger --latency '$layer'"
+            $candidateNs = New-Object System.Collections.Generic.List[long]
+            $lines = @($latency.Output -split "`r?`n")
+            for ($idx = 1; $idx -lt $lines.Count; $idx++) {
+                $cols = @($lines[$idx] -split '\s+' | Where-Object { $_ -ne '' })
+                if ($cols.Count -ge 3 -and $cols[1] -match '^\d+$' -and [int64]$cols[1] -gt 0 -and [int64]$cols[1] -lt 9000000000000000000) {
+                    $candidateNs.Add([int64]$cols[1])
+                }
+            }
+            if ($candidateNs.Count -ge 5) {
+                $presentNs = $candidateNs
+                break
             }
         }
         if ($presentNs.Count -lt 5) {

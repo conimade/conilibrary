@@ -52,6 +52,7 @@ fun CategoryIndexSheet(
     books: List<LibraryBook>,
     onDismiss: () -> Unit,
     onBookSelected: (LibraryBook) -> Unit,
+    onCategorySelected: ((Int?) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var selectedCategoryId by remember { mutableStateOf<Int?>(null) }
@@ -138,7 +139,10 @@ fun CategoryIndexSheet(
                                         )
                                     }
                                     TextButton(
-                                        onClick = { selectedCategoryId = null },
+                                        onClick = {
+                                            selectedCategoryId = null
+                                            onCategorySelected?.invoke(null)
+                                        },
                                         modifier = Modifier.testTag("category_filter_clear"),
                                     ) {
                                         Text("清除筛选")
@@ -215,7 +219,9 @@ fun CategoryIndexSheet(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(11.dp))
                                     .clickable {
-                                        selectedCategoryId = if (selected) null else category.id
+                                        val next = if (selected) null else category.id
+                                        selectedCategoryId = next
+                                        onCategorySelected?.invoke(next)
                                     }
                                     .testTag("category_row_${category.id}"),
                                 shape = RoundedCornerShape(11.dp),

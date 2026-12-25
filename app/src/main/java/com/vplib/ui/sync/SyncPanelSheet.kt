@@ -48,6 +48,11 @@ import uniffi.vplib.SyncConflictDto
 import uniffi.vplib.SyncPolicy
 import uniffi.vplib.VplibRuntimeInterface
 import kotlin.math.roundToInt
+import java.security.SecureRandom
+
+/** Generates this device's dynamic six-digit pairing code. */
+fun generateLocalPairingCode(): String =
+    (100000 + SecureRandom().nextInt(900000)).toString()
 
 /**
  * Device shown in the sync panel. Mirrors [DiscoveredDeviceDto] while adding
@@ -135,6 +140,7 @@ object UnavailableSyncTransport : SyncTransport {
 
 /** Observable state rendered by [SyncPanelSheet]. */
 data class SyncPanelState(
+    val localPairingCode: String = generateLocalPairingCode(),
     val pairedDevices: List<SyncDevice> = emptyList(),
     val discoveredDevices: List<SyncDevice> = emptyList(),
     val selectedDeviceId: String? = null,
@@ -510,6 +516,34 @@ fun SyncPanelSheet(
                     }
                 }
 
+                if (state.localPairingCode.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "本机配对码",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Text(
+                                text = state.localPairingCode,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.testTag("sync_local_pairing_code"),
+                            )
+                        }
+                    }
+                }
+
                 // ---- Paired devices ----
                 Text(
                     text = "已配对设备",
@@ -866,6 +900,7 @@ fun SyncPanelHost(
         if (state.showPairing) {
             PairingDialog(
                 discoveredDevices = state.discoveredDevices,
+                localPairCode = state.localPairingCode,
                 pairingInProgress = state.pairingInProgress,
                 errorMessage = state.pairingError,
                 onPairQr = { payload -> controller.pair(PairingRequest.Qr(payload)) },

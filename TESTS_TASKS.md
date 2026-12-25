@@ -40,15 +40,15 @@
   - **PRD**：AGENTS.md §4 Surface 生命周期；**用例**：`T06 surface_lifecycle_15_cycles_lock_background_rotate`
   - **操作**：执行 15 轮息屏唤醒、Home 重新拉起、旋转；**预期**：进程存活且恢复前台，无 `VK_ERROR_SURFACE_LOST_KHR`、无 surfaceDestroyed 超时、无 FATAL/ANR。
 
-- [ ] **TET07：选中书籍弹出详情面板并可点击「开始阅读」（T20）**
+- [x] **TET07：选中书籍弹出详情面板并可点击「开始阅读」（T20）**
   - **PRD**：2 L2 书籍详情；4.1 书籍详情浮层；**用例**：`T20 book_detail_sheet_after_scene_selection`（目标路径：`BookDetailBottomSheet.kt`、`LibraryViewModel.kt`）
   - **操作**：隔离书库下选中书籍；**预期**：底部详情面板出现，含封面/简介/进度/「开始阅读」/置顶/调整分类，按钮可点击。
 
-- [ ] **TET08：阅读器长按正文弹出划词选区与悬浮工具栏（T24）**
+- [x] **TET08：阅读器长按正文弹出划词选区与悬浮工具栏（T24）**
   - **PRD**：4.3 长按划词 + 悬浮工具条；8.3 划词状态机；**用例**：`T24 reader_long_press_selection_toolbar_flow`（目标路径：`ReaderOverlayUi.kt`、`selection.rs`）
   - **操作**：L3 正文长按；**预期**：出现选区高亮与工具条（复制/荧光划线/波浪线/写想法/查词），文案可被 UIAutomator 读取。
 
-- [ ] **TET09：退出阅读器返回 L2 并刷新书脊丝带与常用书架（T25）**
+- [x] **TET09：退出阅读器返回 L2 并刷新书脊丝带与常用书架（T25）**
   - **PRD**：2 退出阅读回传进度→3D 书架与常用书架实时刷新；**用例**：`T25 reader_exit_updates_ribbon_and_pinned_shelf_flow`
   - **操作**：阅读后点击返回书架；**预期**：回到 L2，书脊丝带/进度与中央常用书架状态刷新可见，重启后进度仍保留。
 
@@ -64,7 +64,7 @@
   - **PRD**：4.1 空间转场；AGENTS.md §4 ScaleFactorChanged 重建；**用例**：`TET12 l1_rotation_rebuild`
   - **操作**：L1 从竖屏旋转到横屏再转回竖屏，每次截图；**预期**：无黑屏、无 `VK_ERROR_SURFACE_LOST_KHR`，画面内容与地标仍可见。
 
-- [ ] **TET13：L1 静态与轻交互渲染帧率达标**
+- [x] **TET13：L1 静态与轻交互渲染帧率达标**
   - **PRD**：5 3D 帧率 ≥45~60fps；**用例**：`TET13 l1_frame_rate`
   - **操作**：L1 静置并执行短拖拽，采集 `dumpsys gfxinfo`/帧统计；**预期**：帧率满足设备档位阈值，无持续掉帧/ANR。
 
@@ -896,7 +896,7 @@
 ---
 
 ## O. 阅读页设置菜单（TET207）
-- [ ] **TET207：阅读页中央 30% 区域点击弹出设置菜单（字号/字体/导入字体）**
+- [x] **TET207：阅读页中央 30% 区域点击弹出设置菜单（字号/字体/导入字体）**
   - **PRD**：4.3 自研阅读器（阅读设置）；**用例**：TET207 reader_center_tap_settings_menu_flow
   - **操作**：从 L1 分类书架进入 L2 并打开已导入图书进入 L3；点击正文中央 30% 区域；依次点击 A+、A-、宋体、「导入字体」并在系统文档选择器中从 /Download/ConiLibraryTest 选择 .ttf；点击「完成」，再次点击中央并点击遮罩关闭。**预期**：菜单出现且含字号、字体列表与导入按钮；A+/A- 字号增减生效；宋体选中日志可见；导入字体提示成功并自动选中；关闭/遮罩/重开均正常，全程无 FATAL/ANR。
 

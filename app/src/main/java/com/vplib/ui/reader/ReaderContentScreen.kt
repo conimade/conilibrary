@@ -34,10 +34,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -50,6 +54,7 @@ import com.vplib.data.parser.ReaderPage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.vplib.TextSelectionDto
 
 /** Parchment reading palette used by the L3 reader page renderer. */
 val READER_PARCHMENT = Color(0xFFF3E7D3)
@@ -73,8 +78,11 @@ fun ReaderContentScreen(
     error: String?,
     onPageChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    bookId: ULong = 0u,
+    onTextSelected: ((TextSelectionDto) -> Unit)? = null,
 ) {
     val changePage by rememberUpdatedState(onPageChange)
+    val notifyTextSelected by rememberUpdatedState(onTextSelected)
     val safeIndex = if (pages.isEmpty()) 0 else pageIndex.coerceIn(0, pages.size - 1)
     val page = pages.getOrNull(safeIndex)
 
@@ -86,6 +94,9 @@ fun ReaderContentScreen(
     var fonts by remember { mutableStateOf(fontStore.listFonts()) }
     var showMenu by remember { mutableStateOf(false) }
     var importStatus by remember { mutableStateOf<String?>(null) }
+    var boxOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var textOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var textLayoutResult by remember(safeIndex) { mutableStateOf<TextLayoutResult?>(null) }
 
     val fontPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -154,27 +165,63 @@ fun ReaderContentScreen(
                     onHorizontalDrag = { _, amount -> totalDrag += amount },
                 )
             }
-            .pointerInput(safeIndex, pages.size, showMenu) {
-                detectTapGestures { offset ->
-                    if (showMenu) return@detectTapGestures
-                    val width = size.width.toFloat().coerceAtLeast(1f)
-                    val height = size.height.toFloat().coerceAtLeast(1f)
-                    val fx = offset.x / width
-                    val fy = offset.y / height
-                    when {
-                        // Central 30% band opens the reading-settings menu.
-                        fx in 0.35f..0.65f && fy in 0.15f..0.85f -> {
-                            showMenu = true
-                            importStatus = null
-                            Log.i(
-                                READER_LOG_TAG,
-                                "VplibReader: settings menu opened via center tap x=%.3f y=%.3f".format(fx, fy),
-                            )
+            .onGloballyPositioned { boxOriginInRoot = it.positionInRoot() }
+            .pointerInput(safeIndex, pages.size, showMenu, page?.text) {
+                detectTapGestures(
+                    onTap = { offset ->
+                        if (showMenu) return@detectTapGestures
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        val height = size.height.toFloat().coerceAtLeast(1f)
+                        val fx = offset.x / width
+                        val fy = offset.y / height
+                        when {
+                            // Central 30% band opens the reading-settings menu.
+                            fx in 0.35f..0.65f && fy in 0.15f..0.85f -> {
+                                showMenu = true
+                                importStatus = null
+                                Log.i(
+                                    READER_LOG_TAG,
+                                    "VplibReader: settings menu opened via center tap x=%.3f y=%.3f".format(fx, fy),
+                                )
+                            }
+                            fx < 0.28f -> changePage(-1)
+                            fx > 0.72f -> changePage(1)
                         }
-                        fx < 0.28f -> changePage(-1)
-                        fx > 0.72f -> changePage(1)
-                    }
-                }
+                    },
+                    onLongPress = { offset ->
+                        if (!showMenu) {
+                            val layout = textLayoutResult
+                            val text = page?.text
+                            if (layout != null && text != null && text.isNotEmpty()) {
+                                val textOriginInBox = textOriginInRoot - boxOriginInRoot
+                                val local = offset - textOriginInBox
+                                val raw = layout.getOffsetForPosition(local).coerceIn(0, text.length)
+                                val anchor = raw.coerceAtMost(text.length - 1).coerceAtLeast(0)
+                                fun isWordChar(c: Char): Boolean = c.isLetterOrDigit()
+                                var start = anchor
+                                var end = anchor + 1
+                                if (isWordChar(text[anchor])) {
+                                    while (start > 0 && isWordChar(text[start - 1])) start--
+                                    while (end < text.length && isWordChar(text[end])) end++
+                                }
+                                val selection = TextSelectionDto(
+                                    bookId = bookId,
+                                    chapterIndex = page.chapterIndex.toUInt(),
+                                    startCharOffset = (page.startCharOffset + start).toUInt(),
+                                    endCharOffset = (page.startCharOffset + end).toUInt(),
+                                    selectedText = text.substring(start, end),
+                                    paragraphText = text,
+                                )
+                                notifyTextSelected?.invoke(selection)
+                                Log.i(
+                                    READER_LOG_TAG,
+                                    "VplibReader: text selected start=${selection.startCharOffset} " +
+                                        "end=${selection.endCharOffset}",
+                                )
+                            }
+                        }
+                    },
+                )
             },
     ) {
         when {
@@ -236,9 +283,11 @@ fun ReaderContentScreen(
                         fontFamily = fontFamily,
                         fontSize = fontSizeSp.sp,
                         lineHeight = (fontSizeSp * 1.65f).sp,
+                        onTextLayout = { textLayoutResult = it },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
+                            .onGloballyPositioned { textOriginInRoot = it.positionInRoot() }
                             .testTag("reader_page_text"),
                     )
                     Row(

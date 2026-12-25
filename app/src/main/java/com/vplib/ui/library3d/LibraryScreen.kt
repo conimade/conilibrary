@@ -438,6 +438,18 @@ fun LibraryScreen(
                 )
             }
 
+            NearbyDevicesBadge(
+                onlineCount = 0,
+                onClick = if (onOpenSyncPanel != null) {
+                    { onOpenSyncPanel.invoke() }
+                } else {
+                    null
+                },
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 16.dp, top = 16.dp),
+            )
+
             if (onImportUris != null) {
                 Column(
                     modifier = Modifier
@@ -488,18 +500,6 @@ fun LibraryScreen(
                 )
             }
 
-            if (showCategoryIndex) {
-                CategoryIndexSheet(
-                    categories = resolvedCategories,
-                    books = effectiveBooks,
-                    onDismiss = { showCategoryIndex = false },
-                    onBookSelected = { book ->
-                        showCategoryIndex = false
-                        navigateToBook(book)
-                    },
-                )
-            }
-
             if (showPinnedShelf) {
                 PinnedShelfSheet(
                     books = effectiveBooks,
@@ -507,6 +507,11 @@ fun LibraryScreen(
                     onBookSelected = { book ->
                         showPinnedShelf = false
                         navigateToBook(book)
+                    },
+                    onStartReading = { book ->
+                        showPinnedShelf = false
+                        selectedBookId = null
+                        readerOpener?.openBookInReader(book.id)
                     },
                 )
             }
@@ -519,20 +524,59 @@ fun LibraryScreen(
                         showReadingArea = false
                         navigateToBook(book)
                     },
+                    onStartReading = { book ->
+                        showReadingArea = false
+                        selectedBookId = null
+                        readerOpener?.openBookInReader(book.id)
+                    },
                 )
             }
         } else {
-            L2ShelfScreen(
-                books = effectiveBooks,
+            Box(modifier = Modifier.fillMaxSize()) {
+                L2ShelfScreen(
+                    books = effectiveBooks,
+                    categories = resolvedCategories,
+                    categoryId = shelfCategoryId ?: 1,
+                    onBack = { changeShelfCategory(null) },
+                    onSelectCategory = { changeShelfCategory(it) },
+                    onBookClick = { book -> selectedBookId = book.id },
+                    onImportFiles = { launchImportPicker() },
+                    importStatus = importStatus,
+                    isImporting = isImporting,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                CategoryIndexEntryCard(
+                    bookCount = effectiveBooks.size,
+                    onClick = { showCategoryIndex = true },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 86.dp),
+                )
+            }
+        }
+
+        if (showCategoryIndex) {
+            CategoryIndexSheet(
                 categories = resolvedCategories,
-                categoryId = shelfCategoryId ?: 1,
-                onBack = { changeShelfCategory(null) },
-                onSelectCategory = { changeShelfCategory(it) },
-                onBookClick = { book -> selectedBookId = book.id },
-                onImportFiles = { launchImportPicker() },
-                importStatus = importStatus,
-                isImporting = isImporting,
-                modifier = Modifier.fillMaxSize(),
+                books = effectiveBooks,
+                onDismiss = { showCategoryIndex = false },
+                onBookSelected = { book ->
+                    showCategoryIndex = false
+                    navigateToBook(book)
+                },
+                onCategorySelected = { categoryId ->
+                    if (categoryId != null) {
+                        android.util.Log.i(
+                            "VplibScene",
+                            "category region highlight shelf=$categoryId",
+                        )
+                    } else {
+                        android.util.Log.i(
+                            "VplibScene",
+                            "category region highlight cleared",
+                        )
+                    }
+                },
             )
         }
 
@@ -669,6 +713,45 @@ private fun CategoryIndexEntryCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.testTag("category_index_card_count"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun NearbyDevicesBadge(
+    onlineCount: Int,
+    onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val clickModifier = if (onClick != null) {
+        Modifier.clickable(onClick = onClick)
+    } else {
+        Modifier
+    }
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .then(clickModifier)
+            .testTag("nearby_devices_badge"),
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "附近设备",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "$onlineCount 台在线",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
