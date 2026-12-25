@@ -1,4 +1,5 @@
-// L1 shelf-top category labels: textured ink quads laid on top of every shelf block.
+// L1 label pass: baked parchment plaques, ink glyphs and legend text drawn as
+// textured quads over the procedural library geometry.
 
 struct L1Uniforms {
     view_proj: mat4x4<f32>,
@@ -34,7 +35,5 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let sample = textureSample(label_texture, label_sampler, input.uv);
-    // Ink colour in linear space (dark brown) tinted by glyph coverage.
-    let ink = vec4<f32>(0.020, 0.008, 0.004, 1.0);
-    return vec4<f32>(ink.rgb, sample.a * 0.92);
+    return sample;
 }

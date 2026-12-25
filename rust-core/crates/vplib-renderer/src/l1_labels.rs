@@ -1,8 +1,10 @@
-//! Category name label atlas and shelf-top quad geometry for the L1 overview.
+//! Label atlas and flat world-space quad geometry for the L1 overview.
 //!
-//! Each of the 21 category shelf blocks gets its category name baked into a
-//! small RGBA atlas with the system CJK font and drawn as a flat textured quad
-//! on the shelf top face (only the shelf side faces remain plain block colour).
+//! Every category shelf gets a parchment plaque with its category name, and
+//! the central pinned-book ring, reading area, service desk, entrance, north
+//! marker and the floor legend board get additional baked labels. The atlas
+//! stores linear-space straight-alpha RGBA pixels so the label shader can blend
+//! the plaques directly over the procedural library geometry.
 
 use std::collections::HashMap;
 
@@ -13,13 +15,22 @@ use vplib_scene::{LibraryTopology, ShelfGroup};
 use crate::atlas::SpineFont;
 
 pub const LABEL_ATLAS_WIDTH: u32 = 1024;
-pub const LABEL_ATLAS_HEIGHT: u32 = 512;
+pub const LABEL_ATLAS_HEIGHT: u32 = 1024;
 const LABEL_FONT_PX: f32 = 46.0;
+const EXTRA_FONT_PX: f32 = 44.0;
+const LEGEND_FONT_PX: f32 = 38.0;
 const LABEL_PAD: u32 = 8;
-const LABEL_GAP: u32 = 6;
+const LABEL_GAP: u32 = 8;
 const QUAD_LIFT: f32 = 0.02;
 
-/// Textured vertex used for shelf-top category labels.
+// Straight-alpha plaque colours (sRGB bytes, converted to linear on bake).
+const PLATE_SRGB: [u8; 3] = [244, 228, 200];
+const PLATE_BORDER_SRGB: [u8; 3] = [138, 92, 54];
+const PLATE_INK_SRGB: [u8; 3] = [54, 32, 18];
+const PLATE_CORNER_RADIUS: u32 = 10;
+const PLATE_ALPHA: f32 = 0.94;
+
+/// Textured vertex used for L1 labels and legend glyphs.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct L1LabelVertex {
@@ -39,17 +50,36 @@ impl L1LabelVertex {
     }
 }
 
-/// CPU-side label atlas plus per-shelf UV rectangles.
+/// CPU-side label atlas plus per-label UV rectangles.
 pub struct ShelfLabelAtlas {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
     uv_by_shelf: HashMap<u64, [f32; 4]>,
     aspect_by_shelf: HashMap<u64, f32>,
+    uv_by_key: HashMap<&'static str, [f32; 4]>,
+    aspect_by_key: HashMap<&'static str, f32>,
+}
+
+fn srgb_channel_to_linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_bytes(rgb: [u8; 3]) -> [u8; 3] {
+    [
+        (srgb_channel_to_linear(rgb[0]) * 255.0).round().clamp(0.0, 255.0) as u8,
+        (srgb_channel_to_linear(rgb[1]) * 255.0).round().clamp(0.0, 255.0) as u8,
+        (srgb_channel_to_linear(rgb[2]) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 impl ShelfLabelAtlas {
-    /// Rasterizes every shelf group category name into the atlas.
+    /// Rasterizes every shelf category name and the landmark / legend labels.
     pub fn build(topology: &LibraryTopology) -> Option<Self> {
         let font = match SpineFont::load_system_chinese_font() {
             Ok(font) => font,
@@ -63,13 +93,19 @@ impl ShelfLabelAtlas {
         let mut pixels = vec![0_u8; (width as usize) * (height as usize) * 4];
         let mut uv_by_shelf = HashMap::new();
         let mut aspect_by_shelf = HashMap::new();
+        let mut uv_by_key = HashMap::new();
+        let mut aspect_by_key = HashMap::new();
         let mut cursor_x = LABEL_GAP;
         let mut cursor_y = LABEL_GAP;
         let mut row_height = 0_u32;
 
-        for group in &topology.shelf_groups {
-            let Some((label_w, label_h, coverage)) = rasterize_label(&font, group.name, LABEL_FONT_PX) else {
-                continue;
+        let mut pack = |key: Option<(&'static str, u64)>,
+                        text: &str,
+                        px: f32,
+                        plated: bool|
+         -> bool {
+            let Some((label_w, label_h, coverage)) = rasterize_label(&font, text, px) else {
+                return true;
             };
             if cursor_x + label_w + LABEL_GAP > width {
                 cursor_x = LABEL_GAP;
@@ -77,39 +113,148 @@ impl ShelfLabelAtlas {
                 row_height = 0;
             }
             if cursor_y + label_h + LABEL_GAP > height {
-                log::warn!("L1 shelf label atlas full before shelf {}", group.id);
-                break;
+                log::warn!("L1 label atlas full before {text}");
+                return false;
             }
+            let plate_rgb = linear_bytes(PLATE_SRGB);
+            let border_rgb = linear_bytes(PLATE_BORDER_SRGB);
+            let ink_rgb = linear_bytes(PLATE_INK_SRGB);
             for gy in 0..label_h {
                 for gx in 0..label_w {
-                    let alpha = coverage[(gy as usize) * (label_w as usize) + gx as usize];
-                    if alpha == 0 {
-                        continue;
+                    let idx = (((cursor_y + gy) as usize) * (width as usize)
+                        + (cursor_x + gx) as usize)
+                        * 4;
+                    if plated {
+                        // Rounded-rectangle plaque with a thin warm border.
+                        let mut inside = true;
+                        let radius = PLATE_CORNER_RADIUS.min(label_w.min(label_h) / 2);
+                        let corners = [
+                            (gx.min(radius), gy.min(radius)),
+                            ((label_w - 1 - gx).min(radius), gy.min(radius)),
+                            (gx.min(radius), (label_h - 1 - gy).min(radius)),
+                            (
+                                (label_w - 1 - gx).min(radius),
+                                (label_h - 1 - gy).min(radius),
+                            ),
+                        ];
+                        let corner = if gx < radius && gy < radius {
+                            Some(corners[0])
+                        } else if gx >= label_w.saturating_sub(radius) && gy < radius {
+                            Some(corners[1])
+                        } else if gx < radius && gy >= label_h.saturating_sub(radius) {
+                            Some(corners[2])
+                        } else if gx >= label_w.saturating_sub(radius)
+                            && gy >= label_h.saturating_sub(radius)
+                        {
+                            Some(corners[3])
+                        } else {
+                            None
+                        };
+                        if let Some((cx, cy)) = corner {
+                            let dx = radius.saturating_sub(cx) as f32;
+                            let dy = radius.saturating_sub(cy) as f32;
+                            if dx * dx + dy * dy > (radius as f32) * (radius as f32) {
+                                inside = false;
+                            }
+                        }
+                        if inside {
+                            let border = gx < 2
+                                || gy < 2
+                                || gx + 2 >= label_w
+                                || gy + 2 >= label_h;
+                            let rgb = if border { border_rgb } else { plate_rgb };
+                            pixels[idx] = rgb[0];
+                            pixels[idx + 1] = rgb[1];
+                            pixels[idx + 2] = rgb[2];
+                            pixels[idx + 3] = (PLATE_ALPHA * 255.0).round() as u8;
+                        }
                     }
-                    let px = cursor_x + gx;
-                    let py = cursor_y + gy;
-                    let idx = ((py as usize) * (width as usize) + px as usize) * 4;
-                    pixels[idx] = 255;
-                    pixels[idx + 1] = 255;
-                    pixels[idx + 2] = 255;
-                    pixels[idx + 3] = alpha;
+                    let alpha = coverage[(gy as usize) * (label_w as usize) + gx as usize];
+                    if alpha > 0 {
+                        let cov = f32::from(alpha) / 255.0;
+                        if plated {
+                            let plate = if pixels[idx + 3] > 0 {
+                                [
+                                    f32::from(pixels[idx]),
+                                    f32::from(pixels[idx + 1]),
+                                    f32::from(pixels[idx + 2]),
+                                ]
+                            } else {
+                                [f32::from(plate_rgb[0]), f32::from(plate_rgb[1]), f32::from(plate_rgb[2])]
+                            };
+                            let out = [
+                                (f32::from(ink_rgb[0]) * cov + plate[0] * (1.0 - cov)).round() as u8,
+                                (f32::from(ink_rgb[1]) * cov + plate[1] * (1.0 - cov)).round() as u8,
+                                (f32::from(ink_rgb[2]) * cov + plate[2] * (1.0 - cov)).round() as u8,
+                            ];
+                            pixels[idx] = out[0];
+                            pixels[idx + 1] = out[1];
+                            pixels[idx + 2] = out[2];
+                            pixels[idx + 3] = 255;
+                        } else {
+                            pixels[idx] = ink_rgb[0];
+                            pixels[idx + 1] = ink_rgb[1];
+                            pixels[idx + 2] = ink_rgb[2];
+                            pixels[idx + 3] = alpha;
+                        }
+                    }
                 }
             }
-            uv_by_shelf.insert(
-                group.id,
-                [
-                    cursor_x as f32 / width as f32,
-                    cursor_y as f32 / height as f32,
-                    (cursor_x + label_w) as f32 / width as f32,
-                    (cursor_y + label_h) as f32 / height as f32,
-                ],
-            );
-            aspect_by_shelf.insert(group.id, label_w as f32 / label_h.max(1) as f32);
+            let uv = [
+                cursor_x as f32 / width as f32,
+                cursor_y as f32 / height as f32,
+                (cursor_x + label_w) as f32 / width as f32,
+                (cursor_y + label_h) as f32 / height as f32,
+            ];
+            let aspect = label_w as f32 / label_h.max(1) as f32;
+            match key {
+                Some((name, shelf_id)) => {
+                    let _ = name;
+                    uv_by_shelf.insert(shelf_id, uv);
+                    aspect_by_shelf.insert(shelf_id, aspect);
+                }
+                None => {}
+            }
+            if let Some((name, _)) = key {
+                if !name.is_empty() {
+                    uv_by_key.insert(name, uv);
+                    aspect_by_key.insert(name, aspect);
+                }
+            }
             cursor_x += label_w + LABEL_GAP;
             row_height = row_height.max(label_h);
+            true
+        };
+
+        // Shelf labels are keyed by shelf id (name is left empty so the
+        // keyed map is not polluted).
+        for group in &topology.shelf_groups {
+            if !pack(Some(("", group.id)), group.name, LABEL_FONT_PX, true) {
+                break;
+            }
         }
 
-        if uv_by_shelf.is_empty() {
+        const EXTRA_LABELS: [(&str, &str, f32, bool); 12] = [
+            ("ring", "常用书架", EXTRA_FONT_PX, true),
+            ("entrance", "入口", EXTRA_FONT_PX, true),
+            ("service_desk", "服务台", EXTRA_FONT_PX, true),
+            ("reading_area", "阅读区", EXTRA_FONT_PX, true),
+            ("legend_title", "图书分类索引", EXTRA_FONT_PX, false),
+            ("legend_a", "A 文学历史", LEGEND_FONT_PX, false),
+            ("legend_b", "B 社会科学", LEGEND_FONT_PX, false),
+            ("legend_c", "C 自然科学", LEGEND_FONT_PX, false),
+            ("legend_d", "D 工程技术", LEGEND_FONT_PX, false),
+            ("legend_e", "E 生活艺术", LEGEND_FONT_PX, false),
+            ("legend_foot", "21 类 · 5 大色区", LEGEND_FONT_PX, false),
+            ("north", "北", EXTRA_FONT_PX, true),
+        ];
+        for (key, text, px, plated) in EXTRA_LABELS {
+            if !pack(Some((key, u64::MAX)), text, px, plated) {
+                break;
+            }
+        }
+
+        if uv_by_shelf.is_empty() && uv_by_key.is_empty() {
             return None;
         }
         Some(Self {
@@ -118,12 +263,46 @@ impl ShelfLabelAtlas {
             pixels,
             uv_by_shelf,
             aspect_by_shelf,
+            uv_by_key,
+            aspect_by_key,
         })
     }
 
-    /// Builds two triangles per shelf, lying flat on the shelf top face.
+    fn push_quad(
+        vertices: &mut Vec<L1LabelVertex>,
+        center_x: f32,
+        center_z: f32,
+        y: f32,
+        width: f32,
+        max_height: f32,
+        uv: [f32; 4],
+        aspect: f32,
+    ) {
+        let aspect = aspect.max(0.1);
+        let mut quad_w = width;
+        let mut quad_h = quad_w / aspect;
+        if quad_h > max_height {
+            quad_h = max_height;
+            quad_w = quad_h * aspect;
+        }
+        let half_w = quad_w * 0.5;
+        let half_h = quad_h * 0.5;
+        let x0 = center_x - half_w;
+        let x1 = center_x + half_w;
+        // North (top of screen) is -Z; text reads left-to-right along +X.
+        let z0 = center_z - half_h;
+        let z1 = center_z + half_h;
+        let tl = L1LabelVertex { position: [x0, y, z0], uv: [uv[0], uv[1]] };
+        let tr = L1LabelVertex { position: [x1, y, z0], uv: [uv[2], uv[1]] };
+        let br = L1LabelVertex { position: [x1, y, z1], uv: [uv[2], uv[3]] };
+        let bl = L1LabelVertex { position: [x0, y, z1], uv: [uv[0], uv[3]] };
+        vertices.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+    }
+
+    /// Builds two triangles per shelf plaque plus the landmark, legend and
+    /// compass labels placed on the library floor and furniture.
     pub fn build_quad_vertices(&self, topology: &LibraryTopology) -> Vec<L1LabelVertex> {
-        let mut vertices = Vec::with_capacity(topology.shelf_groups.len() * 6);
+        let mut vertices = Vec::with_capacity(topology.shelf_groups.len() * 6 + 72);
         for group in &topology.shelf_groups {
             let Some(uv) = self.uv_by_shelf.get(&group.id) else {
                 continue;
@@ -138,25 +317,63 @@ impl ShelfLabelAtlas {
             let size = aabb.size();
             let center = aabb.center();
             let top_y = aabb.max.y + QUAD_LIFT;
-            let mut quad_w = size.x * 0.90;
-            let mut quad_h = quad_w / aspect;
-            let max_h = size.z * 0.80;
-            if quad_h > max_h {
-                quad_h = max_h;
-                quad_w = quad_h * aspect;
-            }
-            let half_w = quad_w * 0.5;
-            let half_h = quad_h * 0.5;
-            let x0 = center.x - half_w;
-            let x1 = center.x + half_w;
-            // North (top of screen) is -Z; text reads left-to-right along +X.
-            let z0 = center.z - half_h;
-            let z1 = center.z + half_h;
-            let tl = L1LabelVertex { position: [x0, top_y, z0], uv: [uv[0], uv[1]] };
-            let tr = L1LabelVertex { position: [x1, top_y, z0], uv: [uv[2], uv[1]] };
-            let br = L1LabelVertex { position: [x1, top_y, z1], uv: [uv[2], uv[3]] };
-            let bl = L1LabelVertex { position: [x0, top_y, z1], uv: [uv[0], uv[3]] };
-            vertices.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+            // Place the plaque on the shelf arc midpoint, slightly towards
+            // the outer rim so it reads as a shelf label plate.
+            let mid_x = group.arc_rx * group.arc_angle.cos();
+            let mid_z = group.arc_rz * group.arc_angle.sin();
+            let outward = if mid_x.abs() + mid_z.abs() > 0.01 {
+                let scale = 0.10;
+                (
+                    (mid_x / group.arc_rx.max(0.1)) * scale,
+                    (mid_z / group.arc_rz.max(0.1)) * scale,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let label_cx = if group.arc_rx.is_finite() && group.arc_half_span.is_finite() {
+                mid_x + outward.0
+            } else {
+                center.x
+            };
+            let label_cz = if group.arc_rz.is_finite() && group.arc_half_span.is_finite() {
+                mid_z + outward.1
+            } else {
+                center.z
+            };
+            let quad_w = (size.x.max(size.z) * 0.62).clamp(2.2, 4.6);
+            let max_h = 1.05;
+            Self::push_quad(
+                &mut vertices,
+                label_cx,
+                label_cz,
+                top_y + 0.05,
+                quad_w,
+                max_h,
+                *uv,
+                aspect,
+            );
+        }
+
+        let extras: [(&'static str, f32, f32, f32, f32, f32); 12] = [
+            ("ring", 0.0, 0.0, 0.17, 4.4, 1.6),
+            ("entrance", 0.0, 22.0, 0.15, 2.3, 0.95),
+            ("service_desk", 0.0, 18.16, 1.35, 2.8, 0.66),
+            ("reading_area", 24.0, -9.15, 0.15, 3.0, 1.0),
+            ("legend_title", 25.0, 16.25, 0.37, 6.6, 1.05),
+            ("legend_a", 25.75, 17.50, 0.37, 5.2, 0.72),
+            ("legend_b", 25.75, 18.55, 0.37, 5.2, 0.72),
+            ("legend_c", 25.75, 19.60, 0.37, 5.2, 0.72),
+            ("legend_d", 25.75, 20.65, 0.37, 5.2, 0.72),
+            ("legend_e", 25.75, 21.70, 0.37, 5.2, 0.72),
+            ("legend_foot", 25.0, 22.25, 0.37, 5.0, 0.55),
+            ("north", 27.0, -20.5, 0.18, 1.15, 0.95),
+        ];
+        for (key, cx, cz, y, width, max_h) in extras {
+            let Some(uv) = self.uv_by_key.get(key) else {
+                continue;
+            };
+            let aspect = self.aspect_by_key.get(key).copied().unwrap_or(4.0);
+            Self::push_quad(&mut vertices, cx, cz, y, width, max_h, *uv, aspect);
         }
         vertices
     }

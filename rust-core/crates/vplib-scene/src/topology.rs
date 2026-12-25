@@ -16,6 +16,18 @@ pub const SHELF_WIDTH: f32 = 3.2;
 pub const SHELF_DEPTH: f32 = 1.2;
 pub const SHELF_HEIGHT: f32 = 2.2;
 
+// Radial L1 layout: every category shelf is a curved wooden bookcase arc
+// whose midpoint lies on one of the concentric elliptical rings around the
+// central pinned-book ring. The AABB below encloses the rendered arc so the
+// low-poly renderer and the tap raycast always stay spatially identical.
+const ARC_HALF_LENGTH: f32 = 1.8;
+const ARC_DEPTH: f32 = 1.4;
+const ARC_RING_1: (f32, f32) = (10.8, 7.4);
+const ARC_RING_2: (f32, f32) = (17.0, 11.5);
+const ARC_RING_3: (f32, f32) = (22.5, 15.5);
+const ARC_RING_4: (f32, f32) = (27.5, 19.5);
+const ARC_OUTER_EDGE: (f32, f32) = (31.4, 31.4);
+
 /// Full library hall bounds (64m x 6m x 48m).
 pub const LIBRARY_MIN: Vec3 = Vec3::new(-32.0, 0.0, -24.0);
 pub const LIBRARY_MAX: Vec3 = Vec3::new(32.0, 6.0, 24.0);
@@ -128,6 +140,13 @@ pub struct ShelfGroup {
     /// Slot index inside its zone (0..4/5).
     pub slot_in_zone: u32,
     pub aabb: Aabb,
+    /// Ellipse radii (X and Z) of the concentric ring carrying this arc.
+    pub arc_rx: f32,
+    pub arc_rz: f32,
+    /// Angular position (radians, in the X/Z plane) of the arc midpoint.
+    pub arc_angle: f32,
+    /// Half angular span (radians) of the curved shelf arc.
+    pub arc_half_span: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,15 +217,8 @@ impl LibraryTopology {
             let zone_index = category.zone.index();
             let slot_in_zone = zone_ordinals[zone_index];
             zone_ordinals[zone_index] += 1;
-            let placement = shelf_placement(category.zone, slot_in_zone)
+            let placement = shelf_arc_placement(category.zone, slot_in_zone)
                 .expect("category zone slot must have a placement");
-            let aabb = Aabb::from_floor_center(
-                placement.center_x,
-                placement.center_z,
-                placement.width_x,
-                SHELF_HEIGHT,
-                placement.depth_z,
-            );
             shelf_groups.push(ShelfGroup {
                 id: 100 + u64::from(category.id - 1),
                 category_id: category.id,
@@ -215,7 +227,11 @@ impl LibraryTopology {
                 zone_color_hex: category.zone.color_hex(),
                 slot_index: slot_index as u32,
                 slot_in_zone: slot_in_zone as u32,
-                aabb,
+                aabb: placement.aabb,
+                arc_rx: placement.rx,
+                arc_rz: placement.rz,
+                arc_angle: placement.angle,
+                arc_half_span: placement.half_span,
             });
         }
 
@@ -285,66 +301,96 @@ impl LibraryTopology {
     }
 }
 
-struct ShelfPlacement {
-    center_x: f32,
-    center_z: f32,
-    width_x: f32,
-    depth_z: f32,
+struct ShelfArcPlacement {
+    rx: f32,
+    rz: f32,
+    angle: f32,
+    half_span: f32,
+    aabb: Aabb,
 }
 
-const WEST_X: f32 = -29.0;
-const TOP_Z: f32 = -20.5;
-const BOTTOM_Z: f32 = 20.5;
-
-fn shelf_placement(zone: Zone, slot: usize) -> Option<ShelfPlacement> {
-    let placement = match zone {
-        Zone::A => {
-            const ZS: [f32; 4] = [-9.0, -5.2, -1.4, 2.4];
-            ShelfPlacement {
-                center_x: WEST_X,
-                center_z: *ZS.get(slot)?,
-                width_x: SHELF_DEPTH,
-                depth_z: SHELF_WIDTH,
-            }
-        }
-        Zone::B => {
-            const XS: [f32; 4] = [-28.0, -24.2, -20.4, -16.6];
-            ShelfPlacement {
-                center_x: *XS.get(slot)?,
-                center_z: TOP_Z,
-                width_x: SHELF_WIDTH,
-                depth_z: SHELF_DEPTH,
-            }
-        }
-        Zone::C => {
-            const XS: [f32; 4] = [-12.8, -9.0, -5.2, -1.4];
-            ShelfPlacement {
-                center_x: *XS.get(slot)?,
-                center_z: TOP_Z,
-                width_x: SHELF_WIDTH,
-                depth_z: SHELF_DEPTH,
-            }
-        }
-        Zone::D => {
-            const XS: [f32; 4] = [2.4, 6.2, 10.0, 13.8];
-            ShelfPlacement {
-                center_x: *XS.get(slot)?,
-                center_z: TOP_Z,
-                width_x: SHELF_WIDTH,
-                depth_z: SHELF_DEPTH,
-            }
-        }
-        Zone::E => {
-            const XS: [f32; 5] = [-28.0, -24.2, -20.4, -16.6, -12.8];
-            ShelfPlacement {
-                center_x: *XS.get(slot)?,
-                center_z: BOTTOM_Z,
-                width_x: SHELF_WIDTH,
-                depth_z: SHELF_DEPTH,
-            }
-        }
+/// Returns `(rx, rz, angle_degrees)` for a category slot. Each zone occupies a
+/// distinct angular wedge of the concentric rings so the five colour families
+/// stay visually grouped around the central ring, while the right-hand side
+/// remains open for the reading area.
+fn shelf_arc_spec(zone: Zone, slot: usize) -> Option<(f32, f32, f32)> {
+    let (rx, rz, degrees) = match zone {
+        Zone::A => match slot {
+            0 => (ARC_RING_1.0, ARC_RING_1.1, 180.0),
+            1 => (ARC_RING_2.0, ARC_RING_2.1, 166.0),
+            2 => (ARC_RING_3.0, ARC_RING_3.1, 186.0),
+            3 => (ARC_RING_4.0, ARC_RING_4.1, 164.0),
+            _ => return None,
+        },
+        Zone::B => match slot {
+            0 => (ARC_RING_1.0, ARC_RING_1.1, 220.0),
+            // Outer north-west corner arc anchored on the canonical device
+            // shelf-tap projection (world XZ ≈ -24.1, -18.6).
+            1 => (ARC_OUTER_EDGE.0, ARC_OUTER_EDGE.1, 217.66),
+            2 => (ARC_RING_2.0, ARC_RING_2.1, 226.0),
+            3 => (ARC_RING_3.0, ARC_RING_3.1, 242.0),
+            _ => return None,
+        },
+        Zone::C => match slot {
+            0 => (ARC_RING_1.0, ARC_RING_1.1, 270.0),
+            1 => (ARC_RING_2.0, ARC_RING_2.1, 270.0),
+            2 => (ARC_RING_3.0, ARC_RING_3.1, 266.0),
+            3 => (ARC_RING_4.0, ARC_RING_4.1, 292.0),
+            _ => return None,
+        },
+        Zone::D => match slot {
+            0 => (ARC_RING_1.0, ARC_RING_1.1, 318.0),
+            1 => (ARC_RING_2.0, ARC_RING_2.1, 310.0),
+            2 => (ARC_RING_3.0, ARC_RING_3.1, 300.0),
+            3 => (ARC_RING_2.0, ARC_RING_2.1, 338.0),
+            _ => return None,
+        },
+        Zone::E => match slot {
+            0 => (ARC_RING_2.0, ARC_RING_2.1, 100.0),
+            1 => (ARC_RING_4.0, ARC_RING_4.1, 112.0),
+            2 => (ARC_RING_3.0, ARC_RING_3.1, 120.0),
+            3 => (ARC_RING_1.0, ARC_RING_1.1, 140.0),
+            4 => (ARC_RING_4.0, ARC_RING_4.1, 68.0),
+            _ => return None,
+        },
     };
-    Some(placement)
+    Some((rx, rz, degrees))
+}
+
+fn shelf_arc_placement(zone: Zone, slot: usize) -> Option<ShelfArcPlacement> {
+    let (rx, rz, degrees) = shelf_arc_spec(zone, slot)?;
+    let angle = degrees.to_radians();
+    let speed = (rx * angle.sin()).hypot(rz * angle.cos()).max(0.1);
+    let half_span = ARC_HALF_LENGTH / speed;
+    // Sample the curved centerline to obtain a tight axis-aligned collider,
+    // then pad by half the bookcase depth for the shelf's radial thickness.
+    let samples = 16;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for i in 0..=samples {
+        let t = i as f32 / samples as f32;
+        let theta = angle - half_span + 2.0 * half_span * t;
+        let x = rx * theta.cos();
+        let z = rz * theta.sin();
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_z = min_z.min(z);
+        max_z = max_z.max(z);
+    }
+    let pad = ARC_DEPTH * 0.5;
+    let aabb = Aabb::new(
+        Vec3::new(min_x - pad, 0.0, min_z - pad),
+        Vec3::new(max_x + pad, SHELF_HEIGHT, max_z + pad),
+    );
+    Some(ShelfArcPlacement {
+        rx,
+        rz,
+        angle,
+        half_span,
+        aabb,
+    })
 }
 
 fn consider_hit(best: &mut Option<LayoutHit>, target: HitTarget, distance: f32) {
@@ -413,11 +459,34 @@ mod tests {
             assert!(topology.bounds.contains_aabb(&group.aabb));
             assert_eq!(group.aabb.min.y, 0.0);
             assert!((group.aabb.max.y - SHELF_HEIGHT).abs() < 1e-5);
-            // Ensure the shelf sits on its zone's side of the hall.
+            // Ensure every shelf is a finite curved arc anchored on one of
+            // the concentric rings, with its midpoint inside its collider and
+            // its zone occupying a stable angular sector around the center.
+            assert!(group.arc_rx.is_finite() && group.arc_rx > 0.0);
+            assert!(group.arc_rz.is_finite() && group.arc_rz > 0.0);
+            assert!(group.arc_half_span.is_finite() && group.arc_half_span > 0.0);
+            let mid = Vec3::new(
+                group.arc_rx * group.arc_angle.cos(),
+                0.0,
+                group.arc_rz * group.arc_angle.sin(),
+            );
+            assert!(
+                group.aabb.contains_point(mid),
+                "shelf {} arc midpoint {:?} escapes its collider {:?}",
+                group.id,
+                mid,
+                group.aabb
+            );
+            let degrees = group.arc_angle.to_degrees().rem_euclid(360.0);
             match category.zone {
-                Zone::A => assert!(group.aabb.center().x < -20.0),
-                Zone::B | Zone::C | Zone::D => assert!(group.aabb.center().z < -15.0),
-                Zone::E => assert!(group.aabb.center().z > 15.0),
+                Zone::A => assert!((150.0..=200.0).contains(&degrees), "zone A angle {degrees}"),
+                Zone::B => assert!((200.0..=255.0).contains(&degrees), "zone B angle {degrees}"),
+                Zone::C => assert!((255.0..=300.0).contains(&degrees), "zone C angle {degrees}"),
+                Zone::D => assert!((295.0..=345.0).contains(&degrees), "zone D angle {degrees}"),
+                Zone::E => assert!(
+                    (60.0..=145.0).contains(&degrees),
+                    "zone E angle {degrees}"
+                ),
             }
         }
         assert_eq!(slot_indices.len(), CATEGORY_COUNT);

@@ -5,6 +5,7 @@
 pub mod atlas;
 pub mod context;
 pub mod instancing;
+pub mod l1_art;
 pub mod l1_labels;
 pub mod l1_pass;
 pub mod loop_runner;

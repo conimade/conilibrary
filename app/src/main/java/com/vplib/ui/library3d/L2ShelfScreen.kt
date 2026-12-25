@@ -1,5 +1,6 @@
 package com.vplib.ui.library3d
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -32,8 +33,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
@@ -50,17 +53,34 @@ import com.vplib.data.parser.CategoryRule
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val SHELF_WOOD_DARK = Color(0xFF7A4A24)
-private val SHELF_WOOD_MID = Color(0xFFA86B38)
-private val SHELF_WOOD_LIGHT = Color(0xFFD19A61)
-private val SHELF_BACK_WALL = Color(0xFF4B2C15)
+private val SHELF_WOOD_DARK = Color(0xFF6E421F)
+private val SHELF_WOOD_MID = Color(0xFFA66B37)
+private val SHELF_WOOD_LIGHT = Color(0xFFD9A25E)
+private val SHELF_WOOD_HIGHLIGHT = Color(0xFFF2CE94)
+private val SHELF_BACK_WALL = Color(0xFF4A2A14)
+private val SHELF_INTERIOR_TOP = Color(0xFF36200F)
+private val SHELF_INTERIOR_BOTTOM = Color(0xFF5B371B)
 private const val SHELF_UNITS = 5
 private const val SHELF_TIERS = 6
 private const val TIER_WIDTH_BUDGET_DP = 64f
 private const val MIN_ZOOM = 0.85f
 private const val MAX_ZOOM = 3.2f
-private val SHELF_UNIT_SPACING = 4.dp
-private val SHELF_BOARD_HEIGHT = 6.dp
+private val SHELF_UNIT_SPACING = 5.dp
+private val SHELF_BOARD_HEIGHT = 7.dp
+
+/** Colour families used by decorative filler spines so every cell stays colourful. */
+private val FILLER_ACCENT_HUES = floatArrayOf(213f, 26f, 138f, 274f, 43f, 188f, 353f)
+
+private data class FillerSpine(
+    val leftDp: Float,
+    val widthDp: Float,
+    val heightFraction: Float,
+    val hue: Float,
+    val saturation: Float,
+    val lightness: Float,
+    val bandMode: Int,
+    val labelMode: Int,
+)
 
 private data class SpinePlacement(
     val book: LibraryBook,
@@ -109,6 +129,216 @@ private fun layoutSpines(books: List<LibraryBook>): List<List<SpinePlacement>> {
     return tiers
 }
 
+private fun stablePositive(hash: Int): Int = hash and 0x7FFFFFFF
+
+/** Builds a deterministic, tightly packed row of decorative filler spines. */
+private fun generateFillerSpines(
+    unit: Int,
+    tier: Int,
+    categoryColor: Color,
+): List<FillerSpine> {
+    val hsl = FloatArray(3)
+    androidx.core.graphics.ColorUtils.colorToHSL(
+        android.graphics.Color.rgb(
+            (categoryColor.red * 255f).roundToInt(),
+            (categoryColor.green * 255f).roundToInt(),
+            (categoryColor.blue * 255f).roundToInt(),
+        ),
+        hsl,
+    )
+    val categoryHue = hsl[0]
+    val cellSeed = stableHash("filler-$unit-$tier", unit * 37 + tier * 101)
+    val spines = ArrayList<FillerSpine>(16)
+    var cursor = 0f
+    var index = 0
+    while (cursor < 130f && index < 24) {
+        val seed = stableHash("f-$index", cellSeed)
+        val width = 6.4f + (stablePositive(seed) % 5) * 0.85f
+        val height = 0.72f + (stablePositive(seed / 7) % 24) / 100f
+        val useAccent = (stablePositive(seed / 11) % 100) < 52
+        val jitter = ((stablePositive(seed / 13) % 37) - 18).toFloat()
+        val hue = if (useAccent) {
+            val base = FILLER_ACCENT_HUES[stablePositive(seed / 17) % FILLER_ACCENT_HUES.size]
+            (base + jitter * 0.4f + 360f) % 360f
+        } else {
+            (categoryHue + jitter + 360f) % 360f
+        }
+        val saturation = 0.42f + (stablePositive(seed / 19) % 22) / 100f
+        val lightness = 0.34f + (stablePositive(seed / 23) % 22) / 100f
+        val bandMode = stablePositive(seed / 29) % 4
+        val labelMode = stablePositive(seed / 31) % 3
+        spines.add(
+            FillerSpine(
+                leftDp = cursor,
+                widthDp = (width - 0.55f).coerceAtLeast(3.5f),
+                heightFraction = height,
+                hue = hue,
+                saturation = saturation,
+                lightness = lightness,
+                bandMode = bandMode,
+                labelMode = labelMode,
+            ),
+        )
+        cursor += width
+        index += 1
+    }
+    return spines
+}
+
+/** Paints a full shelf row of warm, colourful filler spines on one canvas. */
+private fun DrawScope.drawFillerSpines(fillers: List<FillerSpine>) {
+    val wPx = size.width
+    val hPx = size.height
+    if (wPx <= 0f || hPx <= 0f) return
+    val dp = 1.dp.toPx()
+    val padBottom = 1.5f * dp
+    val usableH = (hPx - padBottom).coerceAtLeast(1f)
+    for (filler in fillers) {
+        val left = filler.leftDp * dp
+        if (left >= wPx) break
+        val right = (left + filler.widthDp.coerceAtLeast(3.5f) * dp).coerceAtMost(wPx)
+        val width = (right - left).coerceAtLeast(1f)
+        val spineH = usableH * filler.heightFraction
+        val top = hPx - padBottom - spineH
+        val face = Color.hsl(filler.hue, filler.saturation, filler.lightness)
+        drawRect(face, topLeft = Offset(left, top), size = Size(width, spineH))
+        // Rounded-looking highlight and shadow edges.
+        val lightW = (width * 0.16f).coerceAtLeast(1f)
+        drawRect(
+            Color.White.copy(alpha = 0.18f),
+            topLeft = Offset(left, top),
+            size = Size(lightW, spineH),
+        )
+        val darkW = (width * 0.18f).coerceAtLeast(1f)
+        drawRect(
+            Color.Black.copy(alpha = 0.30f),
+            topLeft = Offset(right - darkW, top),
+            size = Size(darkW, spineH),
+        )
+        // Top cap and bottom foot band.
+        val capH = (1.5f * dp).coerceAtLeast(1f)
+        drawRect(
+            Color.White.copy(alpha = 0.25f),
+            topLeft = Offset(left, top),
+            size = Size(width, capH),
+        )
+        val footH = (2.4f * dp).coerceAtLeast(1.5f)
+        drawRect(
+            Color.Black.copy(alpha = 0.28f),
+            topLeft = Offset(left, top + spineH - footH),
+            size = Size(width, footH),
+        )
+        // Decorative raised bands near the spine head and tail.
+        val bandH = (1.3f * dp).coerceAtLeast(0.8f)
+        when (filler.bandMode) {
+            1 -> {
+                val gold = Color(0xFFF3DDAF).copy(alpha = 0.72f)
+                drawRect(gold, Offset(left, top + spineH * 0.12f), Size(width, bandH))
+                drawRect(gold, Offset(left, top + spineH * 0.80f), Size(width, bandH))
+            }
+            2 -> {
+                val gold = Color(0xFFE7BE74).copy(alpha = 0.62f)
+                drawRect(gold, Offset(left, top + spineH * 0.07f), Size(width, bandH))
+                drawRect(gold, Offset(left, top + spineH * 0.16f), Size(width, bandH))
+                drawRect(gold, Offset(left, top + spineH * 0.78f), Size(width, bandH))
+            }
+            3 -> {
+                val ink = Color.Black.copy(alpha = 0.26f)
+                drawRect(ink, Offset(left, top + spineH * 0.20f), Size(width, bandH))
+                drawRect(ink, Offset(left, top + spineH * 0.84f), Size(width, bandH))
+            }
+        }
+        if (filler.labelMode == 1 || filler.labelMode == 2) {
+            // Small cream paper label glued to some spines.
+            val labelH = (spineH * 0.105f).coerceIn(3.2f * dp, 6.4f * dp)
+            val labelW = (width * 0.70f).coerceAtLeast(2.5f * dp)
+            val labelX = left + (width - labelW) * 0.5f
+            val labelY = if (filler.labelMode == 1) {
+                top + spineH * 0.17f
+            } else {
+                top + spineH * 0.70f
+            }
+            drawRect(
+                Color(0xFFF1E3C8).copy(alpha = 0.92f),
+                topLeft = Offset(labelX, labelY),
+                size = Size(labelW, labelH),
+            )
+            val inkLine = (0.7f * dp).coerceAtLeast(0.5f)
+            drawRect(
+                Color(0xFF3E2A1A).copy(alpha = 0.62f),
+                topLeft = Offset(labelX + labelW * 0.18f, labelY + labelH * 0.28f),
+                size = Size(labelW * 0.64f, inkLine),
+            )
+            drawRect(
+                Color(0xFF3E2A1A).copy(alpha = 0.45f),
+                topLeft = Offset(labelX + labelW * 0.24f, labelY + labelH * 0.62f),
+                size = Size(labelW * 0.52f, inkLine),
+            )
+        } else {
+            // Vertical title glyph blocks.
+            val ink = if (filler.lightness < 0.46f) {
+                Color(0xFFF6E8D2).copy(alpha = 0.80f)
+            } else {
+                Color(0xFF2E1D12).copy(alpha = 0.70f)
+            }
+            val strokeW = (width * 0.30f).coerceIn(1f * dp, 2.4f * dp)
+            val strokeH = (spineH * 0.032f).coerceIn(1.1f * dp, 3f * dp)
+            val stride = (spineH * 0.078f).coerceAtLeast(3.2f * dp)
+            var y = top + spineH * 0.13f
+            var count = 0
+            while (y + strokeH < top + spineH * 0.82f && count < 7) {
+                drawRect(
+                    ink,
+                    topLeft = Offset(left + (width - strokeW) * 0.5f, y),
+                    size = Size(strokeW, strokeH),
+                )
+                y += stride
+                count += 1
+            }
+        }
+    }
+    // Soft interior shadows: top overhang, bottom board shadow and side walls.
+    val topShadow = (hPx * 0.16f).coerceAtLeast(1f)
+    drawRect(
+        brush = Brush.verticalGradient(
+            colors = listOf(Color.Black.copy(alpha = 0.36f), Color.Transparent),
+            startY = 0f,
+            endY = topShadow,
+        ),
+        topLeft = Offset(0f, 0f),
+        size = Size(wPx, topShadow),
+    )
+    val bottomShadow = (hPx * 0.12f).coerceAtLeast(1f)
+    drawRect(
+        brush = Brush.verticalGradient(
+            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.24f)),
+            startY = hPx - bottomShadow,
+            endY = hPx,
+        ),
+        topLeft = Offset(0f, hPx - bottomShadow),
+        size = Size(wPx, bottomShadow),
+    )
+    val sideShadow = (wPx * 0.10f).coerceAtLeast(1f)
+    drawRect(
+        brush = Brush.horizontalGradient(
+            colors = listOf(Color.Black.copy(alpha = 0.34f), Color.Transparent),
+            startX = 0f,
+            endX = sideShadow,
+        ),
+        topLeft = Offset(0f, 0f),
+        size = Size(sideShadow, hPx),
+    )
+    drawRect(
+        brush = Brush.horizontalGradient(
+            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.34f)),
+            startX = wPx - sideShadow,
+            endX = wPx,
+        ),
+        topLeft = Offset(wPx - sideShadow, 0f),
+        size = Size(sideShadow, hPx),
+    )
+}
+
 /** Per-book spine color: category hue with deterministic saturation/lightness variation. */
 private fun spineColor(categoryColor: Color, seed: Int): Color {
     val hsl = FloatArray(3)
@@ -121,8 +351,8 @@ private fun spineColor(categoryColor: Color, seed: Int): Color {
         hsl,
     )
     val hue = (hsl[0] + ((abs(seed / 13) % 13) - 6) * 2.0f + 360f) % 360f
-    val saturation = (0.38f + (abs(seed / 17) % 20) / 100f).coerceIn(0.25f, 0.65f)
-    val lightness = (0.34f + (abs(seed / 23) % 22) / 100f).coerceIn(0.24f, 0.62f)
+    val saturation = (0.46f + (abs(seed / 17) % 24) / 100f).coerceIn(0.32f, 0.74f)
+    val lightness = (0.34f + (abs(seed / 23) % 22) / 100f).coerceIn(0.26f, 0.60f)
     return Color.hsl(hue, saturation, lightness)
 }
 
@@ -412,9 +642,9 @@ fun L2ShelfScreen(
                         .background(
                             Brush.verticalGradient(
                                 listOf(
-                                    lerp(SHELF_BACK_WALL, Color.Black, 0.25f),
-                                    SHELF_BACK_WALL,
-                                    lerp(SHELF_BACK_WALL, Color.Black, 0.35f),
+                                    SHELF_WOOD_LIGHT,
+                                    SHELF_WOOD_MID,
+                                    SHELF_WOOD_DARK,
                                 ),
                             ),
                         )
@@ -428,90 +658,155 @@ fun L2ShelfScreen(
                             transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
                         },
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(SHELF_UNIT_SPACING),
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
                     ) {
-                        for (unit in 0 until SHELF_UNITS) {
-                            // Per-unit yaw gives the bookcase a curved 3D front elevation.
-                            val unitYaw = (unit - 2) * -6f
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .graphicsLayer {
-                                        rotationY = unitYaw
-                                        cameraDistance = 16f * density.density
-                                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
-                                            if (unit < 2) 0f else if (unit > 2) 1f else 0.5f,
-                                            0.5f,
-                                        )
-                                    }
-                                    .background(
-                                        Brush.verticalGradient(
-                                            listOf(
-                                                lerp(SHELF_BACK_WALL, Color.Black, 0.18f),
-                                                SHELF_BACK_WALL,
-                                                lerp(SHELF_BACK_WALL, SHELF_WOOD_DARK, 0.35f),
-                                            ),
+                        // Carved crown moulding across the top of the bookcase.
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(7.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            SHELF_WOOD_HIGHLIGHT,
+                                            SHELF_WOOD_LIGHT,
+                                            SHELF_WOOD_MID,
+                                            SHELF_WOOD_DARK,
                                         ),
                                     ),
-                            ) {
-                                for (tier in 0 until SHELF_TIERS) {
-                                    val tierIndex = unit * SHELF_TIERS + tier
-                                    val spines = tiers[tierIndex]
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .weight(1f),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .weight(1f)
-                                                .padding(horizontal = 2.dp),
-                                            verticalAlignment = Alignment.Bottom,
-                                            horizontalArrangement = Arrangement.spacedBy(1.dp),
-                                        ) {
-                                            if (spines.isEmpty()) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .testTag("l2_empty_tier_${unit}_${tier}"),
-                                                )
-                                            } else {
-                                                for (placement in spines) {
-                                                    ShelfSpine(
-                                                        placement = placement,
-                                                        categoryColor = color,
-                                                        unitYaw = unitYaw * 0.45f,
-                                                        highlighted = placement.book.id == highlightedBookId,
-                                                        onClick = { onBookClick(placement.book) },
-                                                    )
-                                                }
-                                            }
+                                ),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(SHELF_UNIT_SPACING),
+                        ) {
+                            for (unit in 0 until SHELF_UNITS) {
+                                // Per-unit yaw gives the bookcase a curved 3D front elevation.
+                                val unitYaw = (unit - 2) * -6f
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .graphicsLayer {
+                                            rotationY = unitYaw
+                                            cameraDistance = 16f * density.density
+                                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
+                                                if (unit < 2) 0f else if (unit > 2) 1f else 0.5f,
+                                                0.5f,
+                                            )
                                         }
-                                        // Wooden shelf board under each tier with 3D bevel.
-                                        Box(
+                                        .background(
+                                            Brush.verticalGradient(
+                                                listOf(
+                                                    SHELF_WOOD_DARK,
+                                                    SHELF_WOOD_MID,
+                                                    SHELF_WOOD_DARK,
+                                                ),
+                                            ),
+                                        ),
+                                ) {
+                                    for (tier in 0 until SHELF_TIERS) {
+                                        val tierIndex = unit * SHELF_TIERS + tier
+                                        val spines = tiers[tierIndex]
+                                        val fillers = remember(unit, tier, color) {
+                                            generateFillerSpines(unit, tier, color)
+                                        }
+                                        Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .height(SHELF_BOARD_HEIGHT)
-                                                .background(
-                                                    Brush.verticalGradient(
-                                                        listOf(
-                                                            SHELF_WOOD_LIGHT,
-                                                            SHELF_WOOD_MID,
-                                                            SHELF_WOOD_DARK,
+                                                .weight(1f),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .weight(1f)
+                                                    .background(
+                                                        Brush.verticalGradient(
+                                                            listOf(
+                                                                SHELF_INTERIOR_TOP,
+                                                                lerp(
+                                                                    SHELF_INTERIOR_TOP,
+                                                                    SHELF_INTERIOR_BOTTOM,
+                                                                    0.35f,
+                                                                ),
+                                                                SHELF_INTERIOR_BOTTOM,
+                                                            ),
                                                         ),
                                                     ),
-                                                ),
-                                        )
+                                            ) {
+                                                // Dense decorative filler spines cover the whole cell.
+                                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                                    drawFillerSpines(fillers)
+                                                }
+                                                if (spines.isEmpty()) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .testTag("l2_empty_tier_${unit}_${tier}"),
+                                                    )
+                                                }
+                                                // Real books sit in front of the filler row.
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .padding(horizontal = 2.dp, vertical = 1.dp),
+                                                    verticalAlignment = Alignment.Bottom,
+                                                    horizontalArrangement = Arrangement.spacedBy(1.dp),
+                                                ) {
+                                                    for (placement in spines) {
+                                                        ShelfSpine(
+                                                            placement = placement,
+                                                            categoryColor = color,
+                                                            unitYaw = unitYaw * 0.45f,
+                                                            highlighted = placement.book.id == highlightedBookId,
+                                                            onClick = { onBookClick(placement.book) },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            // Light wooden shelf lip with bevel and underside
+                                            // shadow that gives every tier real depth.
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(SHELF_BOARD_HEIGHT)
+                                                    .background(
+                                                        Brush.verticalGradient(
+                                                            0.0f to SHELF_WOOD_HIGHLIGHT,
+                                                            0.16f to SHELF_WOOD_LIGHT,
+                                                            0.52f to SHELF_WOOD_MID,
+                                                            0.86f to SHELF_WOOD_DARK,
+                                                            1.0f to Color(0xFF3F2411),
+                                                        ),
+                                                    ),
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
+                        // Stepped wooden base plinth under the bottom tier.
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(9.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            SHELF_WOOD_LIGHT,
+                                            SHELF_WOOD_MID,
+                                            SHELF_WOOD_DARK,
+                                            Color(0xFF422510),
+                                        ),
+                                    ),
+                                ),
+                        )
                     }
                     // Soft vignette / depth shadow over the bookcase edges.
                     Box(
@@ -520,8 +815,8 @@ fun L2ShelfScreen(
                             .background(
                                 Brush.horizontalGradient(
                                     0.0f to Color.Black.copy(alpha = 0.22f),
-                                    0.12f to Color.Transparent,
-                                    0.88f to Color.Transparent,
+                                    0.10f to Color.Transparent,
+                                    0.90f to Color.Transparent,
                                     1.0f to Color.Black.copy(alpha = 0.22f),
                                 ),
                             ),

@@ -525,26 +525,9 @@ fn push_reading_area(vertices: &mut Vec<L1Vertex>, aabb: Aabb, target_is_srgb: b
 
 /// Builds the static L1 overview vertex buffer from the canonical topology.
 pub fn build_l1_geometry(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1Vertex> {
-    let mut vertices = Vec::with_capacity(12_000);
-    push_floor(&mut vertices, topology.bounds, target_is_srgb);
-    push_hall_walls(&mut vertices, topology.bounds, target_is_srgb);
-    push_shelves(&mut vertices, topology, target_is_srgb);
-    push_pinned_ring(&mut vertices, &topology.pinned_ring, target_is_srgb);
-
-    for landmark in &topology.landmarks {
-        match landmark.kind {
-            LandmarkKind::PinnedRing => {}
-            LandmarkKind::Entrance => push_entrance(&mut vertices, landmark.aabb, target_is_srgb),
-            LandmarkKind::ServiceDesk => {
-                push_service_desk(&mut vertices, landmark.aabb, target_is_srgb)
-            }
-            LandmarkKind::ReadingArea => {
-                push_reading_area(&mut vertices, landmark.aabb, target_is_srgb)
-            }
-        }
-    }
-    vertices
+    crate::l1_art::build_l1_art(topology, target_is_srgb)
 }
+
 fn push_aabb_outline(
     vertices: &mut Vec<L1Vertex>,
     aabb: Aabb,

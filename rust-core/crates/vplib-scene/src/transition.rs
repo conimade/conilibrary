@@ -223,8 +223,16 @@ pub fn shelf_view_pose(group: &ShelfGroup, viewport_aspect: f32) -> CameraPose {
     let tan_half = half_fov.tan();
     let fill = L2_FILL_FRACTION.clamp(0.4, 1.0);
     let face_width = size.x.max(size.z);
-    let distance_height = (size.y * 0.5) / (tan_half * fill);
-    let distance_width = (face_width * 0.5) / (tan_half * aspect * fill);
+    // Distance from the shelf center to the face nearest the camera. Curved
+    // shelf arcs have deeper axis-aligned colliders than a flat box, so the
+    // near face must be included when fitting the whole collider on screen.
+    let near_offset = if front.x.abs() > front.z.abs() {
+        size.x * 0.5
+    } else {
+        size.z * 0.5
+    };
+    let distance_height = (size.y * 0.5) / (tan_half * fill) + near_offset;
+    let distance_width = (face_width * 0.5) / (tan_half * aspect * fill) + near_offset;
     let distance = distance_height.max(distance_width).clamp(4.0, 20.0);
     let target = Vec3::new(center.x, L2_CAMERA_TARGET_HEIGHT, center.z);
     let eye = Vec3::new(
