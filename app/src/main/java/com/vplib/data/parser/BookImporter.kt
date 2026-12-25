@@ -253,11 +253,13 @@ class BookImporter(
     private val classifier: CategoryClassifier = CategoryClassifier.fromAssets(context),
     private val deviceId: String = defaultDeviceId(context),
     private val coverDirectory: File = File(context.applicationContext.filesDir, "covers"),
+    private val contentDirectory: File = File(context.applicationContext.filesDir, "books"),
     private val clock: () -> Long = System::currentTimeMillis,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val appContext = context.applicationContext
     private val coverStore = CoverStore(coverDirectory)
+    private val contentStore = BookContentStore(contentDirectory)
     private val epubParser = EpubMetaParser()
     private val pdfParser = PdfMetaParser()
     private val txtParser = TxtMetaParser()
@@ -385,6 +387,9 @@ class BookImporter(
                     val coverPath = metadata.coverBytes?.let { bytes ->
                         coverStore.saveThumbnail(contentHash, bytes)
                     }
+                    // Copy bytes into app-private storage so the reader does not
+                    // depend on the temporary SAF grant after the app restarts.
+                    contentStore.save(contentHash, format.extension, source.openStream)
 
                     val now = clock()
                     var bookId = bookIdFromHash(contentHash)
@@ -554,6 +559,16 @@ class BookImporter(
                     "text/plain",
                 ),
             )
+            try {
+                putExtra(
+                    DocumentsContract.EXTRA_INITIAL_URI,
+                    DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents",
+                        "primary:Download",
+                    ),
+                )
+            } catch (_: Throwable) {
+            }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
 

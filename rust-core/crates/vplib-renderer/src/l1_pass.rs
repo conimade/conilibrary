@@ -13,6 +13,8 @@ use vplib_scene::{
     LANDMARK_PINNED_RING,
 };
 
+use crate::l1_labels::{L1LabelVertex, ShelfLabelAtlas};
+
 /// Bright gold used for the selected shelf/landmark outline.
 pub const HIGHLIGHT_GOLD_SRGB: [u8; 3] = [255, 222, 89];
 /// Maximum vertices reserved in the dynamic highlight buffer.
@@ -714,6 +716,10 @@ pub struct L1Pass {
     vertex_count: u32,
     highlight_buffer: wgpu::Buffer,
     highlight_vertex_count: u32,
+    label_pipeline: Option<wgpu::RenderPipeline>,
+    label_bind_group: Option<wgpu::BindGroup>,
+    label_vertex_buffer: Option<wgpu::Buffer>,
+    label_vertex_count: u32,
     highlighted: Option<HitTarget>,
     target_is_srgb: bool,
 }
@@ -721,10 +727,11 @@ pub struct L1Pass {
 impl L1Pass {
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         topology: &LibraryTopology,
     ) -> Self {
-        Self::new_with_samples(device, target_format, topology, 1)
+        Self::new_with_samples(device, queue, target_format, topology, 1)
     }
 
     /// Builds the L1 overview pipeline against attachments that use
@@ -732,6 +739,7 @@ impl L1Pass {
     /// tiers. Unsupported counts fall back to single-sampling.
     pub fn new_with_samples(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         topology: &LibraryTopology,
         sample_count: u32,
@@ -853,6 +861,182 @@ impl L1Pass {
             },
         );
 
+        // Category-name labels on every shelf top face.
+        let mut label_pipeline = None;
+        let mut label_bind_group = None;
+        let mut label_vertex_buffer = None;
+        let mut label_vertex_count = 0_u32;
+        if let Some(atlas) = ShelfLabelAtlas::build(topology) {
+            let label_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("l1-label-shader"),
+                source: wgpu::ShaderSource::Wgsl(
+                    include_str!("../shaders/l1_label.wgsl").into(),
+                ),
+            });
+            let label_bind_group_layout = device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("l1-label-bind-group-layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                },
+            );
+            let label_pipeline_layout = device.create_pipeline_layout(
+                &wgpu::PipelineLayoutDescriptor {
+                    label: Some("l1-label-pipeline-layout"),
+                    bind_group_layouts: &[&label_bind_group_layout],
+                    push_constant_ranges: &[],
+                },
+            );
+            let label_vertex_layouts = [L1LabelVertex::layout()];
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("l1-label-pipeline"),
+                layout: Some(&label_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &label_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &label_vertex_layouts,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &label_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            });
+            let label_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("l1-label-atlas"),
+                size: wgpu::Extent3d {
+                    width: atlas.width,
+                    height: atlas.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &label_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &atlas.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(atlas.width * 4),
+                    rows_per_image: Some(atlas.height),
+                },
+                wgpu::Extent3d {
+                    width: atlas.width,
+                    height: atlas.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let label_view = label_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let label_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("l1-label-sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("l1-label-bind-group"),
+                layout: &label_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&label_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&label_sampler),
+                    },
+                ],
+            });
+            let label_vertices = atlas.build_quad_vertices(topology);
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("l1-label-vertices"),
+                contents: bytemuck::cast_slice(&label_vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            log::info!(
+                "L1 shelf category labels ready: shelves={} vertices={} atlas={}x{}",
+                topology.shelf_groups.len(),
+                label_vertices.len(),
+                atlas.width,
+                atlas.height
+            );
+            label_pipeline = Some(pipeline);
+            label_bind_group = Some(bind_group);
+            label_vertex_buffer = Some(buffer);
+            label_vertex_count = label_vertices.len() as u32;
+        }
+
         log::info!(
             "L1 overview pass ready: vertices={} highlight_capacity={} format={:?}",
             vertex_count,
@@ -868,6 +1052,10 @@ impl L1Pass {
             vertex_count,
             highlight_buffer,
             highlight_vertex_count: 0,
+            label_pipeline,
+            label_bind_group,
+            label_vertex_buffer,
+            label_vertex_count,
             highlighted: None,
             target_is_srgb,
         }
@@ -927,10 +1115,29 @@ impl L1Pass {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw(0..self.vertex_count, 0..1);
+        if let (Some(pipeline), Some(bind_group), Some(buffer)) = (
+            self.label_pipeline.as_ref(),
+            self.label_bind_group.as_ref(),
+            self.label_vertex_buffer.as_ref(),
+        ) {
+            if self.label_vertex_count > 0 {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..self.label_vertex_count, 0..1);
+            }
+        }
         if self.highlight_vertex_count > 0 {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.highlight_buffer.slice(..));
             pass.draw(0..self.highlight_vertex_count, 0..1);
         }
+    }
+
+    /// Number of shelf category label vertices (0 when labels are unavailable).
+    pub fn label_vertex_count(&self) -> u32 {
+        self.label_vertex_count
     }
 }
 #[cfg(test)]

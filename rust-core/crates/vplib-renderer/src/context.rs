@@ -676,12 +676,14 @@ impl RendererContext {
             || self.l1_pass.is_none()
             || self.l1_samples != sample_count
         {
-            self.l1_pass = Some(L1Pass::new_with_samples(
+            let pass = L1Pass::new_with_samples(
                 &self.gpu.device,
+                &self.gpu.queue,
                 format,
                 &self.topology,
                 sample_count,
-            ));
+            );
+            self.l1_pass = Some(pass);
             self.l1_format = Some(format);
             self.l1_samples = sample_count;
         }
@@ -776,12 +778,14 @@ impl RendererContext {
             || self.l1_pass.is_none()
             || self.l1_samples != desired_samples
         {
-            self.l1_pass = Some(L1Pass::new_with_samples(
+            let pass = L1Pass::new_with_samples(
                 &self.gpu.device,
+                &self.gpu.queue,
                 format,
                 &self.topology,
                 desired_samples,
-            ));
+            );
+            self.l1_pass = Some(pass);
             self.l1_format = Some(format);
             self.l1_samples = desired_samples;
             self.refresh_l1_highlight();
@@ -869,12 +873,14 @@ impl RendererContext {
             || self.l1_pass.is_none()
             || self.l1_samples != desired_samples
         {
-            self.l1_pass = Some(L1Pass::new_with_samples(
+            let pass = L1Pass::new_with_samples(
                 &self.gpu.device,
+                &self.gpu.queue,
                 format,
                 &self.topology,
                 desired_samples,
-            ));
+            );
+            self.l1_pass = Some(pass);
             self.l1_format = Some(format);
             self.l1_samples = desired_samples;
             self.refresh_l1_highlight();

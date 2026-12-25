@@ -51,8 +51,21 @@ logcat extracts. The process exits with code 1 when any test fails.
 | T25 | Exit the reader and verify return to shelf with pinned shelf/ribbon refresh | UIAutomator labels |
 | T32 | Open device-sync panel and pairing dialog from the UI | UIAutomator labels/taps |
 
-All Chinese UI labels are matched as Unicode regex escapes inside
-`tests\device\Run-RealDeviceTests.ps1` so the scripts stay ASCII-only.
+All Chinese UI labels are matched as Unicode regex escapes inside the
+per-case scripts under `tests\device\cases\` so the scripts stay ASCII-only.
+
+### Adding or editing a real-device test
+
+Each test task has its own script file; do not append new cases to the
+runner or to other cases:
+
+- `tests\device\Common.ps1` - shared helpers only (tap coordinates, chrome assertions, etc.)
+- `tests\device\cases\<TaskId>_<case_name>.ps1` - one task per file, auto-loaded in filename order
+- `tests\device\Run-RealDeviceTests.ps1` - loader that dot-sources `Common.ps1` and every `cases\*.ps1`
+
+To add a task, create a new `tests\device\cases\<TaskId>_<case_name>.ps1` containing a
+single `Invoke-TestCase -TaskId ... -Name ... -Body { ... }` block, then run it with
+`-Task '^<TaskId> '`.
 
 When a scenario cannot start because the running `MainActivity` does not
 mount the expected Compose UI, the test fails with the missing labels and the

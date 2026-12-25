@@ -442,3 +442,9 @@
   - **目标路径**：`app/src/main/java/com/vplib/ui/sync/{SyncPanelSheet.kt,PairingDialog.kt}`、`rust-core/crates/vplib-sync/`、`rust-core/crates/vplib-ffi/src/lib.rs`
   - **实现要求**：同步面板展示本机动态 6 位配对码/二维码，接入 mDNS 自动发现与 QUIC/TLS 配对、设备信任与增量同步；替换当前仅 UI 占位与自动化假数据；同步完成后局部刷新受影响 3D 书架。
   - **验收标准（DoD）**：真机 `T70 sync_pairing_local_code_flow` 与 T32 通过：可读取「本机配对码」及 6 位数字，发现/配对/同步链路日志正常且无崩溃。
+
+- [ ] **T61：Android 3D/L3 渲染帧率诊断与 ≥45~60fps 验收**
+  - **前置依赖**：T07, T09, T21, T22
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/{context.rs,loop_runner.rs}`、`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/`、`tests/device/Run-RealDeviceTests.ps1`
+  - **实现要求**：为共享 wgpu 渲染线程增加可采样的帧率/帧时间遥测（例如每秒日志 `render fps`/`frame_time_ms` 或调试查询接口），覆盖 L1 交互、L2 滑动与 L3 翻页/卷曲；真机用例 `TET13/TET14/TET15` 通过读取 SurfaceView/渲染线程真实 present 时间戳或等价遥测计算并断言帧率达标，禁止用 Compose `gfxinfo` 帧数代替 3D 渲染帧。
+  - **验收标准（DoD）**：真机 `TET13 l1_frame_rate`、`TET14 l2_frame_rate`、`TET15 l3_frame_rate` 均通过：实测帧率 ≥45fps（目标 60fps），日志/证据包含采样帧数与时长，无持续掉帧/ANR。

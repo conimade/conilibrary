@@ -21,13 +21,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
 import com.vplib.data.db.AppDatabase
 import com.vplib.data.db.BookEntity
 import com.vplib.data.db.NoteDao
+import com.vplib.data.parser.BookContentStore
+import com.vplib.data.parser.BookDocument
+import com.vplib.data.parser.BookImporter
+import com.vplib.data.parser.BookTextLoader
 import com.vplib.data.parser.CategoryRule
+import com.vplib.data.parser.ReaderPage
+import com.vplib.ui.reader.ReaderContentScreen
 import com.vplib.ui.reader.ReaderOverlayHost
 import com.vplib.ui.reader.ReaderSelectionVisual
 import com.vplib.ui.sync.SyncBookOption
@@ -131,6 +138,14 @@ data class LibraryViewModelState(
     val isReaderOpen: Boolean = false,
     val lastIncrementalSyncBookIds: List<ULong> = emptyList(),
     val lastSavedBook: LibraryBook? = null,
+    val openedShelfCategory: Int? = null,
+    val isImporting: Boolean = false,
+    val importStatus: String? = null,
+    val readerDocument: BookDocument? = null,
+    val readerPages: List<ReaderPage> = emptyList(),
+    val readerPageIndex: Int = 0,
+    val readerLoading: Boolean = false,
+    val readerError: String? = null,
 ) {
     val pinnedBooks: List<LibraryBook>
         get() = books.filter { it.isPinned || it.id in pinnedBookIds }
@@ -151,6 +166,7 @@ internal fun BookEntity.toLibraryBook(): LibraryBook = LibraryBook(
     status = status,
     chapterIndex = chapterIndex,
     charOffset = charOffset,
+    contentHash = contentHash,
 )
 
 /**
@@ -173,6 +189,9 @@ class LibraryViewModel(
     private val deviceId: String = DEFAULT_LOCAL_DEVICE_ID,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val bookImporter: BookImporter? = null,
+    private val contentStore: BookContentStore? = null,
+    private val textLoader: BookTextLoader = BookTextLoader(),
 ) : ViewModel() {
     private val _state = MutableStateFlow(LibraryViewModelState())
     val state: StateFlow<LibraryViewModelState> = _state.asStateFlow()
@@ -225,6 +244,68 @@ class LibraryViewModel(
         }
     }
 
+    /** Opens or closes the L2 category shelf view without touching Room. */
+    fun openShelfCategory(categoryId: Int?) {
+        _state.update { current -> current.copy(openedShelfCategory = categoryId) }
+    }
+
+    /** Imports SAF document URIs on the IO dispatcher and refreshes Room. */
+    fun importBooks(uris: List<Uri>) {
+        val importer = bookImporter
+        if (uris.isEmpty()) return
+        if (importer == null) {
+            _state.update { it.copy(importStatus = "导入器未初始化") }
+            return
+        }
+        if (_state.value.isImporting) return
+        _state.update { it.copy(isImporting = true, importStatus = "正在导入…") }
+        viewModelScope.launch {
+            val outcome = runCatching { importer.importUris(uris) }
+            refreshNow()
+            val status = outcome.fold(
+                onSuccess = { report ->
+                    buildString {
+                        append("已导入 ${report.imported.size} 本")
+                        if (report.duplicateCount > 0) append("，跳过重复 ${report.duplicateCount} 本")
+                        if (report.unsupportedCount > 0) append("，不支持 ${report.unsupportedCount} 个")
+                        if (report.failed.isNotEmpty()) {
+                            append("，失败 ${report.failed.size} 个")
+                        }
+                    }
+                },
+                onFailure = { error -> "导入失败：${error.message ?: error.javaClass.simpleName}" },
+            )
+            _state.update { current -> current.copy(isImporting = false, importStatus = status) }
+        }
+    }
+
+    /** Recursively imports all supported ebooks in a SAF folder tree. */
+    fun importFolder(treeUri: Uri) {
+        val importer = bookImporter
+        if (importer == null) {
+            _state.update { it.copy(importStatus = "导入器未初始化") }
+            return
+        }
+        if (_state.value.isImporting) return
+        _state.update { it.copy(isImporting = true, importStatus = "正在扫描文件夹…") }
+        viewModelScope.launch {
+            val outcome = runCatching { importer.importTree(treeUri) }
+            refreshNow()
+            val status = outcome.fold(
+                onSuccess = { report ->
+                    "已导入 ${report.imported.size} 本" +
+                        if (report.duplicateCount > 0) "，跳过重复 ${report.duplicateCount} 本" else ""
+                },
+                onFailure = { error -> "导入失败：${error.message ?: error.javaClass.simpleName}" },
+            )
+            _state.update { current -> current.copy(isImporting = false, importStatus = status) }
+        }
+    }
+
+    fun dismissImportStatus() {
+        _state.update { it.copy(importStatus = null) }
+    }
+
     /**
      * Opens L3 on the existing 3D surface host and invokes the Rust
      * open_book_in_reader bridge. If the book was not loaded yet, its saved
@@ -245,11 +326,169 @@ class LibraryViewModel(
             status = initialStatus,
         )
         _state.update { current ->
-            current.copy(readerSession = session, isReaderOpen = true)
+            current.copy(
+                readerSession = session,
+                isReaderOpen = true,
+                readerDocument = null,
+                readerPages = emptyList(),
+                readerPageIndex = 0,
+                readerLoading = true,
+                readerError = null,
+            )
         }
         runtime?.openBookInReader(bookId)
-        if (existing == null) {
-            viewModelScope.launch { hydrateReaderSession(bookId) }
+        viewModelScope.launch {
+            if (existing == null) hydrateReaderSession(bookId)
+            loadReaderDocument(bookId, existing)
+        }
+    }
+
+    private suspend fun loadReaderDocument(bookId: ULong, fallbackBook: LibraryBook?) {
+        val book = fallbackBook ?: withContext(ioDispatcher) {
+            database.bookDao().getById(bookId.toLong())?.takeIf { !it.isDeleted }?.toLibraryBook()
+        }
+        if (book == null) {
+            _state.update { current ->
+                if (current.readerSession?.bookId != bookId) current
+                else current.copy(readerLoading = false, readerError = "找不到这本书")
+            }
+            return
+        }
+        val outcome = withContext(ioDispatcher) {
+            runCatching {
+                val store = contentStore
+                    ?: throw IllegalStateException("内容存储未初始化")
+                val file = store.locate(book.contentHash)
+                    ?: throw IllegalStateException("找不到正文文件，请重新导入")
+                val document = textLoader.load(file, book.title, book.author)
+                val pages = textLoader.paginate(document)
+                document to pages
+            }
+        }
+        _state.update { current ->
+            val session = current.readerSession
+            if (session == null || session.bookId != bookId) return@update current
+            outcome.fold(
+                onSuccess = { (document, pages) ->
+                    val pageIndex = findReaderPageIndex(
+                        pages = pages,
+                        chapterIndex = session.chapterIndex,
+                        charOffset = session.charOffset,
+                    )
+                    val page = pages.getOrNull(pageIndex)
+                    current.copy(
+                        readerDocument = document,
+                        readerPages = pages,
+                        readerPageIndex = pageIndex,
+                        readerLoading = false,
+                        readerError = null,
+                        readerSession = if (page != null) {
+                            session.copy(
+                                chapterIndex = page.chapterIndex,
+                                charOffset = page.startCharOffset,
+                                progress = readerProgress(pageIndex, pages.size),
+                                status = if (pageIndex == pages.lastIndex) {
+                                    ReaderBookStatus.FINISHED
+                                } else if (session.status == ReaderBookStatus.FINISHED) {
+                                    ReaderBookStatus.FINISHED
+                                } else {
+                                    ReaderBookStatus.READING
+                                },
+                            )
+                        } else {
+                            session
+                        },
+                    )
+                },
+                onFailure = { error ->
+                    current.copy(
+                        readerLoading = false,
+                        readerError = error.message ?: error.javaClass.simpleName,
+                    )
+                },
+            )
+        }
+    }
+
+    internal fun findReaderPageIndex(
+        pages: List<ReaderPage>,
+        chapterIndex: Int,
+        charOffset: Int,
+    ): Int {
+        if (pages.isEmpty()) return 0
+        val inChapter = pages.indexOfFirst {
+            it.chapterIndex == chapterIndex && it.startCharOffset <= charOffset
+        }
+        if (inChapter >= 0) {
+            // Pick the last page that still starts at or before charOffset.
+            var candidate = inChapter
+            while (candidate + 1 < pages.size &&
+                pages[candidate + 1].chapterIndex == chapterIndex &&
+                pages[candidate + 1].startCharOffset <= charOffset
+            ) {
+                candidate += 1
+            }
+            return candidate
+        }
+        val chapterStart = pages.indexOfFirst { it.chapterIndex == chapterIndex }
+        if (chapterStart >= 0) return chapterStart
+        return pages.indexOfFirst { it.chapterIndex >= chapterIndex }.let {
+            if (it >= 0) it else 0
+        }
+    }
+
+    private fun readerProgress(pageIndex: Int, pageCount: Int): Double =
+        if (pageCount <= 1) 100.0 else pageIndex * 100.0 / (pageCount - 1)
+
+    /** Turns the L3 reader page by [delta] (negative = previous, positive = next). */
+    fun turnReaderPage(delta: Int) {
+        if (delta == 0) return
+        _state.update { current ->
+            val pages = current.readerPages
+            val session = current.readerSession
+            if (session == null || pages.isEmpty()) return@update current
+            val target = (current.readerPageIndex + delta).coerceIn(0, pages.size - 1)
+            if (target == current.readerPageIndex) return@update current
+            val page = pages[target]
+            val progress = readerProgress(target, pages.size)
+            current.copy(
+                readerPageIndex = target,
+                readerSession = session.copy(
+                    chapterIndex = page.chapterIndex,
+                    charOffset = page.startCharOffset,
+                    progress = progress,
+                    status = if (progress >= 100.0) {
+                        ReaderBookStatus.FINISHED
+                    } else {
+                        ReaderBookStatus.READING
+                    },
+                ),
+            )
+        }
+    }
+
+    /** Jumps to an absolute reader page index. */
+    fun goToReaderPage(pageIndex: Int) {
+        _state.update { current ->
+            val pages = current.readerPages
+            val session = current.readerSession
+            if (session == null || pages.isEmpty()) return@update current
+            val target = pageIndex.coerceIn(0, pages.size - 1)
+            val page = pages[target]
+            val progress = readerProgress(target, pages.size)
+            current.copy(
+                readerPageIndex = target,
+                readerSession = session.copy(
+                    chapterIndex = page.chapterIndex,
+                    charOffset = page.startCharOffset,
+                    progress = progress,
+                    status = if (progress >= 100.0) {
+                        ReaderBookStatus.FINISHED
+                    } else {
+                        ReaderBookStatus.READING
+                    },
+                ),
+            )
         }
     }
 
@@ -468,8 +707,13 @@ fun LibraryViewModelHost(
                 view.onLandmarkClicked = { landmarkId ->
                     eventBus.landmarkClicked(landmarkId)
                 }
-                view.onBookSelected = { shelfId ->
-                    eventBus.bookSelected(shelfId.toULong())
+                view.onBookSelected = { sceneTargetId ->
+                    val id = sceneTargetId.toULong()
+                    if (categoryIdFromSceneShelfId(id) != null) {
+                        eventBus.shelfSelected(id)
+                    } else {
+                        eventBus.bookSelected(id)
+                    }
                 }
             },
         )
@@ -523,6 +767,11 @@ fun LibraryViewModelHost(
                 onShelfLayoutChanged = onShelfLayoutChanged,
                 onOpenSyncPanel = { showSyncPanel = true },
                 onSyncStateChanged = syncController::onSyncStateChanged,
+                onImportUris = { uris -> viewModel.importBooks(uris) },
+                importStatus = state.importStatus,
+                isImporting = state.isImporting,
+                openedShelfCategory = state.openedShelfCategory,
+                onShelfCategoryChanged = { categoryId -> viewModel.openShelfCategory(categoryId) },
                 surfaceContent = { _ -> },
             )
             if (showSyncPanel) {
@@ -538,7 +787,21 @@ fun LibraryViewModelHost(
                     .fillMaxSize()
                     .testTag("reader_session_overlay"),
             ) {
-                readerContent?.invoke(session)
+                if (readerContent != null) {
+                    readerContent.invoke(session)
+                } else {
+                    ReaderContentScreen(
+                        bookTitle = state.readerDocument?.title
+                            ?: state.books.firstOrNull { it.id == session.bookId }?.title
+                            ?: "",
+                        pages = state.readerPages,
+                        pageIndex = state.readerPageIndex,
+                        loading = state.readerLoading,
+                        error = state.readerError,
+                        onPageChange = { delta -> viewModel.turnReaderPage(delta) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
                 ReaderOverlayHost(
                     bookId = session.bookId,
                     eventBus = eventBus,

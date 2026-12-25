@@ -1,5 +1,9 @@
 package com.vplib.ui.library3d
 
+import android.app.Activity
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +33,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vplib.data.db.AppDatabase
+import com.vplib.data.parser.BookImporter
 import com.vplib.data.parser.CategoryClassifier
 import com.vplib.data.parser.CategoryRule
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +60,7 @@ data class LibraryBook(
     val status: String = ReaderBookStatus.UNREAD,
     val chapterIndex: Int = 0,
     val charOffset: Int = 0,
+    val contentHash: String = "",
 ) {
     val hasSpineRibbon: Boolean
         get() = ribbonFlags() != 0
@@ -101,6 +107,7 @@ class VplibLibraryReaderOpener(
 sealed interface LibraryUiEvent {
     data object LibraryChanged : LibraryUiEvent
     data class BookSelected(val bookId: ULong) : LibraryUiEvent
+    data class ShelfSelected(val shelfId: ULong) : LibraryUiEvent
     data class LandmarkClicked(val landmarkId: String) : LibraryUiEvent
     data class TextSelected(val selection: TextSelectionDto) : LibraryUiEvent
     data class SyncStateChanged(val state: String, val progress: Double) : LibraryUiEvent
@@ -126,6 +133,10 @@ class LibraryEventBus {
 
     fun bookSelected(bookId: ULong) {
         emit(LibraryUiEvent.BookSelected(bookId))
+    }
+
+    fun shelfSelected(shelfId: ULong) {
+        emit(LibraryUiEvent.ShelfSelected(shelfId))
     }
 
     fun asRustCallback(): LibraryEventCallback = object : LibraryEventCallback {
@@ -174,6 +185,7 @@ suspend fun loadLibraryScreenData(
             status = entity.status,
             chapterIndex = entity.chapterIndex,
             charOffset = entity.charOffset,
+            contentHash = entity.contentHash,
         )
     }
     val notes = database.noteDao().getAllIncludingDeleted()
@@ -233,6 +245,11 @@ fun LibraryScreen(
     onShelfLayoutChanged: ((LibraryShelfLayout) -> Unit)? = null,
     onOpenSyncPanel: (() -> Unit)? = null,
     onSyncStateChanged: ((String, Double) -> Unit)? = null,
+    onImportUris: ((List<Uri>) -> Unit)? = null,
+    importStatus: String? = null,
+    isImporting: Boolean = false,
+    openedShelfCategory: Int? = null,
+    onShelfCategoryChanged: ((Int?) -> Unit)? = null,
     surfaceContent: @Composable (Modifier) -> Unit = { surfaceModifier ->
         Library3DView(modifier = surfaceModifier)
     },
@@ -248,7 +265,16 @@ fun LibraryScreen(
     var showCategoryIndex by remember { mutableStateOf(false) }
     var showPinnedShelf by remember { mutableStateOf(false) }
     var showReadingArea by remember { mutableStateOf(false) }
+    var shelfCategoryId by remember { mutableStateOf(openedShelfCategory) }
+    LaunchedEffect(openedShelfCategory) {
+        shelfCategoryId = openedShelfCategory
+    }
     var selectedBookId by remember { mutableStateOf<ULong?>(null) }
+
+    fun changeShelfCategory(categoryId: Int?) {
+        shelfCategoryId = categoryId
+        onShelfCategoryChanged?.invoke(categoryId)
+    }
     var categoryOverrides by remember { mutableStateOf<Map<ULong, Int>>(emptyMap()) }
     var pinnedOverrides by remember { mutableStateOf<Map<ULong, Boolean>>(emptyMap()) }
     var shelfLayout by remember {
@@ -282,7 +308,36 @@ fun LibraryScreen(
         selectedBookId?.let { id -> effectiveBooks.firstOrNull { it.id == id } }
     }
 
+    /** Looks up the category of a shelf selected from the L1 scene. */
+    fun openShelfCategory(categoryId: Int) {
+        showServiceDesk = false
+        showCategoryIndex = false
+        showPinnedShelf = false
+        showReadingArea = false
+        changeShelfCategory(categoryId)
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uris = BookImporter.extractUris(result.data)
+            if (uris.isNotEmpty()) onImportUris?.invoke(uris)
+        }
+    }
+
+    fun launchImportPicker() {
+        if (onImportUris == null) return
+        runCatching { importLauncher.launch(BookImporter.createImportFilesIntent()) }
+            .onFailure { error ->
+                selectedBookId = null
+                android.util.Log.w("VplibImport", "Unable to open SAF import picker: ${error.message}")
+            }
+    }
+
     fun navigateToBook(book: LibraryBook) {
+        selectedBookId = book.id
+        onBookSelectedFromScene?.invoke(book.id)
         navigator?.navigateToShelf(book.shelfId, book.id)
     }
 
@@ -329,7 +384,20 @@ fun LibraryScreen(
                     showCategoryIndex = false
                     showPinnedShelf = false
                     showReadingArea = false
+                    changeShelfCategory(null)
                     selectedBookId = event.bookId
+                }
+                is LibraryUiEvent.ShelfSelected -> {
+                    val categoryId = categoryIdFromSceneShelfId(event.shelfId)
+                    if (categoryId != null) {
+                        openShelfCategory(categoryId)
+                    } else {
+                        showServiceDesk = false
+                        showCategoryIndex = false
+                        showPinnedShelf = false
+                        showReadingArea = false
+                        selectedBookId = event.shelfId
+                    }
                 }
                 is LibraryUiEvent.LibraryChanged,
                 is LibraryUiEvent.TextSelected -> Unit
@@ -343,77 +411,128 @@ fun LibraryScreen(
     Box(modifier = modifier.fillMaxSize()) {
         surfaceContent(Modifier.fillMaxSize())
 
-        PinnedShelfBar(
-            pinnedBooks = pinnedBooks,
-            onBookClick = ::navigateToBook,
-            onOpen = { showPinnedShelf = true },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-        )
-
-        CategoryIndexEntryCard(
-            bookCount = effectiveBooks.size,
-            onClick = { showCategoryIndex = true },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 86.dp),
-        )
-
-        if (onOpenSyncPanel != null) {
-            SyncEntryCard(
-                onClick = onOpenSyncPanel,
+        if (shelfCategoryId == null) {
+            PinnedShelfBar(
+                pinnedBooks = pinnedBooks,
+                onBookClick = ::navigateToBook,
+                onOpen = { showPinnedShelf = true },
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 16.dp, bottom = 86.dp),
+                    .align(Alignment.BottomCenter)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
             )
-        }
 
-        if (showServiceDesk) {
-            ServiceDeskDialog(
+            CategoryIndexEntryCard(
+                bookCount = effectiveBooks.size,
+                onClick = { showCategoryIndex = true },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 86.dp),
+            )
+
+            if (onOpenSyncPanel != null) {
+                SyncEntryCard(
+                    onClick = onOpenSyncPanel,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 16.dp, bottom = 86.dp),
+                )
+            }
+
+            if (onImportUris != null) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 16.dp, end = 16.dp),
+                    horizontalAlignment = Alignment.End,
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(enabled = !isImporting) { launchImportPicker() }
+                            .testTag("import_books_button"),
+                        shape = RoundedCornerShape(16.dp),
+                        tonalElevation = 4.dp,
+                        shadowElevation = 4.dp,
+                    ) {
+                        Text(
+                            text = if (isImporting) "导入中…" else "导入图书",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        )
+                    }
+                    if (!importStatus.isNullOrBlank()) {
+                        Text(
+                            text = importStatus,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .testTag("import_status_text"),
+                        )
+                    }
+                }
+            }
+
+            if (showServiceDesk) {
+                ServiceDeskDialog(
+                    books = effectiveBooks,
+                    notes = notes,
+                    categories = resolvedCategories,
+                    debounceMillis = debounceMillis,
+                    onDismiss = { showServiceDesk = false },
+                    onBookSelected = { book ->
+                        showServiceDesk = false
+                        navigateToBook(book)
+                    },
+                )
+            }
+
+            if (showCategoryIndex) {
+                CategoryIndexSheet(
+                    categories = resolvedCategories,
+                    books = effectiveBooks,
+                    onDismiss = { showCategoryIndex = false },
+                    onBookSelected = { book ->
+                        showCategoryIndex = false
+                        navigateToBook(book)
+                    },
+                )
+            }
+
+            if (showPinnedShelf) {
+                PinnedShelfSheet(
+                    books = effectiveBooks,
+                    onDismiss = { showPinnedShelf = false },
+                    onBookSelected = { book ->
+                        showPinnedShelf = false
+                        navigateToBook(book)
+                    },
+                )
+            }
+
+            if (showReadingArea) {
+                ReadingAreaSheet(
+                    books = effectiveBooks,
+                    onDismiss = { showReadingArea = false },
+                    onBookSelected = { book ->
+                        showReadingArea = false
+                        navigateToBook(book)
+                    },
+                )
+            }
+        } else {
+            L2ShelfScreen(
                 books = effectiveBooks,
-                notes = notes,
                 categories = resolvedCategories,
-                debounceMillis = debounceMillis,
-                onDismiss = { showServiceDesk = false },
-                onBookSelected = { book ->
-                    showServiceDesk = false
-                    navigateToBook(book)
-                },
-            )
-        }
-
-        if (showCategoryIndex) {
-            CategoryIndexSheet(
-                categories = resolvedCategories,
-                books = effectiveBooks,
-                onDismiss = { showCategoryIndex = false },
-                onBookSelected = { book ->
-                    showCategoryIndex = false
-                    navigateToBook(book)
-                },
-            )
-        }
-
-        if (showPinnedShelf) {
-            PinnedShelfSheet(
-                books = effectiveBooks,
-                onDismiss = { showPinnedShelf = false },
-                onBookSelected = { book ->
-                    showPinnedShelf = false
-                    navigateToBook(book)
-                },
-            )
-        }
-
-        if (showReadingArea) {
-            ReadingAreaSheet(
-                books = effectiveBooks,
-                onDismiss = { showReadingArea = false },
-                onBookSelected = { book ->
-                    showReadingArea = false
-                    navigateToBook(book)
-                },
+                categoryId = shelfCategoryId ?: 1,
+                onBack = { changeShelfCategory(null) },
+                onSelectCategory = { changeShelfCategory(it) },
+                onBookClick = { book -> selectedBookId = book.id },
+                onImportFiles = { launchImportPicker() },
+                importStatus = importStatus,
+                isImporting = isImporting,
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -431,6 +550,12 @@ fun LibraryScreen(
             )
         }
     }
+}
+
+/** Maps the stable scene shelf group id (100..120) back to its category id (1..21). */
+fun categoryIdFromSceneShelfId(shelfId: ULong): Int? {
+    val value = shelfId.toInt()
+    return if (value in 100..120) value - 99 else null
 }
 
 @Composable
