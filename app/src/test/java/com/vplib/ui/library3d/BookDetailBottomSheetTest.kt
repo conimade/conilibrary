@@ -142,22 +142,22 @@ class BookDetailBottomSheetTest {
             }
         }
 
-        composeRule.onNodeWithTag("pinned_shelf_empty").assertIsDisplayed()
+        composeRule.onNodeWithTag("pinned_shelf_empty", useUnmergedTree = true).assertIsDisplayed()
         openBookDetail(101uL, bus)
         composeRule.onNodeWithTag("book_detail_pin_switch").assertIsOff()
 
         composeRule.onNodeWithTag("book_detail_pin_switch").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("book_detail_pin_switch").assertIsOn()
-        composeRule.onNodeWithTag("pinned_shelf_count").assertTextContains("1 本")
-        composeRule.onNodeWithTag("pinned_book_101").assertIsDisplayed()
+        composeRule.onNodeWithTag("pinned_shelf_count", useUnmergedTree = true).assertTextContains("1 本")
+        composeRule.onNodeWithTag("pinned_book_101", useUnmergedTree = true).assertIsDisplayed()
         assertEquals(listOf(101uL to true), pinnedChanges.toList())
 
         composeRule.onNodeWithTag("book_detail_pin_switch").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("book_detail_pin_switch").assertIsOff()
-        composeRule.onNodeWithTag("pinned_shelf_count").assertTextContains("0 本")
-        composeRule.onNodeWithTag("pinned_shelf_empty").assertIsDisplayed()
+        composeRule.onNodeWithTag("pinned_shelf_count", useUnmergedTree = true).assertTextContains("0 本")
+        composeRule.onNodeWithTag("pinned_shelf_empty", useUnmergedTree = true).assertIsDisplayed()
         assertEquals(listOf(101uL to true, 101uL to false), pinnedChanges.toList())
     }
 

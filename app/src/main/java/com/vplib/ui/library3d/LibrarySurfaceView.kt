@@ -35,8 +35,11 @@ class LibrarySurfaceView @JvmOverloads constructor(
     /** Invoked on the UI thread when a tap hits a 3D landmark such as `service_desk`. */
     var onLandmarkClicked: ((String) -> Unit)? = null
 
-    /** Invoked on the UI thread when a tap hits a shelf in the 3D library. */
+    /** Invoked on the UI thread when a tap hits a book in the 3D library. */
     var onBookSelected: ((Long) -> Unit)? = null
+
+    /** Invoked on the UI thread when a tap hits a category shelf group (not a book). */
+    var onShelfSelected: ((Long) -> Unit)? = null
 
     /** Called from the Rust render thread when a landmark hit is resolved. */
     @Keep
@@ -44,10 +47,29 @@ class LibrarySurfaceView @JvmOverloads constructor(
         post { onLandmarkClicked?.invoke(landmarkId) }
     }
 
-    /** Called from the Rust render thread when a shelf hit is resolved. */
+    /** Called from the Rust render thread when a book hit is resolved. */
     @Keep
     fun onNativeBookSelected(bookId: Long) {
+        android.util.Log.i("VplibScene", "selected Book(id=$bookId)")
         post { onBookSelected?.invoke(bookId) }
+    }
+
+    /** Called from the Rust render thread when a shelf-group hit is resolved. */
+    @Keep
+    fun onNativeShelfSelected(shelfId: Long) {
+        android.util.Log.i("VplibScene", "selected Shelf(id=$shelfId)")
+        post { onShelfSelected?.invoke(shelfId) }
+    }
+
+    /**
+     * Wakes the shared wgpu render loop from idle throttling when Compose
+     * overlays (L2 shelf / L3 reader) handle an interaction on top of it.
+     */
+    fun notifyUserActivity() {
+        val handle = nativeHandle
+        if (handle != 0L) {
+            nativeOnUserActivity(handle)
+        }
     }
 
     private val scaleDetector = ScaleGestureDetector(
@@ -114,6 +136,7 @@ class LibrarySurfaceView @JvmOverloads constructor(
         holder.addCallback(this)
         isFocusable = true
         isClickable = true
+        activeInstance = this
         nativeHandle = nativeCreate()
     }
 
@@ -167,6 +190,9 @@ class LibrarySurfaceView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         val handle = nativeHandle
         if (handle != 0L) {
             nativeHandle = 0L
@@ -197,10 +223,19 @@ class LibrarySurfaceView @JvmOverloads constructor(
         focusX: Float,
         focusY: Float,
     )
+    private external fun nativeOnUserActivity(handle: Long)
 
     companion object {
+        @Volatile
+        private var activeInstance: LibrarySurfaceView? = null
+
         init {
             System.loadLibrary("rust_core")
+        }
+
+        /** Wakes the active shared wgpu surface from Compose overlay gestures. */
+        fun notifyActiveUserActivity() {
+            activeInstance?.notifyUserActivity()
         }
     }
 }

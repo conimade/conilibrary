@@ -781,7 +781,7 @@ class SyncUiTest {
         )
         composeRule.onNodeWithTag("pinned_ribbon_1", useUnmergedTree = true)
             .assertTextContains("红书签")
-        composeRule.onNodeWithTag("pinned_book_1").assertIsDisplayed()
+        composeRule.onNodeWithTag("pinned_book_1", useUnmergedTree = true).assertIsDisplayed()
         // Notes were merged without dropping either device's highlight.
         assertEquals(2, dbPhone.noteDao().getActiveForBook(1L).size)
 
@@ -828,8 +828,8 @@ class SyncUiTest {
             tabletState.notes.map { it.selectedText }.toSet(),
         )
         // Tablet shelf shows the pins/ribbon immediately after incremental sync.
-        composeRule.onNodeWithTag("pinned_shelf_count").assertTextContains("1 本")
-        composeRule.onNodeWithTag("pinned_book_1").assertIsDisplayed()
+        composeRule.onNodeWithTag("pinned_shelf_count", useUnmergedTree = true).assertTextContains("1 本")
+        composeRule.onNodeWithTag("pinned_book_1", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithTag("pinned_ribbon_1", useUnmergedTree = true)
             .assertTextContains("红书签")
         assertEquals(2, dbTablet.noteDao().getActiveForBook(1L).size)

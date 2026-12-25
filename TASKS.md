@@ -377,7 +377,7 @@
   - **实现要求**：点击分类书架组命中 `HitTarget::Shelf(id)` 后，调用真实的 `VplibRuntime::navigate_to_shelf`（替换当前空桩），启动 Bezier 相机过渡并进入 L2 视角，同时通过 JNI/事件总线通知宿主当前模式；区分“进入书架”与“选中书籍”事件。
   - **验收标准（DoD）**：真机 `T61 shelf_group_tap_flies_into_l2_flow` 通过：连续截图非黑屏、画面发生明显镜头变化且日志出现进入 L2 标记。
 
-- [ ] **T50：修复 `Shelf` 命中回调误当 `book_id` 的契约缺陷**
+- [x] **T50：修复 `Shelf` 命中回调误当 `book_id` 的契约缺陷**
   - **前置依赖**：T10, T49
   - **目标路径**：`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/{LibrarySurfaceView.kt,LibraryViewModelHost.kt}`
   - **实现要求**：`HitTarget::Shelf(shelf_id)` 必须通过独立的 `onNativeShelfSelected(shelfId)`（或等价 UniFFI/JNI 回调）传递，禁止复用 `onNativeBookSelected(shelfId)` 导致 Kotlin 将其当成 `bookId`；补充回归日志与测试断言。
@@ -419,7 +419,7 @@
   - **实现要求**：在 L1 场景角落提供「附近设备」角标，显示局域网在线设备数量/发现状态，点击进入附近设备列表或同步面板；当前仅有左下「设备同步」入口，缺少独立附近设备角标与自动发现状态绑定。
   - **验收标准（DoD）**：真机 `T69 nearby_devices_badge_flow` 通过：UIAutomator 可读取「附近设备」角标及其计数，点击可进入设备列表/同步面板。
 
-- [ ] **T57：服务台搜索结果点击关闭浮层并触发镜头飞向目标书架**
+- [x] **T57：服务台搜索结果点击关闭浮层并触发镜头飞向目标书架**
   - **前置依赖**：T19, T47, T49
   - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/ServiceDeskDialog.kt`、`app/src/main/java/com/vplib/ui/library3d/LibraryScreen.kt`、`rust-core/crates/vplib-ffi/src/lib.rs`
   - **实现要求**：在隔离测试书库下服务台搜索命中图书后展示可点击结果（书名/作者/位置）；点击结果关闭搜索浮层，调用 `navigate_to_shelf` 飞向目标书架并高亮书脊，随后可抽书查看详情；当前无书可搜且无结果导航。
@@ -443,7 +443,7 @@
   - **实现要求**：同步面板展示本机动态 6 位配对码/二维码，接入 mDNS 自动发现与 QUIC/TLS 配对、设备信任与增量同步；替换当前仅 UI 占位与自动化假数据；同步完成后局部刷新受影响 3D 书架。
   - **验收标准（DoD）**：真机 `T70 sync_pairing_local_code_flow` 与 T32 通过：可读取「本机配对码」及 6 位数字，发现/配对/同步链路日志正常且无崩溃。
 
-- [ ] **T61：Android 3D/L3 渲染帧率诊断与 ≥45~60fps 验收**
+- [x] **T61：Android 3D/L3 渲染帧率诊断与 ≥45~60fps 验收**
   - **前置依赖**：T07, T09, T21, T22
   - **目标路径**：`rust-core/crates/vplib-renderer/src/{context.rs,loop_runner.rs}`、`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/`、`tests/device/Run-RealDeviceTests.ps1`
   - **实现要求**：为共享 wgpu 渲染线程增加可采样的帧率/帧时间遥测（例如每秒日志 `render fps`/`frame_time_ms` 或调试查询接口），覆盖 L1 交互、L2 滑动与 L3 翻页/卷曲；真机用例 `TET13/TET14/TET15` 通过读取 SurfaceView/渲染线程真实 present 时间戳或等价遥测计算并断言帧率达标，禁止用 Compose `gfxinfo` 帧数代替 3D 渲染帧。

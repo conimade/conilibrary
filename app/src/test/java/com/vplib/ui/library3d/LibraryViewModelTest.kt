@@ -327,11 +327,11 @@ class LibraryViewModelTest {
 
         // L2 shelf loaded with no pinned books yet.
         composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithTag("pinned_shelf_empty")
+            composeRule.onAllNodesWithTag("pinned_shelf_empty", useUnmergedTree = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag("shared_3d_surface").assertIsDisplayed()
-        composeRule.onNodeWithTag("pinned_shelf_count").assertTextContains("0 本")
+        composeRule.onNodeWithTag("pinned_shelf_count", useUnmergedTree = true).assertTextContains("0 本")
         assertEquals(1, surfaceMounts)
         assertEquals(0, surfaceDisposals)
 
@@ -401,14 +401,14 @@ class LibraryViewModelTest {
         // apply_incremental_sync and pins the book with a live ribbon.
         composeRule.onNodeWithTag("reader_exit_button").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithTag("pinned_book_101")
+            composeRule.onAllNodesWithTag("pinned_book_101", useUnmergedTree = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithTag("pinned_book_101").assertIsDisplayed()
+        composeRule.onNodeWithTag("pinned_book_101", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithTag("pinned_ribbon_101", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithTag("pinned_ribbon_101", useUnmergedTree = true)
             .assertTextContains("红书签")
-        composeRule.onNodeWithTag("pinned_shelf_count").assertTextContains("1 本")
+        composeRule.onNodeWithTag("pinned_shelf_count", useUnmergedTree = true).assertTextContains("1 本")
         composeRule.onAllNodesWithTag("reader_session_overlay").fetchSemanticsNodes().let {
             assertTrue(it.isEmpty())
         }

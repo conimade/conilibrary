@@ -181,6 +181,9 @@ $chapter2Body
             $content = [string]$entries[$name][0]
             $level = $entries[$name][1]
             $entry = $zip.CreateEntry($name, $level)
+            # Fixed entry timestamps keep fixture hashes deterministic across
+            # repeated test runs so imports deduplicate instead of piling up.
+            $entry.LastWriteTime = [System.DateTimeOffset]::Parse('2020-01-01T00:00:00Z')
             $stream = $entry.Open()
             try {
                 $bytes = $utf8.GetBytes($content)

@@ -91,9 +91,9 @@ class LibraryScreenTest {
 
         // Central pinned shelf is maintained from pinned ids / isPinned books.
         composeRule.onNodeWithTag("pinned_shelf").assertIsDisplayed()
-        composeRule.onNodeWithTag("pinned_shelf_count").assertTextContains("1 本")
-        composeRule.onNodeWithTag("pinned_book_102").assertIsDisplayed()
-        composeRule.onNodeWithTag("pinned_shelf_empty").assertDoesNotExist()
+        composeRule.onNodeWithTag("pinned_shelf_count", useUnmergedTree = true).assertTextContains("1 本")
+        composeRule.onNodeWithTag("pinned_book_102", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("pinned_shelf_empty", useUnmergedTree = true).assertDoesNotExist()
 
         // Cold-start buffered callback (before UI is ready) still opens service desk.
         val rustCallback = bus.asRustCallback()
@@ -126,6 +126,16 @@ class LibraryScreenTest {
         composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("service_desk_dialog").assertCountEquals(0)
         assertEquals(listOf(13uL to 101uL), navigations.toList())
+
+        // The result tap closes the overlay, enters the target L2 shelf and
+        // highlights the matching spine without auto-opening book details.
+        composeRule.onNodeWithTag("l2_shelf").assertIsDisplayed()
+        composeRule.onNodeWithTag("l2_book_highlight_101", useUnmergedTree = true).assertExists()
+        composeRule.onAllNodesWithTag("book_detail_sheet").assertCountEquals(0)
+        composeRule.onNodeWithTag("l2_book_101")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("book_detail_sheet").assertIsDisplayed()
     }
 
     @Test
@@ -149,6 +159,11 @@ class LibraryScreenTest {
         }
 
         fun openServiceDesk() {
+            // Search results enter the target L2 shelf, so return to L1 first.
+            if (composeRule.onAllNodesWithTag("l2_shelf").fetchSemanticsNodes().isNotEmpty()) {
+                composeRule.onNodeWithTag("l2_back_button").performClick()
+                composeRule.waitForIdle()
+            }
             composeRule.runOnIdle { bus.landmarkClicked("service_desk") }
             composeRule.waitUntil(timeoutMillis = 5_000) {
                 composeRule.onAllNodesWithTag("service_desk_dialog")

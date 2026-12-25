@@ -270,9 +270,11 @@ fun LibraryScreen(
         shelfCategoryId = openedShelfCategory
     }
     var selectedBookId by remember { mutableStateOf<ULong?>(null) }
+    var highlightedBookId by remember { mutableStateOf<ULong?>(null) }
 
     fun changeShelfCategory(categoryId: Int?) {
         shelfCategoryId = categoryId
+        highlightedBookId = null
         onShelfCategoryChanged?.invoke(categoryId)
     }
     var categoryOverrides by remember { mutableStateOf<Map<ULong, Int>>(emptyMap()) }
@@ -495,7 +497,21 @@ fun LibraryScreen(
                     onDismiss = { showServiceDesk = false },
                     onBookSelected = { book ->
                         showServiceDesk = false
-                        navigateToBook(book)
+                        android.util.Log.i(
+                            "VplibScene",
+                            "service desk result navigate shelf=${book.shelfId} book=${book.id} title=${book.title}",
+                        )
+                        navigator?.navigateToShelf(book.shelfId, book.id)
+                        android.util.Log.i(
+                            "VplibScene",
+                            "category region highlight shelf=${book.categoryId}",
+                        )
+                        changeShelfCategory(book.categoryId)
+                        highlightedBookId = book.id
+                        android.util.Log.i(
+                            "VplibScene",
+                            "spine highlight book=${book.id} shelf=${book.shelfId}",
+                        )
                     },
                 )
             }
@@ -543,6 +559,7 @@ fun LibraryScreen(
                     onImportFiles = { launchImportPicker() },
                     importStatus = importStatus,
                     isImporting = isImporting,
+                    highlightedBookId = highlightedBookId,
                     modifier = Modifier.fillMaxSize(),
                 )
                 CategoryIndexEntryCard(

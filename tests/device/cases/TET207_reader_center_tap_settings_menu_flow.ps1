@@ -160,25 +160,31 @@ Invoke-TestCase -TaskId 'TET207' -Name 'reader_center_tap_settings_menu_flow' -B
             $picked = $true
             break
         }
-        $folderNodes = @($pickerNodes | Where-Object { $_.Label -match '^ConiLibraryTest$' -and $_.Area -gt 0 } | Sort-Object -Property Area -Descending)
-        if ($folderNodes.Count -gt 0) {
-            Invoke-UiNodeTap -Node $folderNodes[0] | Out-Null
-            Start-Sleep -Milliseconds 900
-            continue
+        $inTargetFolder = @($pickerNodes | Where-Object { $_.Label -match '^Files in ConiLibraryTest$' }).Count -gt 0
+        if (-not $inTargetFolder) {
+            $folderNodes = @($pickerNodes | Where-Object { $_.Label -match '^ConiLibraryTest$' -and $_.Top -gt 450 -and $_.Area -gt 0 } | Sort-Object -Property Area -Descending)
+            if ($folderNodes.Count -gt 0) {
+                Invoke-UiNodeTap -Node $folderNodes[0] | Out-Null
+                Start-Sleep -Milliseconds 900
+                continue
+            }
+            $downloadNodes = @($pickerNodes | Where-Object { $_.Label -match '^Downloads?$' -and $_.Top -gt 450 -and $_.Area -gt 0 } | Sort-Object -Property Area -Descending)
+            if ($downloadNodes.Count -gt 0) {
+                Invoke-UiNodeTap -Node $downloadNodes[0] | Out-Null
+                Start-Sleep -Milliseconds 900
+                continue
+            }
+            $rootsNodes = @($pickerNodes | Where-Object { $_.Label -match 'Show roots' -and $_.Area -gt 0 } | Sort-Object -Property Area -Descending)
+            if ($rootsNodes.Count -gt 0) {
+                Invoke-UiNodeTap -Node $rootsNodes[0] | Out-Null
+                Start-Sleep -Milliseconds 900
+                continue
+            }
         }
-        $downloadNodes = @($pickerNodes | Where-Object { $_.Label -match '^Downloads?$' -and $_.Area -gt 0 } | Sort-Object -Property Area -Descending)
-        if ($downloadNodes.Count -gt 0) {
-            Invoke-UiNodeTap -Node $downloadNodes[0] | Out-Null
-            Start-Sleep -Milliseconds 900
-            continue
-        }
-        $rootsNodes = @($pickerNodes | Where-Object { $_.Label -match 'Show roots' -and $_.Area -gt 0 } | Sort-Object -Property Area -Descending)
-        if ($rootsNodes.Count -gt 0) {
-            Invoke-UiNodeTap -Node $rootsNodes[0] | Out-Null
-            Start-Sleep -Milliseconds 900
-            continue
-        }
-        Start-Sleep -Milliseconds 700
+        # The fixture may be below the first screenful when earlier test runs
+        # left other files in the shared Download/ConiLibraryTest folder.
+        Invoke-DeviceSwipe -X1 540 -Y1 1700 -X2 540 -Y2 800 -DurationMs 350
+        Start-Sleep -Milliseconds 500
     }
     if (-not $picked) {
         throw "Could not locate imported font fixture $fontName in DocumentsUI /Download/ConiLibraryTest."

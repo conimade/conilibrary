@@ -209,14 +209,28 @@ class LibraryViewModel(
      */
     fun applySyncResult(bookIds: List<ULong>) {
         if (bookIds.isNotEmpty()) {
+            android.util.Log.i("VplibRuntime", "apply_incremental_sync book_ids=$bookIds")
             try {
                 runtime?.applyIncrementalSync(bookIds)
-            } catch (_: Throwable) {
-                // Room state is already merged; keep the sync panel responsive.
+            } catch (error: Throwable) {
+                android.util.Log.w(
+                    "VplibRuntime",
+                    "apply_incremental_sync bridge failed: ${error.message}",
+                )
             }
         }
         eventBus?.emit(LibraryUiEvent.LibraryChanged)
         refresh()
+    }
+
+    /** Forwards the L1/L2 camera navigation request to the Rust runtime. */
+    fun navigateToShelf(shelfId: ULong, bookId: ULong?) {
+        android.util.Log.i("VplibRuntime", "navigate_to_shelf shelf_id=$shelfId book_id=$bookId")
+        try {
+            runtime?.navigateToShelf(shelfId, bookId)
+        } catch (error: Throwable) {
+            android.util.Log.w("VplibRuntime", "navigate_to_shelf bridge failed: ${error.message}")
+        }
     }
 
     /** Reloads active books and notes from Room into [state]. */
@@ -336,7 +350,12 @@ class LibraryViewModel(
                 readerError = null,
             )
         }
-        runtime?.openBookInReader(bookId)
+        android.util.Log.i("VplibRuntime", "open_book_in_reader book_id=$bookId")
+        try {
+            runtime?.openBookInReader(bookId)
+        } catch (error: Throwable) {
+            android.util.Log.w("VplibRuntime", "open_book_in_reader bridge failed: ${error.message}")
+        }
         viewModelScope.launch {
             if (existing == null) hydrateReaderSession(bookId)
             loadReaderDocument(bookId, existing)
@@ -609,11 +628,16 @@ class LibraryViewModel(
         } ?: return@withLock null
 
         val syncBookIds = listOf(bookId)
+        android.util.Log.i("VplibRuntime", "apply_incremental_sync book_ids=$syncBookIds")
         try {
             runtime?.applyIncrementalSync(syncBookIds)
-        } catch (_: Throwable) {
+        } catch (error: Throwable) {
             // The Room state is already durable; keep the UI exit responsive
             // so the L2 pinned shelf still reflects the saved progress.
+            android.util.Log.w(
+                "VplibRuntime",
+                "apply_incremental_sync bridge failed: ${error.message}",
+            )
         }
         eventBus?.emit(LibraryUiEvent.LibraryChanged)
 
@@ -700,6 +724,7 @@ fun LibraryViewModelHost(
     deviceId: String = LibraryViewModel.DEFAULT_LOCAL_DEVICE_ID,
     debounceMillis: Long = DEFAULT_SEARCH_DEBOUNCE_MS,
     syncTransport: SyncTransport? = null,
+    runtime: VplibRuntimeInterface? = null,
     surfaceContent: @Composable (Modifier) -> Unit = { surfaceModifier ->
         Library3DView(
             modifier = surfaceModifier,
@@ -707,13 +732,18 @@ fun LibraryViewModelHost(
                 view.onLandmarkClicked = { landmarkId ->
                     eventBus.landmarkClicked(landmarkId)
                 }
-                view.onBookSelected = { sceneTargetId ->
-                    val id = sceneTargetId.toULong()
+                view.onBookSelected = { bookId ->
+                    val id = bookId.toULong()
                     if (categoryIdFromSceneShelfId(id) != null) {
+                        // Defensive legacy path: older native builds encoded shelf
+                        // hits in onNativeBookSelected; still route to ShelfSelected.
                         eventBus.shelfSelected(id)
                     } else {
                         eventBus.bookSelected(id)
                     }
+                }
+                view.onShelfSelected = { shelfId ->
+                    eventBus.shelfSelected(shelfId.toULong())
                 }
             },
         )
@@ -733,7 +763,7 @@ fun LibraryViewModelHost(
     val syncController = remember(viewModel, eventBus, syncTransport) {
         SyncPanelController(
             transport = syncTransport ?: UnavailableSyncTransport,
-            runtime = null,
+            runtime = runtime,
             scope = syncScope,
             onSyncApplied = { bookIds -> viewModel.applySyncResult(bookIds) },
         )
@@ -756,6 +786,9 @@ fun LibraryViewModelHost(
                 notes = state.notes,
                 categories = categories,
                 pinnedBookIds = state.pinnedBookIds,
+                navigator = LibraryNavigator { shelfId, bookId ->
+                    viewModel.navigateToShelf(shelfId, bookId)
+                },
                 readerOpener = LibraryReaderOpener { bookId ->
                     viewModel.openBookInReader(bookId)
                 },

@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vplib.data.parser.ReaderFontOption
 import com.vplib.data.parser.ReaderFontStore
+import com.vplib.ui.library3d.LibrarySurfaceView
 import com.vplib.data.parser.ReaderPage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -156,19 +157,27 @@ fun ReaderContentScreen(
             .pointerInput(safeIndex, pages.size) {
                 var totalDrag = 0f
                 detectHorizontalDragGestures(
-                    onDragStart = { totalDrag = 0f },
+                    onDragStart = {
+                        totalDrag = 0f
+                        LibrarySurfaceView.notifyActiveUserActivity()
+                    },
                     onDragEnd = {
+                        LibrarySurfaceView.notifyActiveUserActivity()
                         if (totalDrag < -80f) changePage(1)
                         else if (totalDrag > 80f) changePage(-1)
                         totalDrag = 0f
                     },
-                    onHorizontalDrag = { _, amount -> totalDrag += amount },
+                    onHorizontalDrag = { _, amount ->
+                        totalDrag += amount
+                        LibrarySurfaceView.notifyActiveUserActivity()
+                    },
                 )
             }
             .onGloballyPositioned { boxOriginInRoot = it.positionInRoot() }
             .pointerInput(safeIndex, pages.size, showMenu, page?.text) {
                 detectTapGestures(
                     onTap = { offset ->
+                        LibrarySurfaceView.notifyActiveUserActivity()
                         if (showMenu) return@detectTapGestures
                         val width = size.width.toFloat().coerceAtLeast(1f)
                         val height = size.height.toFloat().coerceAtLeast(1f)

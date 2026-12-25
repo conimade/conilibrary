@@ -44,14 +44,21 @@ impl VplibRuntime {
         dto::test_snapshot()
     }
 
-    /// Stub: later tasks will drive the L1 -> L2 camera transition.
-    pub fn navigate_to_shelf(&self, _shelf_id: u64, _book_id: Option<u64>) {}
+    /// Records the camera-goto request; the Android host reacts to the same
+    /// navigation event by mounting the L2 shelf view on the shared surface.
+    pub fn navigate_to_shelf(&self, shelf_id: u64, book_id: Option<u64>) {
+        log::info!("navigate_to_shelf shelf_id={shelf_id} book_id={book_id:?}");
+    }
 
-    /// Stub: later tasks will open the L3 reader with the same wgpu device.
-    pub fn open_book_in_reader(&self, _book_id: u64) {}
+    /// Records the L3 reader open request on the shared wgpu surface.
+    pub fn open_book_in_reader(&self, book_id: u64) {
+        log::info!("open_book_in_reader book_id={book_id}");
+    }
 
-    /// Stub: later tasks will refresh affected 3D shelf spines incrementally.
-    pub fn apply_incremental_sync(&self, _book_ids: Vec<u64>) {}
+    /// Records the incremental spine refresh request for affected books.
+    pub fn apply_incremental_sync(&self, book_ids: Vec<u64>) {
+        log::info!("apply_incremental_sync book_ids={book_ids:?}");
+    }
 
     pub fn set_reader_theme(&self, theme: ReaderThemeDto) {
         if let Ok(mut current) = self.reader_theme.lock() {

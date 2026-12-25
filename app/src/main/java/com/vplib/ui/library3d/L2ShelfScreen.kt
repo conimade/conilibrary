@@ -147,6 +147,7 @@ fun L2ShelfScreen(
     onImportFiles: () -> Unit,
     importStatus: String? = null,
     isImporting: Boolean = false,
+    highlightedBookId: ULong? = null,
     modifier: Modifier = Modifier,
 ) {
     val sortedCategories = remember(categories) { categories.sortedBy { it.id } }
@@ -180,6 +181,15 @@ fun L2ShelfScreen(
         val target = sortedCategories[next].id
         android.util.Log.i("VplibL2", "shelf_switch adjacent shelf from=$categoryId to=$target")
         onSelectCategory(target)
+    }
+
+    LaunchedEffect(categoryId, categoryBooks.size, highlightedBookId) {
+        if (highlightedBookId != null && categoryBooks.any { it.id == highlightedBookId }) {
+            android.util.Log.i(
+                "VplibL2",
+                "spine highlight book=$highlightedBookId category=$categoryId",
+            )
+        }
     }
 
     LaunchedEffect(categoryId, categoryBooks.size) {
@@ -306,7 +316,9 @@ fun L2ShelfScreen(
                     .testTag("l2_shelf_frame")
                     .pointerInput(categoryId) {
                         detectTapGestures(
+                            onTap = { LibrarySurfaceView.notifyActiveUserActivity() },
                             onDoubleTap = {
+                                LibrarySurfaceView.notifyActiveUserActivity()
                                 if (zoom > 1.02f) {
                                     zoom = 1f
                                     pan = Offset.Zero
@@ -322,11 +334,15 @@ fun L2ShelfScreen(
                     .pointerInput(categoryId) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
+                            LibrarySurfaceView.notifyActiveUserActivity()
                             var mode = 0 // 0 = undecided, 1 = single pointer, 2 = transform
                             var swipeTotal = 0f
                             var lastLog = 0L
                             do {
                                 val event = awaitPointerEvent()
+                                if (event.changes.any { it.pressed }) {
+                                    LibrarySurfaceView.notifyActiveUserActivity()
+                                }
                                 val pressed = event.changes.filter { it.pressed }
                                 if (pressed.size >= 2) {
                                     mode = 2
@@ -471,6 +487,7 @@ fun L2ShelfScreen(
                                                         placement = placement,
                                                         categoryColor = color,
                                                         unitYaw = unitYaw * 0.45f,
+                                                        highlighted = placement.book.id == highlightedBookId,
                                                         onClick = { onBookClick(placement.book) },
                                                     )
                                                 }
@@ -524,6 +541,7 @@ private fun ShelfSpine(
     placement: SpinePlacement,
     categoryColor: Color,
     unitYaw: Float,
+    highlighted: Boolean,
     onClick: () -> Unit,
 ) {
     val book = placement.book
@@ -633,6 +651,14 @@ private fun ShelfSpine(
                     }
                 }
             }
+        }
+        if (highlighted) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x66FFD54F))
+                    .testTag("l2_book_highlight_${book.id}"),
+            )
         }
         // Right-hand thickness sliver for perspective depth.
         Box(

@@ -2,6 +2,7 @@ package com.vplib
 
 import android.content.Context
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,6 +18,7 @@ import com.vplib.ui.library3d.LibraryEventBus
 import com.vplib.ui.library3d.LibraryViewModel
 import com.vplib.ui.library3d.LibraryViewModelHost
 import java.io.File
+import uniffi.vplib.VplibRuntime
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -25,6 +27,7 @@ class MainActivity : ComponentActivity() {
         val eventBus = sharedEventBus()
         val contentStore = sharedContentStore(applicationContext)
         val importer = sharedImporter(applicationContext, database)
+        val runtime = sharedRuntime(applicationContext, eventBus)
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -33,6 +36,7 @@ class MainActivity : ComponentActivity() {
                 }
                 return LibraryViewModel(
                     database = database,
+                    runtime = runtime,
                     eventBus = eventBus,
                     bookImporter = importer,
                     contentStore = contentStore,
@@ -48,6 +52,7 @@ class MainActivity : ComponentActivity() {
                         eventBus = eventBus,
                         modifier = Modifier.fillMaxSize(),
                         noteDao = database.noteDao(),
+                        runtime = runtime,
                     )
                 }
             }
@@ -66,6 +71,39 @@ class MainActivity : ComponentActivity() {
 
         @Volatile
         private var importerInstance: BookImporter? = null
+
+        @Volatile
+        private var runtimeInstance: VplibRuntime? = null
+
+        @Volatile
+        private var runtimeCallbackHandle: ULong? = null
+
+        /**
+         * Loads the UniFFI runtime from the same librust_core.so that hosts the
+         * JNI surface bridge, and registers the app-wide event callback once.
+         */
+        @Synchronized
+        private fun sharedRuntime(context: Context, eventBus: LibraryEventBus): VplibRuntime? {
+            runtimeInstance?.let { return it }
+            val loaded = runCatching {
+                System.loadLibrary("rust_core")
+                System.setProperty(
+                    "uniffi.component.vplib.libraryOverride",
+                    "rust_core",
+                )
+                VplibRuntime().also { runtime ->
+                    runtimeCallbackHandle = runtime.registerEventCallback(eventBus.asRustCallback())
+                    Log.i(
+                        "VplibRuntime",
+                        "initialized api_version=${runtime.apiVersion()} callback=$runtimeCallbackHandle",
+                    )
+                }
+            }.onFailure { error ->
+                Log.e("VplibRuntime", "failed to initialize UniFFI runtime: ${error.message}", error)
+            }.getOrNull()
+            runtimeInstance = loaded
+            return loaded
+        }
 
         private fun sharedContentStore(context: Context): BookContentStore =
             contentStoreInstance ?: synchronized(this) {

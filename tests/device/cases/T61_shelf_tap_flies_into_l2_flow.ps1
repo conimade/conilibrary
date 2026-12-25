@@ -17,5 +17,8 @@
         if (($diff.changed_fraction -lt 0.20) -and (-not $flyLog)) {
             throw ("Tapping the L1 category shelf group at ($($shelfPoint.X),$($shelfPoint.Y)) only changed the highlight (changed_fraction=$($diff.changed_fraction)) with no camera fly-in or L2 shelf log. Missing feature: shelf-tap camera fly-in transition to L2.")
         }
-        return ("category shelf tap flew into L2 view with changed_fraction=$($diff.changed_fraction), log_marker=$flyLog")
+        if ($log -notmatch 'selected Shelf\(id=\d+\)') {
+            throw "Tapping a category shelf group did not deliver the shelf hit through the dedicated onNativeShelfSelected contract (missing 'selected Shelf(id=...)' log marker)."
+        }
+        return ("category shelf tap flew into L2 view with changed_fraction=$($diff.changed_fraction), log_marker=$flyLog, shelf_contract=selected Shelf(id)")
     }

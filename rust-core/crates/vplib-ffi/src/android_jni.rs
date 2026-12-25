@@ -263,6 +263,9 @@ pub enum InputEvent {
     Drag { dx: f32, dy: f32, x: f32, y: f32 },
     Pinch { scale: f32, focus_x: f32, focus_y: f32 },
     Viewport { width: u32, height: u32 },
+    /// Compose overlays (L2 shelf, L3 reader) report interactions so the
+    /// shared wgpu render loop wakes from idle throttling and stays at 60fps.
+    Activity,
 }
 
 /// Forwards a raw scene hit from the render thread back to the hosting Kotlin
@@ -319,12 +322,15 @@ impl SceneEventSink {
                 ),
                 Err(err) => Err(err),
             },
-            HitTarget::Shelf(shelf_id) => env.call_method(
-                listener.as_obj(),
-                "onNativeBookSelected",
-                "(J)V",
-                &[JValue::Long(shelf_id as jlong)],
-            ),
+            HitTarget::Shelf(shelf_id) => {
+                log::info!("selected Shelf(id={shelf_id})");
+                env.call_method(
+                    listener.as_obj(),
+                    "onNativeShelfSelected",
+                    "(J)V",
+                    &[JValue::Long(shelf_id as jlong)],
+                )
+            }
         };
         if let Err(err) = result {
             log::warn!("failed to deliver scene hit to Kotlin: {err}");
@@ -508,6 +514,7 @@ impl AndroidRenderDelegate {
                     }
                 }
                 InputEvent::LongPress { .. } => {}
+                InputEvent::Activity => {}
             }
         }
         if had_input {
@@ -868,6 +875,18 @@ pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeOnPi
             focus_x,
             focus_y,
         });
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeOnUserActivity(
+    _env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) {
+    if let Some(bridge) = bridge_from_handle(handle) {
+        bridge.push_event(InputEvent::Activity);
     }
 }
 

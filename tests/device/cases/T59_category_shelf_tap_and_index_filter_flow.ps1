@@ -28,12 +28,25 @@
         if (-not $openWait.Matched) {
             throw ("Category index drawer did not open. Labels: " + (Get-UiLabelSummary -Hierarchy $openWait.Hierarchy))
         }
-        $row = Find-UiLabelNode -Hierarchy $openWait.Hierarchy -Pattern '\u5206\u7c7b\s*1(\D|$)'
-        if (-not $row) {
-            $row = Find-UiLabelNode -Hierarchy $openWait.Hierarchy -Pattern '\u533a\s*\u00b7\s*\u5206\u7c7b\s*1'
+        # Pick the first category row that currently has zero books so the
+        # empty-state assertion does not depend on previously imported fixtures.
+        $zeroCounts = @($openWait.Hierarchy.Nodes | Where-Object {
+            $_.Package -eq $script:PackageName -and
+            $_.Label -match '^0\s*\u672c$' -and
+            $_.Area -gt 0
+        })
+        $row = $null
+        foreach ($zero in $zeroCounts) {
+            $candidate = @($openWait.Hierarchy.Nodes | Where-Object {
+                $_.Package -eq $script:PackageName -and
+                $_.Label -match '\u5206\u7c7b\s*\d+' -and
+                $_.Area -gt 0 -and
+                [math]::Abs($_.Top - $zero.Top) -lt 140
+            } | Sort-Object -Property Area -Descending)
+            if ($candidate.Count -gt 0) { $row = $candidate[0]; break }
         }
         if (-not $row) {
-            throw ("Category index drawer exposes no first category row to select. Labels: " + (Get-UiLabelSummary -Hierarchy $openWait.Hierarchy))
+            throw ("Category index drawer exposes no empty category row to select. Labels: " + (Get-UiLabelSummary -Hierarchy $openWait.Hierarchy))
         }
         Invoke-UiNodeTap -Node $row | Out-Null
         $filterWait = Wait-UiMatch -TimeoutSec 3 -Name 't59-index-filtered' -Predicate {

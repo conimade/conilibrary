@@ -180,6 +180,10 @@ function Initialize-DeviceContext {
 
 function Start-AppFresh {
     Invoke-AdbShell "am force-stop $($script:PackageName)" | Out-Null
+    # Dismiss any lingering system picker/dialog window so the app launch is
+    # guaranteed to own the foreground even after a previous test failed.
+    Invoke-AdbShell 'am force-stop com.google.android.documentsui' | Out-Null
+    Invoke-AdbShell 'input keyevent 3' | Out-Null
     Start-Sleep -Milliseconds 300
     Invoke-Adb -Arguments @('logcat', '-c') | Out-Null
     Invoke-Adb -Arguments @('logcat', '-b', 'crash', '-c') | Out-Null
