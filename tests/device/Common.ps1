@@ -202,6 +202,6 @@ function Push-DeviceFile {
     )
     $res = Invoke-Adb -Arguments @('push', $LocalPath, $RemotePath)
     if ($res.ExitCode -ne 0) {
-        throw ("adb push failed for $RemotePath: " + ($res.Output -replace '\r?\n', ' | '))
+        throw ("adb push failed for ${RemotePath}: " + ($res.Output -replace '\r?\n', ' | '))
     }
 }

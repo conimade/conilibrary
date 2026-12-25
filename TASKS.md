@@ -448,3 +448,9 @@
   - **目标路径**：`rust-core/crates/vplib-renderer/src/{context.rs,loop_runner.rs}`、`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/`、`tests/device/Run-RealDeviceTests.ps1`
   - **实现要求**：为共享 wgpu 渲染线程增加可采样的帧率/帧时间遥测（例如每秒日志 `render fps`/`frame_time_ms` 或调试查询接口），覆盖 L1 交互、L2 滑动与 L3 翻页/卷曲；真机用例 `TET13/TET14/TET15` 通过读取 SurfaceView/渲染线程真实 present 时间戳或等价遥测计算并断言帧率达标，禁止用 Compose `gfxinfo` 帧数代替 3D 渲染帧。
   - **验收标准（DoD）**：真机 `TET13 l1_frame_rate`、`TET14 l2_frame_rate`、`TET15 l3_frame_rate` 均通过：实测帧率 ≥45fps（目标 60fps），日志/证据包含采样帧数与时长，无持续掉帧/ANR。
+
+- [x] **T62：阅读页中央 30% 点击菜单（字号调节、字体选择、从其他目录导入字体）**
+  - **前置依赖**：T53
+  - **目标路径**：`app/src/main/java/com/vplib/ui/reader/ReaderContentScreen.kt`、`app/src/main/java/com/vplib/data/parser/ReaderFontStore.kt`
+  - **实现要求**：阅读页中央 30% 区域命中后弹出阅读设置菜单（羊皮纸底部面板）；支持字号加减（13sp–28sp）并立即作用于正文；支持系统默认/宋体/黑体/楷体及导入字体切换；通过 SAF `OpenDocument` 从任意目录选择 `.ttf/.otf/.ttc`，校验字体魔数与大小上限后原子写入应用私有 `files/fonts/`（临时文件+fsync+rename），并持久化字号与字体选择；点击「完成」或遮罩可关闭菜单，翻页/滑动不受影响。
+  - **验收标准（DoD）**：真机 `TET207 reader_center_tap_settings_menu_flow` 通过：中央点击打开菜单、A+/A- 改变字号、选择宋体生效、从 DocumentsUI 导入字体成功并自动选中、关闭/遮罩/再次打开均正常且无崩溃。

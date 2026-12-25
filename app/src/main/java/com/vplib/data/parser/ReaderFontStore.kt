@@ -1,0 +1,165 @@
+package com.vplib.data.parser
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+
+/** One selectable reader font: built-in system family or an imported font file. */
+data class ReaderFontOption(
+    val id: String,
+    val label: String,
+    val file: File? = null,
+)
+
+/**
+ * Persists reader typography preferences and imported font files.
+ *
+ * Imported fonts are validated and written atomically
+ * (`<name>.tmp -> fsync -> rename`) into the app-private `files/fonts/`
+ * directory; no user file is modified in place.
+ */
+class ReaderFontStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val fontDir: File get() = File(appContext.filesDir, "fonts")
+
+    fun loadFontSizeSp(): Int =
+        prefs.getInt(KEY_FONT_SIZE, DEFAULT_FONT_SIZE_SP).coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
+
+    fun saveFontSizeSp(sizeSp: Int) {
+        prefs.edit().putInt(KEY_FONT_SIZE, sizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)).apply()
+    }
+
+    fun loadFontId(): String = prefs.getString(KEY_FONT_ID, BUILTIN_FONTS.first().id) ?: BUILTIN_FONTS.first().id
+
+    fun saveFontId(fontId: String) {
+        prefs.edit().putString(KEY_FONT_ID, fontId).apply()
+    }
+
+    /** Built-in fonts first, then imported fonts sorted by display label. */
+    fun listFonts(): List<ReaderFontOption> {
+        val imported = fontDir.listFiles()
+            ?.filter { it.isFile && isSupportedExtension(it.name) }
+            ?.sortedBy { it.name.lowercase() }
+            ?.map { file ->
+                ReaderFontOption(
+                    id = IMPORT_PREFIX + file.name,
+                    label = file.nameWithoutExtension.substringBeforeLast('_').ifBlank { file.nameWithoutExtension },
+                    file = file,
+                )
+            }
+            .orEmpty()
+        return BUILTIN_FONTS + imported
+    }
+
+    /**
+     * Copies a user-picked font URI into the private font directory.
+     * Validates extension and OpenType/TrueType magic before committing.
+     */
+    fun importFont(uri: Uri): Result<ReaderFontOption> = runCatching {
+        val displayName = queryDisplayName(uri) ?: "font_${System.currentTimeMillis()}.ttf"
+        val extension = displayName.substringAfterLast('.', "").lowercase()
+        if (extension !in SUPPORTED_EXTENSIONS) {
+            throw IllegalArgumentException("不支持的字体格式，请选择 .ttf / .otf / .ttc 文件")
+        }
+        val dir = fontDir
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw IllegalStateException("无法创建字体目录")
+        }
+        val temp = File(dir, ".import_${System.currentTimeMillis()}.tmp")
+        try {
+            var total = 0L
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(temp).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > MAX_FONT_BYTES) {
+                            throw IllegalArgumentException("字体文件过大（上限 32MB）")
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                    output.flush()
+                    output.fd.sync()
+                }
+            } ?: throw IllegalStateException("无法读取所选字体文件")
+            if (total < 12L) {
+                throw IllegalArgumentException("字体文件无效或为空")
+            }
+            validateFontMagic(temp)
+            val base = displayName.substringBeforeLast('.').ifBlank { "font" }
+                .replace(Regex("[^A-Za-z0-9_-]+"), "_")
+                .trim('_')
+                .take(40)
+                .ifBlank { "font" }
+            val digest = MessageDigest.getInstance("SHA-256").digest(temp.readBytes())
+            val hash = digest.take(4).joinToString("") { "%02x".format(it) }
+            val target = File(dir, "${base}_$hash.$extension")
+            if (target.exists()) {
+                temp.delete()
+            } else if (!temp.renameTo(target)) {
+                throw IllegalStateException("无法保存字体文件")
+            }
+            val label = displayName.substringBeforeLast('.').ifBlank { "导入字体" }
+            ReaderFontOption(id = IMPORT_PREFIX + target.name, label = label, file = target)
+        } catch (error: Throwable) {
+            temp.delete()
+            throw error
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
+        return appContext.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (index >= 0) cursor.getString(index) else null
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun validateFontMagic(file: File) {
+        val header = ByteArray(4)
+        file.inputStream().use { input ->
+            if (input.read(header) < 4) {
+                throw IllegalArgumentException("字体文件无效")
+            }
+        }
+        val magic = header.joinToString("") { "%02x".format(it) }
+        val isSfnt = magic == "00010000" || magic == "4f54544f" || magic == "74746366" ||
+            magic == "74727565" || magic == "74797031"
+        if (!isSfnt) {
+            throw IllegalArgumentException("文件不是有效的 TrueType/OpenType 字体")
+        }
+    }
+
+    companion object {
+        const val PREFS_NAME = "reader_prefs"
+        const val KEY_FONT_SIZE = "font_size_sp"
+        const val KEY_FONT_ID = "font_id"
+        const val DEFAULT_FONT_SIZE_SP = 17
+        const val MIN_FONT_SIZE_SP = 13
+        const val MAX_FONT_SIZE_SP = 28
+        const val FONT_SIZE_STEP = 1
+        const val IMPORT_PREFIX = "file:"
+        private const val MAX_FONT_BYTES = 32L * 1024L * 1024L
+        private val SUPPORTED_EXTENSIONS = setOf("ttf", "otf", "ttc")
+
+        val BUILTIN_FONTS: List<ReaderFontOption> = listOf(
+            ReaderFontOption("system:default", "系统默认"),
+            ReaderFontOption("system:serif", "宋体"),
+            ReaderFontOption("system:sans", "黑体"),
+            ReaderFontOption("system:cursive", "楷体"),
+        )
+
+        private fun isSupportedExtension(name: String): Boolean =
+            name.substringAfterLast('.', "").lowercase() in SUPPORTED_EXTENSIONS
+    }
+}
