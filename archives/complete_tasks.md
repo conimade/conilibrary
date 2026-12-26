@@ -1,0 +1,450 @@
+# 已完成任务归档（Complete Tasks Archive）
+
+> 本文件归档 `TASKS.md` 中已完成（`[x]`）的任务，任务定义保持原样，便于追溯历史。新任务请写入 `TASKS.md`。
+
+---
+
+# 虚拟3D个人图书馆 App（V1.1）— AI Agent 超细粒度开发任务清单（T01–T35）
+
+> **Agent 全局执行协议（必读）**
+> 1. **最高宪章**：开始任何操作前必须遵守根目录 `AGENTS.md` 中的《用户数据绝对安全规范》与《变更前强制确认机制》。
+> 2. **原子化节奏**：每次仅领取并完成 **1 个 `[ ]` 任务**。单次变更严格限制在该任务指定的目标路径内，严禁顺手重构无关文件。
+> 3. **验证门禁**：编码完成后必须执行对应的检验命令（Rust 侧 `cargo check/test` 或 Android 侧 `./gradlew testDebugUnitTest`），全部通过后再将该任务勾选为 `[x]`。
+
+---
+
+## 阶段一：工程脚手架与数据安全基座（M1-Part1）
+
+- [x] **T01：初始化 Android Jetpack Compose 宿主工程结构**
+  - **目标路径**：`app/build.gradle.kts`、`app/src/main/AndroidManifest.xml`、`app/src/main/java/com/vplib/MainActivity.kt`
+  - **实现要求**：配置 `minSdk = 26`、`targetSdk = 35`、Jetpack Compose BOM、Room 与 Coroutines 依赖；声明网络、局域网组播（`CHANGE_WIFI_MULTICAST_STATE`）与相机扫码权限；搭建空壳 `MainActivity`。
+  - **验收标准（DoD）**：执行 `./gradlew assembleDebug` 编译通过（Exit Code 0）。
+
+- [x] **T02：初始化 Rust Cargo Workspace 与 5 个核心子 Crate**
+  - **目标路径**：`rust-core/Cargo.toml`、`rust-core/crates/{vplib-renderer,vplib-scene,vplib-reader,vplib-sync,vplib-ffi}/Cargo.toml`
+  - **实现要求**：建立 Workspace 统一依赖管理（`wgpu`、`glyphon`、`cosmic-text`、`zip`、`roxmltree`、`html5ever`、`lightningcss`、`glam`、`fontdue`、`mdns-sd`、`quinn`、`rustls`、`rcgen`、`blake3`、`serde`、`rmp-serde`、`uniffi`、`jni`、`ndk`）；配置 Release Profile（`lto = "fat"`、`codegen-units = 1`、`strip = true`、`panic = "abort"`）。
+  - **验收标准（DoD）**：在 `rust-core/` 下执行 `cargo check --workspace` 零错误通过。
+
+- [x] **T03：编写跨平台交叉编译脚本（cargo-ndk）**
+  - **前置依赖**：T01, T02
+  - **目标路径**：`scripts/build-rust.sh`、`scripts/build-rust.ps1`
+  - **实现要求**：使用 `cargo-ndk` 编译 `arm64-v8a` 目标（项目现阶段仅支持 ARMv8 / arm64-v8a，不再构建 `armeabi-v7a`），自动将生成的 `librust_core.so` 复制到 `app/src/main/jniLibs/` 对应架构目录，并检查 `.so` 体积是否超出 1000MB 预警阈值。
+  - **验收标准（DoD）**：执行脚本后在 `jniLibs/arm64-v8a/` 下成功产出 `librust_core.so`。
+
+- [x] **T04：实现防损坏原子文件写入工具（Rust & Kotlin 双端）**
+  - **前置依赖**：T01, T02
+  - **目标路径**：`rust-core/crates/vplib-sync/src/atomic_fs.rs`、`app/src/main/java/com/vplib/util/AtomicFileWriter.kt`
+  - **实现要求**：严格按照 `AGENTS.md` 实现原子写入：`写入 .tmp 临时文件 -> 校验数据长度/哈希 -> 刷盘 (fsync / FileDescriptor.sync) -> 保留 .bak 备份 -> 原子重命名覆盖原文件 (rename)`。
+  - **验收标准（DoD）**：使用 `TempDir` 编写单元测试，模拟写入中途抛出异常，验证原文件与 `.bak` 完好无损且未出现半截文件。
+
+---
+
+## 阶段二：跨语言桥接与 3D 渲染底座（M1-Part2）
+
+- [x] **T05：定义 UniFFI 跨语言接口契约（`.udl`）与 DTO 映射**
+  - **前置依赖**：T02
+  - **目标路径**：`rust-core/crates/vplib-ffi/src/vplib.udl`、`rust-core/crates/vplib-ffi/src/dto.rs`
+  - **实现要求**：定义核心跨语言结构体（`CategoryDto`、`ShelfDto`、`BookSpineDto`、`ReaderThemeDto`、`TextSelectionDto`、`DiscoveredDeviceDto`、`SyncPolicy`、`SyncConflictDto`）、主动调用接口与 `LibraryEventCallback` 异步回调接口（含 `on_text_selected` 划词菜单回调），生成 Kotlin 绑定代码。
+  - **验收标准（DoD）**：Kotlin 侧成功导入生成的 `uniffi.vplib.*` 包并调用空实现接口返回测试对象。
+
+- [x] **T06：实现 JNI `ANativeWindow` 生命周期安全管理器**
+  - **前置依赖**：T02, T03
+  - **目标路径**：`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/LibrarySurfaceView.kt`
+  - **实现要求**：封装 Compose `AndroidView` 托管 `SurfaceView`；在 `surfaceDestroyed` 时通过 `Mutex` + `Condvar` 同步阻塞等待渲染线程释放 `wgpu::Surface` 后再返回；转发单指拖拽、双指缩放、长按与点击坐标至 Rust。
+  - **验收标准（DoD）**：真机/模拟器连续锁屏、切后台、旋转屏幕 15 次无 `VK_ERROR_SURFACE_LOST_KHR` 或死锁。
+
+- [x] **T07：初始化 `wgpu` 设备上下文与主渲染循环（RenderLoop）**
+  - **前置依赖**：T06
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/context.rs`、`rust-core/crates/vplib-renderer/src/loop_runner.rs`
+  - **实现要求**：初始化 `wgpu::Instance`（优先 Vulkan 后端，自动降级 GLES 3.2）、`Device`、`Queue` 与带深度缓冲的 `SwapChain`；实现独立后台渲染线程与优雅退出通道，支持 3D 馆区模式与 L3 阅读模式的管线切换。
+  - **验收标准（DoD）**：`LibrarySurfaceView` 成功渲染图书馆暖木底色清屏帧，Logcat 打印实际启用的 GPU 后端名称。
+
+---
+
+## 阶段三：3D 图书馆空间拓扑与相机交互（M2-Part1）
+
+- [x] **T08：构建 L1 图书馆全局俯视空间拓扑与 AABB 碰撞体**
+  - **前置依赖**：T05
+  - **目标路径**：`rust-core/crates/vplib-scene/src/topology.rs`、`rust-core/crates/vplib-scene/src/aabb.rs`
+  - **实现要求**：生成 L1 空间布局坐标：中央「常用书架」环形区、外围 21 分类书架群（按 A~E 五大色区排布）、底部「入口 & 服务台」、右侧「阅读区」；为每个书架组与地标构建三维 `AABB` 包围盒。
+  - **验收标准（DoD）**：单元测试验证 21 个分类均分配到合法不重叠的书架组坐标，AABB 射线求交算法精确命中目标。
+
+- [x] **T09：实现 L1 俯视相机控制器（缩放、惯性平移、视角重置）**
+  - **前置依赖**：T08
+  - **目标路径**：`rust-core/crates/vplib-scene/src/l1_camera.rs`
+  - **实现要求**：实现固定倾角俯视投影矩阵计算；支持单指阻尼惯性平移、双指捏合缩放（限制最小/最大视距边界）及一键复位指北视角。
+  - **验收标准（DoD）**：单元测试验证连续边界外拖拽与极端缩放操作时，相机视点始终被钳制在合法馆区范围内。
+
+- [x] **T10：实现 L1 俯视图低多边形馆体与书架方阵渲染**
+  - **前置依赖**：T07, T08, T09
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/l1_pass.rs`、`rust-core/crates/vplib-renderer/shaders/l1_overview.wgsl`
+  - **实现要求**：编写 L1 俯视着色器，渲染木地板网格、五大分区色系书架顶面、中央「常用书架」圆形台、底部「服务台」及点击高亮描边效果。
+  - **验收标准（DoD）**：在 Android 设备上清晰渲染出完整 L1 俯视图书馆全景，点击任意书架组或服务台有高亮视觉反馈。
+
+- [x] **T11：实现 L1 ↔ L2 ↔ L3 统一空间转场状态机**
+  - **前置依赖**：T09, T10
+  - **目标路径**：`rust-core/crates/vplib-scene/src/transition.rs`
+  - **实现要求**：实现统一场景状态机 `OverviewL1 -> FlyingToShelf -> ShelfViewL2 -> BookPulledOut -> OpeningBook -> ReadingL3`；支持点击书架组飞入 L2，以及选中书脊后旋转展开书页平滑进入 L3 阅读模式，退出时反向收起回 L2。
+  - **验收标准（DoD）**：单元测试验证全链路状态流转合法性，插值时间 `t=1.0` 时相机位置与目标对齐误差 `< 0.001`。
+
+---
+
+## 阶段四：L2 书架、GPU Instancing 书脊与动态文字图集（M2-Part2）
+
+- [x] **T12：构建 L2 木质书架网格与书脊几何体生成器**
+  - **前置依赖**：T07
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/mesh.rs`
+  - **实现要求**：程序化生成暖木色书架框架（5列×6层隔板与背板）及带微倒角边缘的单位书脊立方体 Mesh（含法线与 UV 坐标）。
+  - **验收标准（DoD）**：单元测试验证生成网格的顶点法线归一化且无退化三角形。
+
+- [x] **T13：实现书脊 GPU Instancing 批量渲染管线**
+  - **前置依赖**：T11, T12
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/instancing.rs`、`rust-core/crates/vplib-renderer/shaders/book_spine.wgsl`
+  - **实现要求**：定义每实例数据结构 `SpineInstanceRaw`（世界矩阵、宽/高/厚缩放、21分类颜色 RGBA、图集 UV 偏移、状态位掩码：在读红金丝带/已读微光/搜索高亮闪烁）；实现视锥剔除与单次 `draw_indexed` 批量绘制。
+  - **验收标准（DoD）**：注入 5,000 册模拟书籍数据，渲染帧 DrawCall 数量 `< 15`，中端设备帧率稳定 `≥ 50fps`。
+
+- [x] **T14：实现动态中文书脊纹理图集（Dynamic Spine Atlas）与 LRU 缓存**
+  - **前置依赖**：T13
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/atlas.rs`
+  - **实现要求**：集成 `fontdue` 加载系统/轻量中文字体，在 Rust 后台线程池按需光栅化当前可见 2~3 组书架的书名与作者；使用货架装箱算法写入 `2048×2048` 纹理图集，结合 LRU 队列淘汰不可见书架区块。
+  - **验收标准（DoD）**：单元测试模拟连续切换 30 组不同中文书架，图集内存零泄漏且无文字错乱/越界。
+
+- [x] **T15：实现 L2 书架左右滑动、O(1) 书脊拾取与抽书动画**
+  - **前置依赖**：T13, T14
+  - **目标路径**：`rust-core/crates/vplib-scene/src/l2_shelf.rs`
+  - **实现要求**：支持 L2 视图下水平滑动切换同区相邻书架；实现基于书脊累积宽度的 O(1) 二分查找拾取；命中书脊后执行 250ms 抽出 40% 书身 + 微仰角动画，并回调 `on_book_selected(book_id)`。
+  - **验收标准（DoD）**：单元测试验证混排不同厚度书脊（18mm~55mm）时的点击拾取准确率 100%。
+
+---
+
+## 阶段五：本地书库管理、21 大分类与服务台检索（M3）
+
+- [x] **T16：构建 Room 数据库 Schema、Dao 与无损迁移基座**
+  - **前置依赖**：T01, T04
+  - **目标路径**：`app/src/main/java/com/vplib/data/db/{AppDatabase.kt,Entities.kt,Daos.kt,Migrations.kt}`
+  - **实现要求**：建表 `books`（含 `progress`, `chapter_index`, `char_offset`）、`bookmarks`、`notes`（含 `chapter_index`, `start_char_offset`, `end_char_offset`, `style_type`）、`devices`、`sync_log`；严格禁用 `fallbackToDestructiveMigration()`；所有删除操作强制走 `is_deleted = 1` 软删除与 `tombstone` 日志。
+  - **验收标准（DoD）**：使用内存数据库编写单元测试，验证增删改操作均同步生成正确的 `MessagePack` 增量日志。
+
+- [x] **T17：实现 21 大图书分类自动归类规则引擎**
+  - **前置依赖**：T16
+  - **目标路径**：`app/src/main/java/com/vplib/data/parser/CategoryClassifier.kt`、`app/src/main/assets/category_rules.json`
+  - **实现要求**：内置全部 21 个标准分类及 A~E 分区色值映射；编写基于书名/作者/出版社/简介关键词权重与中图法前缀的自动分类器，未知书籍默认归入「文学与小说」或「生活与休闲」并支持手动调整。
+  - **验收标准（DoD）**：单元测试提供 21 组典型书目样例，21 个分类命中准确率 100%。
+
+- [x] **T18：实现电子书批量导入（SAF）、元数据解析与 BLAKE3 去重**
+  - **前置依赖**：T16, T17
+  - **目标路径**：`app/src/main/java/com/vplib/data/parser/{BookImporter.kt,EpubMetaParser.kt,PdfMetaParser.kt,TxtMetaParser.kt}`
+  - **实现要求**：支持 Android SAF 选单文件/多文件/文件夹递归扫描；流式计算 `BLAKE3` 哈希去重；提取书名、作者、封面缩略图（原子写入本地封面目录）、页数，并映射书脊视觉厚度（18~55mm）与空余书架槽位。
+  - **验收标准（DoD）**：后台协程导入 50 本混合格式电子书无主线程卡顿，重复导入同一文件自动跳过。
+
+- [x] **T19：开发「服务台」全局检索与「图书分类索引」Compose UI**
+  - **前置依赖**：T05, T11, T18
+  - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/{LibraryScreen.kt,ServiceDeskDialog.kt,CategoryIndexSheet.kt}`
+  - **实现要求**：响应 Rust `on_landmark_clicked` 回调：点击「服务台」弹出搜索浮层（支持按书名/作者/ISBN/笔记检索），点击搜索结果触发 `navigate_to_shelf` 飞入定位；实现右下角「图书分类索引」卡片与 21 类藏书统计抽屉；同步维护中央「常用书架」列表。
+  - **验收标准（DoD）**：Compose UI 测试验证搜索框输入防抖、分类筛选及与 Rust 导航回调的完整交互。
+
+- [x] **T20：开发 3D 抽书后的「书籍详情与分类调整」底部浮层**
+  - **前置依赖**：T15, T18, T19
+  - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/BookDetailBottomSheet.kt`
+  - **实现要求**：响应 Rust `on_book_selected(book_id)` 回调弹出详情卡片，展示封面、书名、作者、当前阅读进度、所在 21 分类标签；提供「开始阅读」按钮（触发 `open_book_in_reader` 进入 L3）、开关「置顶到常用书架」及「更改分类」。
+  - **验收标准（DoD）**：更改书籍分类后，3D 书架对应旧槽位清空、新分类书架立即出现对应色系书脊。
+
+---
+
+## 阶段六：微信读书/多看级 Rust + wgpu 自研阅读内核（M4 · `vplib-reader`）
+
+- [x] **T21：实现 EPUB 容器解包与语义清洗管线（Semantic Sanitizer）**
+  - **前置依赖**：T02, T05
+  - **目标路径**：`rust-core/crates/vplib-reader/src/{epub_loader.rs,sanitizer.rs,txt_loader.rs}`
+  - **实现要求**：
+    1. 使用 `zip` + `roxmltree` 解析 EPUB `container.xml`、`content.opf` 与 `toc.ncx` 目录树；同时支持 TXT 自动编码识别（UTF-8/GBK）与正则章节切分。
+    2. 使用 `html5ever` + `lightningcss` 将章节 XHTML 清洗为轻量语义块树 `Vec<SemanticBlock>`（仅保留标题、正文段落、引用、代码块、插图、分割线及粗体/斜体/首行缩进白名单样式），剥离原书硬编码背景与文字颜色以便主题接管。
+  - **验收标准（DoD）**：单元测试解析含复杂内联样式的 EPUB3 样书，输出干净的语义块树且全局字符偏移量（`char_offset`）连续单调递增。
+
+- [x] **T22：实现中文专业排版引擎（避头尾法则）与异步双队列分页器**
+  - **前置依赖**：T21
+  - **目标路径**：`rust-core/crates/vplib-reader/src/{layout.rs,cjk_rules.rs,paginator.rs}`
+  - **实现要求**：
+    1. 集成 `cosmic-text` 优先加载系统字体（`/system/fonts/`），实现中英文混排自动 1/4 空格呼吸感、行首/行尾中文避头尾法则及连续全角标点挤压对齐。
+    2. 实现后台双队列分页器：打开书籍时高优队列优先计算当前章及前后各 1 章（`< 30ms`），低优线程池静默计算全书页数；字号/行距变更时锚定当前段落 `char_offset` 重新定位，确保阅读位置零漂移。
+  - **验收标准（DoD）**：加载 10MB 长篇小说首屏分页耗时 `< 50ms`；单元测试验证行首绝不出现禁则标点，连续切换字号后当前页首字偏移量一致。
+
+- [x] **T23：实现 `glyphon` 文本渲染管线与 `page_curl.wgsl` 物理级 3D 仿真翻页**
+  - **前置依赖**：T07, T11, T22
+  - **目标路径**：`rust-core/crates/vplib-reader/src/{render_pass.rs,pdf_bridge.rs}`、`rust-core/crates/vplib-reader/shaders/page_curl.wgsl`
+  - **实现要求**：
+    1. 集成 `glyphon` 渲染纸张纹理背景（羊皮纸/护眼绿/纯黑夜间）、荧光笔高亮矩形、划线波浪线、插图及页眉页脚状态栏；同时支持通过 JNI 接收 Android 原生 `PdfRenderer` 光栅化单页纹理。
+    2. 编写 `page_curl.wgsl` 离屏双纹理（`TexCurrent` / `TexNext`）圆柱体卷曲映射与动态投影着色器，支持仿真 3D 卷曲翻页、平滑覆盖与上下滚动三种模式。
+  - **验收标准（DoD）**：真机拖动仿真翻页帧率稳定 `≥ 60fps`，支持羊皮纸与纯黑夜间主题无缝切换。
+
+- [x] **T24：实现长按划词状态机、水滴光标与跨字号笔记持久化**
+  - **前置依赖**：T22, T23
+  - **目标路径**：`rust-core/crates/vplib-reader/src/selection.rs`、`app/src/main/java/com/vplib/ui/reader/ReaderOverlayUi.kt`
+  - **实现要求**：
+    1. 在 Rust 侧构建每页行级 `GlyphHitBox` 空间索引，实现触控状态机：`Idle -> LongPressWordSelected -> DraggingHandle -> MenuActive`，渲染选中高亮底色与左右水滴拖动手柄。
+    2. 选中后通过 UniFFI `on_text_selected` 回调 Kotlin Compose 弹出悬浮工具条（复制 / 荧光划线 / 波浪线 / 写想法 / 查词），并将 `(chapter_index, start_char_offset, end_char_offset)` 存入 Room `notes` 表。
+  - **验收标准（DoD）**：划线并添加批注后，调整字号重新分页，原划线与波浪线仍 100% 精准覆盖在对应文字下方。
+
+- [x] **T25：打通退出 L3 阅读 -> Room 增量日志 -> 3D 书脊丝带实时刷新闭环**
+  - **前置依赖**：T16, T20, T24
+  - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/LibraryViewModel.kt`
+  - **实现要求**：退出 L3 阅读模式时（收起书页动画返回 L2 书架），事务写入最新 `progress`、`chapter_index`、`char_offset`、`status`（`READING`/`FINISHED`）及 `sync_log`；调用 `apply_incremental_sync` 刷新目标书脊红/金书签丝带，并将该书置顶至中央「常用书架」。
+  - **验收标准（DoD）**：端到端验证“L2 抽书 -> 同 Surface 展开进入 L3 翻页划线 -> 收起返回 L2 书架丝带立即出现且常用书架更新”。
+
+---
+
+## 阶段七：多设备服务发现与局域网同步（M5）
+
+- [x] **T26：实现 mDNS/DNS-SD 局域网服务注册与自动发现**
+  - **前置依赖**：T02, T05
+  - **目标路径**：`rust-core/crates/vplib-sync/src/discovery.rs`、`app/src/main/java/com/vplib/sync/MulticastLockManager.kt`
+  - **实现要求**：在 Rust 侧使用 `mdns-sd` 注册并监听 `_vplib._tcp.local.` 服务（TXT 携带 `deviceId`、`deviceName`、`deviceType`、`port`、`certFp`）；Android 宿主侧在进入同步页或开启后台发现时安全申请/释放 `WifiManager.MulticastLock`。
+  - **验收标准（DoD）**：同一局域网内两台设备启动后 3 秒内互相发现并返回在线设备列表。
+
+- [x] **T27：实现 UDP 广播兜底发现与扫码/手动 IP 直连解析**
+  - **前置依赖**：T26
+  - **目标路径**：`rust-core/crates/vplib-sync/src/udp_fallback.rs`
+  - **实现要求**：在端口 `47890` 实现轻量 UDP 局域网广播心跳探测（应对部分路由器屏蔽 mDNS 组播的情况），并支持解析包含 `IP:Port + certFp + pairCode` 的二维码配对字符串。
+  - **验收标准（DoD）**：模拟禁用了 mDNS 的局域网环境，通过 UDP 广播或二维码载荷在 2 秒内成功建立对端节点信息。
+
+- [x] **T28：实现自签名证书生成、6 位配对码鉴权与 TLS 证书固定（Pinning）**
+  - **前置依赖**：T04, T26
+  - **目标路径**：`rust-core/crates/vplib-sync/src/security.rs`
+  - **实现要求**：首次启动使用 `rcgen` 生成 ECDSA P-256 自签名证书，通过 `atomic_fs` 安全持久化至应用私有密钥目录；实现首次配对 6 位动态验证码握手协议，配对成功后将对端 `cert_fp` 写入 `devices` 表（`trusted = 1`），拒绝所有未信任连接。
+  - **验收标准（DoD）**：单元测试验证伪造证书或错误配对码的连接请求被 TLS 握手层直接拒绝。
+
+- [x] **T29：实现 QUIC 多路复用连接与 MessagePack 增量日志传输（Stream 0）**
+  - **前置依赖**：T28
+  - **目标路径**：`rust-core/crates/vplib-sync/src/quic_control.rs`
+  - **实现要求**：基于 `quinn` 建立 QUIC 服务端与客户端；在最高优先级的 **Stream 0** 上实现双向控制协议：握手交换设备版本向量（Version Vector）-> 拉取增量 `sync_log` -> 传输 `MessagePack` 编码的元数据、阅读进度（`char_offset`）与划线笔记变更。
+  - **验收标准（DoD）**：集成测试验证双节点连接后 1 秒内完成 500 条增量日志的序列化双向同步。
+
+- [x] **T30：实现电子书文件 2MB 分块传输、BLAKE3 校验与断点续传（Stream 1..N）**
+  - **前置依赖**：T04, T29
+  - **目标路径**：`rust-core/crates/vplib-sync/src/file_transfer.rs`
+  - **实现要求**：在低优先级并发数据流 **Stream 1..N** 上按 2MB 切片传输电子书原文件；每块携带块序号与 `BLAKE3` 校验和，接收端写入 `.part.tmp` 临时文件并记录已确认偏移量，断网重连后从断点续传，全量校验通过后原子重命名入库。
+  - **验收标准（DoD）**：模拟传输 60MB PDF 在 50% 处强制断开网络，恢复后从 50% 继续传输且最终文件哈希完全一致。
+
+- [x] **T31：实现增量冲突合并引擎（零丢失策略）**
+  - **前置依赖**：T16, T29, T30
+  - **目标路径**：`rust-core/crates/vplib-sync/src/merge_engine.rs`
+  - **实现要求**：实现确定性冲突合并：`notes` 与 `bookmarks` 按 UUID 取并集（尊重 `tombstone` 删除标记）；阅读进度按配置取 `max(progress)` / 最新 `last_read_time` 或生成 `SyncConflictDto` 交由用户裁决；同书名不同 `content_hash` 自动重命名保留双副本。
+  - **验收标准（DoD）**：单元测试覆盖“双端离线修改同一本书进度 + 新增不同划线 + 删除旧书签”复合冲突场景，零数据丢失。
+
+- [x] **T32：开发「附近设备与多端同步」Compose UI 面板及 3D 局部刷新**
+  - **前置依赖**：T27, T31
+  - **目标路径**：`app/src/main/java/com/vplib/ui/sync/{SyncPanelSheet.kt,PairingDialog.kt,ConflictResolveDialog.kt}`
+  - **实现要求**：开发顶部设备角标与同步抽屉，展示附近在线设备、配对码输入/扫码、同步策略切换（全量同步 / 仅元数据与进度 / 手动选书）、实时传输进度条及冲突裁决弹窗；同步完成后调用 `apply_incremental_sync` 局部刷新受影响的 3D 书架。
+  - **验收标准（DoD）**：两台设备实测同步一本新书、阅读进度与划线笔记，接收端无需重启即可在 3D 书架看到新增书脊且打开阅读器看到同步划线。
+
+---
+
+## 阶段八：画质分级、节能与发布压测（M6）
+
+- [x] **T33：实现三档画质自适应与静止按需降频节能策略**
+  - **前置依赖**：T13, T14, T23
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/quality.rs`
+  - **实现要求**：实现「极致档（1.0x 分辨率 / 4x MSAA）」、「均衡档（1.0x / 2x MSAA）」、「省电兼容档（0.75x / 关闭 MSAA / 1024 图集）」动态切换；当相机静止或阅读页无翻页拖拽动画时，渲染循环自动降频至 10fps 以降低待机发热与耗电。
+  - **验收标准（DoD）**：切换画质档位实时生效无黑屏，静止阅读状态下 GPU 占用率显著下降。
+
+- [x] **T34：编写 5,000 册大书库与百万字长篇阅读性能压测脚本**
+  - **前置依赖**：T32, T33
+  - **目标路径**：`scripts/release-check.sh`、`rust-core/crates/vplib-scene/benches/library_bench.rs`
+  - **实现要求**：编写压测用例注入 5,000 册模拟书籍数据与 10MB 级长篇小说，验证冷启动进入 L1 场景耗时 `≤ 2.5s`、开书首屏分页 `≤ 150ms`、Release `.so` 体积 `≤ 1000MB` 及全套 Room Migration 无损测试通过。
+  - **验收标准（DoD）**：运行 `scripts/release-check.sh` 全部检查项输出 `[PASS]`，生成签名可安装的 Release APK。
+
+
+
+---
+
+## 阶段九：Windows 桌面端应用（`vplib-desktop` · 3:2 双页比例与全屏扩展）
+
+> **本阶段必读基准文档**：执行 T35–T44 前，Agent 必须先完整阅读 **`docs/WINDOWS_DESKTOP_SPEC.md`** 与 **`docs/PRD_V1.1.md`**，严格遵守 `AGENTS.md` 数据安全规范（严禁引入 Electron / WebView；严格执行原子写入与无损 SQLite 迁移）。
+
+- [x] **T35：初始化 `vplib-desktop` Crate、`1360 × 910` 默认窗口与 `F11` 全屏状态机**
+  - **前置依赖**：T02, T04
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、3 节）
+  - **目标路径**：`rust-core/Cargo.toml`、`rust-core/crates/vplib-desktop/{Cargo.toml,src/main.rs,src/window_state.rs}`
+  - **实现要求**：
+    1. 在 Workspace 中新增二进制 crate `vplib-desktop`，集成 `winit`、`egui`、`egui-wgpu`、`egui-winit`、`rusqlite`、`rfd`、`fontdb` 与 `windows`（WinRT）。
+    2. 创建主窗口，默认逻辑尺寸严格设为 **`1360 × 910`（3:2 比例，对齐 Surface Duo 展开比例）**，最小尺寸限制 `960 × 640`，启动自动居中。
+    3. 实现 `F11` 与右上角全屏按钮切换无边框沉浸全屏（`Fullscreen::Borderless`），退出前通过 `atomic_fs` 将窗口位置、尺寸及全屏状态原子写入 `%APPDATA%\ConiLibrary\window_state.json`。
+  - **验收标准（DoD）**：在 `rust-core/` 下执行 `cargo check -p vplib-desktop` 零错误通过，启动窗口默认逻辑尺寸与比例校验通过。
+
+- [x] **T36：初始化 Windows `wgpu`（DX12/Vulkan）上下文与 `egui` 悬浮交互层**
+  - **前置依赖**：T07, T35
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、7 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/{gpu_host.rs,ui_overlay.rs}`
+  - **实现要求**：
+    1. 基于 `winit` 窗口句柄初始化共享 `wgpu` 上下文（优先请求 `Backends::DX12`，自动降级 `VULKAN` / `GL`），处理高 DPI `ScaleFactorChanged` 与 `Resized` 交换链重建。
+    2. 挂载 `egui-wgpu` 作为顶层透明 RenderPass，实现全局快捷键路由（`F11` 全屏、`Ctrl+F` 搜索、`Esc` 逐级返回）与顶部窗口控制栏（全屏切换、附近设备状态角标、导入按钮）。
+  - **验收标准（DoD）**：窗口内成功渲染 3D 图书馆暖木底色与清晰无锯齿的高 DPI 悬浮工具条，连续拖拽缩放窗口 20 次无 SwapChain 崩溃。
+
+- [x] **T37：适配桌面端鼠标滚轮缩放、键鼠平移与键盘快捷键导航**
+  - **前置依赖**：T09, T15, T36
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 5 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/input_mapper.rs`
+  - **实现要求**：
+    1. 将桌面键鼠与触控板事件映射至 `vplib-scene` 状态机：L1 俯视图下支持鼠标滚轮以指针为中心平滑缩放、左键拖拽/方向键平移；L2 书架下支持 `A`/`D` 或左右方向键切换相邻书架、鼠标悬停书脊微高亮、左键点击触发抽书动画。
+    2. 实现 `Esc` 键分级返回逻辑：`关闭悬浮弹窗 -> 退出 L3 阅读回 L2 -> 退出 L2 回 L1 -> 退出全屏`。
+  - **验收标准（DoD）**：单元测试覆盖全部快捷键与 `Esc` 分级返回状态流转路径，验证行为与规范表 100% 一致。
+
+- [x] **T38：构建桌面端 `rusqlite` 数据库与跨端一致无损迁移基座**
+  - **前置依赖**：T04, T16, T35
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 6 节）、`AGENTS.md`（第 1 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/db/{mod.rs,schema.rs,migrations.rs,sync_dao.rs}`
+  - **实现要求**：
+    1. 在 `%LOCALAPPDATA%\ConiLibrary\library.db` 初始化 SQLite 数据库（启用 WAL 模式），建表语句（`books`、`bookmarks`、`notes`、`devices`、`sync_log`）的列名、类型、Unix 毫秒时间戳及 `MessagePack` 载荷格式必须与 Android Room 100% 同构。
+    2. 严格禁止 `DROP TABLE` 或直接覆盖；实现基于 `PRAGMA user_version` 的增量无损迁移脚本，所有删除操作强制走 `is_deleted = 1` 软删除与 `tombstone` 日志。
+  - **验收标准（DoD）**：使用 `TempDir` 编写数据库迁移与 `sync_log` 序列化兼容性测试，验证生成的 `MessagePack` 载荷可被 `vplib-sync` 无损反序列化。
+
+- [x] **T39：实现桌面文件选择对话框（`rfd`）、拖拽导书与 21 大分类归类**
+  - **前置依赖**：T17, T18, T38
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、5 节）、`docs/PRD_V1.1.md`（第 3.2、4.2 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/importer/{mod.rs,classifier.rs}`
+  - **实现要求**：
+    1. 复用 `app/src/main/assets/category_rules.json` 规则词典（嵌入或共享资产），在 Rust 侧实现 21 大图书分类自动映射引擎及 BLAKE3 哈希去重。
+    2. 支持通过 `rfd` 唤起 Windows 原生文件/文件夹选择对话框，以及监听 `winit` 的 `WindowEvent::DroppedFile` 实现从资源管理器直接拖入单本、多本或整个文件夹批量上架。
+  - **验收标准（DoD）**：单元测试覆盖全部 21 个分类关键词命中率 100%；后台线程批量导入 50 本电子书不阻塞主渲染循环。
+
+- [x] **T40：开发桌面端「服务台检索」、「21 分类索引侧栏」与「书籍详情浮层」**
+  - **前置依赖**：T37, T39
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2、5 节）、`docs/PRD_V1.1.md`（第 4.4 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/ui/{service_desk.rs,category_panel.rs,book_detail.rs}`
+  - **实现要求**：
+    1. 使用 `egui` 实现桌面版「服务台」全局搜索浮层（支持点击 L1 服务台地标或按 `Ctrl+F` 唤起，按书名/作者/ISBN/笔记实时过滤，点击结果触发镜头飞入定位并高亮书脊）。
+    2. 实现右下角「图书分类索引」图例与可折叠 21 分类统计侧栏、中央「常用书架」快捷列表，以及 L2 抽书后的「书籍详情与修改分类」浮层。
+  - **验收标准（DoD）**：完成从“点击服务台 / `Ctrl+F` 搜索 -> 镜头飞入 L2 书架 -> 抽书弹出详情 -> 点击开始阅读进入 L3”的全链路交互验证。
+
+- [x] **T41：实现宽屏双页对开阅读排版（Dual-Page Spread）与中缝书脊渲染**
+  - **前置依赖**：T22, T23, T36
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 4 节）
+  - **目标路径**：`rust-core/crates/vplib-reader/src/dual_page.rs`、`rust-core/crates/vplib-reader/shaders/page_curl.wgsl`
+  - **实现要求**：
+    1. 在 `vplib-reader` 中新增视口宽高比自适应逻辑：当 `aspect_ratio >= 1.25`（包括默认 `1360 × 910` 窗口及全屏模式）时自动切换为**左右双页对开排版**（左页显示偶数页 `2N`，右页显示奇数页 `2N+1`）；窗口拉窄至竖屏比例时平滑回退为单页模式。
+    2. 在屏幕中缝（`x = 0.5`）渲染柔和的纸质书脊装订线渐变阴影，左右两页独立绘制页眉章节名与页脚页码；扩展 `page_curl.wgsl` 支持双页整页向左翻折的物理卷曲动画。
+  - **验收标准（DoD）**：单元测试验证单页与双页模式切换时当前阅读段落的 `char_offset` 锚点精确保持在可见视口内；双页翻页动画帧率稳定 `≥ 60fps`。
+
+- [x] **T42：集成 Windows 原生 `Windows.Data.Pdf` 纹理桥接与系统字体加载**
+  - **前置依赖**：T23, T35
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 2 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/platform/{win_pdf.rs,win_fonts.rs}`
+  - **实现要求**：
+    1. 调用 Windows WinRT API `Windows::Data::Pdf::PdfDocument` 在后台线程硬件加速光栅化 PDF 单页（双页模式下并发渲染左右两页）为 RGBA8 缓冲区，上传至 `wgpu::Texture` 供 `vplib-reader` 统一渲染与仿真翻页。
+    2. 集成 `fontdb` 自动扫描 `C:\Windows\Fonts\` 加载系统自带中文字体（微软雅黑、宋体、思源黑体等），无需在安装包内捆绑大体积字体文件。
+  - **验收标准（DoD）**：在 Windows 上打开多页图文 PDF 与 EPUB 均能正常加载中文字体与高清页面纹理，无内存泄漏。
+
+- [x] **T43：适配桌面端鼠标拖拽翻页、划词悬浮工具条与阅读状态闭环**
+  - **前置依赖**：T24, T38, T41, T42
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 5 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/ui/reader_hud.rs`
+  - **实现要求**：
+    1. 支持在 L3 阅读视图下通过键盘方向键/`Space`/滚轮翻页，以及鼠标左键按住拖选文本（触发 `vplib-reader` 选区高亮并弹出 `egui` 悬浮工具条：复制 / 荧光划线 / 波浪线 / 写想法 / `Ctrl+B` 书签），按 `(chapter_index, start_char_offset, end_char_offset)` 持久化至 SQLite `notes` 表。
+    2. 退出 L3 阅读返回 L2 书架时，写入 `sync_log` 并实时刷新目标书脊的红/金书签丝带与中央「常用书架」排序。
+  - **验收标准（DoD）**：端到端验证桌面端划词批注后切换单/双页模式或调整字号，高亮与波浪线仍 100% 精准对齐原文字。
+
+- [x] **T44：打通 Windows ↔ Android 局域网双向同步 UI 与桌面端发布打包脚本**
+  - **前置依赖**：T31, T38, T40, T43
+  - **基准文档**：`docs/WINDOWS_DESKTOP_SPEC.md`（第 6、7 节）
+  - **目标路径**：`rust-core/crates/vplib-desktop/src/ui/sync_dialog.rs`、`scripts/build-windows.ps1`
+  - **实现要求**：
+    1. 在 `egui` 中开发桌面端「附近设备与多端同步」面板，展示局域网内发现的 Android 手机/平板与电脑节点，支持显示配对二维码/6位配对码、输入对端配对码、选择同步策略及冲突裁决弹窗；同步完成后局部刷新受影响的 3D 书架。
+    2. 编写 `scripts/build-windows.ps1` 编译 `x86_64-pc-windows-msvc` Release 版本（开启 LTO 与符号剥离），验证输出 `ConiLibrary.exe` 体积 `≤ 15MB`。
+  - **验收标准（DoD）**：Windows 桌面端与 Android 设备在同一局域网内完成配对，双向互传电子书、阅读进度与划线笔记零丢失，且双方 3D 书架实时更新。
+
+
+- [x] **T45: build.cmd**
+      请使用 build-cmd-gui skill，为当前项目创建根目录的 build.cmd 和 tools\build_gui.ps1。 构建目标：1 = 全部，2 = Windows，3 = Android；依赖 例如:   Rust、MSVC、JDK 17+、Android SDK, 其它依赖也采用这样处理。
+
+
+- [x] **T46: Windows 打包支持用 NSIS 构建安装包**
+
+---
+
+## 阶段十一：真机测试暴露的未实现功能（待开发）
+
+> 说明：以下任务来自 `TESTS_TASKS.md` 全量原子真机测试任务（TET 开头）与真机测试/代码核查。此前部分任务虽已勾选，但 Android 真机链路实际为桩实现或仅完成 UI 占位；必须逐项实现并通过对应真机用例后再勾选。所有开发必须遵守 `AGENTS.md` 数据安全规范，测试书库一律使用隔离目录/独立数据库，禁止读写用户真实书库或清空应用数据。
+
+- [x] **T48：L1 地标导航真实动作（常用书架/阅读区/入口）**
+  - **前置依赖**：T09, T10, T47
+  - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/{LibraryScreen.kt,LibraryViewModel.kt}`、`rust-core/crates/vplib-renderer/src/context.rs`
+  - **实现要求**：点击中央「常用书架」环直接进入置顶/常用书架视图或高亮定位；点击右侧「阅读区」直达最近在读图书/阅读区；点击底部「入口」给出进入服务台/搜索引导并可继续导航。当前仅打开列表/提示浮层，未完成“直达”导航。
+  - **验收标准（DoD）**：真机 `T60 l1_landmark_navigation_flow` 及对应导航断言通过，能观测到视角/选中书架或目标图书变化。
+
+- [x] **T49：L1 分类书架组点击后镜头平滑飞入 L2**
+  - **前置依赖**：T09, T47, T48
+  - **目标路径**：`rust-core/crates/vplib-scene/src/transition.rs`、`rust-core/crates/vplib-renderer/src/`、`rust-core/crates/vplib-ffi/src/lib.rs`、`app/src/main/java/com/vplib/ui/library3d/`
+  - **实现要求**：点击分类书架组命中 `HitTarget::Shelf(id)` 后，调用真实的 `VplibRuntime::navigate_to_shelf`（替换当前空桩），启动 Bezier 相机过渡并进入 L2 视角，同时通过 JNI/事件总线通知宿主当前模式；区分“进入书架”与“选中书籍”事件。
+  - **验收标准（DoD）**：真机 `T61 shelf_group_tap_flies_into_l2_flow` 通过：连续截图非黑屏、画面发生明显镜头变化且日志出现进入 L2 标记。
+
+- [x] **T50：修复 `Shelf` 命中回调误当 `book_id` 的契约缺陷**
+  - **前置依赖**：T10, T49
+  - **目标路径**：`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/{LibrarySurfaceView.kt,LibraryViewModelHost.kt}`
+  - **实现要求**：`HitTarget::Shelf(shelf_id)` 必须通过独立的 `onNativeShelfSelected(shelfId)`（或等价 UniFFI/JNI 回调）传递，禁止复用 `onNativeBookSelected(shelfId)` 导致 Kotlin 将其当成 `bookId`；补充回归日志与测试断言。
+  - **验收标准（DoD）**：点击书架组日志明确记录 `selected Shelf(id)` 且不触发“按 bookId 查找书籍”；原有 T58/T59/T61 全部通过。
+
+- [x] **T51：L2 正面书架 5×6 渲染、分类书脊配色与动态书脊信息**
+  - **前置依赖**：T47, T49, T50
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/{context.rs,l2_pass.rs}`（新增）、`rust-core/crates/vplib-scene/src/l2_shelf.rs`、`rust-core/crates/vplib-renderer/src/atlas.rs`、`rust-core/crates/vplib-renderer/src/instancing.rs`
+  - **实现要求**：在共享 wgpu Surface 上实现 L2 渲染通道：暖木色正面书架 5 列 × 6 层书格；按 21 分类色渲染书籍书脊；通过 `SpineAtlas`/动态纹理图集绘制标题、作者、阅读进度、红/金书签丝带；支持相机拉近后的清晰书脊文字；LRU 缓存限制显存占用。
+  - **验收标准（DoD）**：真机 `T62 l2_shelf_front_view_and_spine_details_flow` 通过：截图为非黑屏暖木书架画面，日志出现 L2/5×6/atlas 等渲染标记，UI 可读取书脊信息。
+
+- [x] **T52：L2 手势交互：左右滑动/方向键切换相邻书架与点击书脊抽书详情**
+  - **前置依赖**：T51
+  - **目标路径**：`rust-core/crates/vplib-scene/src/l2_shelf.rs`、`rust-core/crates/vplib-renderer/src/context.rs`、`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/`
+  - **实现要求**：L2 中水平滑动（或 `A/D`/方向键）平滑切换到同区相邻书架并刷新书脊；点击书脊触发抽书动画（`SPINE_PULL_OUT_FRACTION`/`SPINE_PULL_TILT_DEGREES`），动画完成后发出 `on_book_selected(book_id)` 打开书籍详情底部面板；补齐 `render_pass`/L2 点击拾取。
+  - **验收标准（DoD）**：真机 `T63 l2_neighbor_shelf_swipe_and_spine_tap_flow` 与 `T53/T20 book_detail_sheet_after_scene_selection` 通过：切换后截图变化、抽书后详情面板出现且含「开始阅读」/置顶/改分类操作。
+
+- [x] **T53：L3 同 Surface 阅读器渲染（EPUB/TXT/PDF）**
+  - **前置依赖**：T47, T51, T52
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/context.rs`、`rust-core/crates/vplib-reader/src/{paginator.rs,render_pass.rs,epub_loader.rs,txt_loader.rs,pdf_bridge.rs,dual_page.rs}`、`rust-core/crates/vplib-ffi/src/lib.rs`
+  - **实现要求**：`open_book_in_reader` 替换空桩；进入阅读后同一 Surface 无黑屏切换到 `ReaderL3` 渲染通道：EPUB/TXT 经语义清洗与中文避头尾分页后渲染羊皮纸页面，PDF 经光栅化/纹理桥接渲染；支持单页/宽屏双页对开、页眉章节与页脚页码；提供阅读进度/章节状态并同步到 Compose HUD；`page_curl.wgsl` 卷曲翻页与翻页手势生效。
+  - **验收标准（DoD）**：真机 `T64 l3_reader_open_and_page_turn_flow` 通过：阅读区非黑屏（暖纸色比例达标）、左右滑动/点击翻页前后截图明显变化、进度/章节信息更新，无崩溃或 Surface 丢失。
+
+- [x] **T54：L3 阅读器长按/拖拽划词、选区高亮与悬浮批注工具条**
+  - **前置依赖**：T53
+  - **目标路径**：`rust-core/crates/vplib-reader/src/selection.rs`、`rust-core/crates/vplib-renderer/src/context.rs`、`rust-core/crates/vplib-ffi/src/lib.rs`、`app/src/main/java/com/vplib/ui/reader/ReaderOverlayUi.kt`
+  - **实现要求**：阅读器内长按/拖拽命中正文产生字符偏移选区（`(chapter_index, start_char_offset, end_char_offset)`），绘制选区高亮并通过事件总线发出 `TextSelected`，弹出包含复制/荧光划线/波浪线/写想法等操作的悬浮工具条；当前 Android 路径从未发出该事件且 HUD 为空壳。
+  - **验收标准（DoD）**：真机 `T54 reader_long_press_selection_toolbar_flow` 通过：长按后选区出现、工具条文案可被 UIAutomator 读取并可点击操作。
+
+- [x] **T55：退出阅读器持久化进度并刷新 3D 书脊丝带与常用书架**
+  - **前置依赖**：T47, T53, T54
+  - **目标路径**：`app/src/main/java/com/vplib/data/db/`、`app/src/main/java/com/vplib/ui/library3d/{LibraryViewModel.kt,LibraryScreen.kt}`、`rust-core/crates/vplib-renderer/src/`、`rust-core/crates/vplib-scene/src/`
+  - **实现要求**：阅读状态/进度变更通过无损增量迁移字段持久化并写入同步日志（遵守 AGENTS.md 软删除与原子写入）；退出 L3 回到 L2/L1 时刷新书脊红/金书签丝带、阅读进度与中央常用书架排序，并发出刷新事件。
+  - **验收标准（DoD）**：真机 `T55 reader_exit_updates_ribbon_and_pinned_shelf` 通过：退出后主界面与书脊状态文本/高亮可见更新，重启应用后进度保留。
+
+- [x] **T56：右下角「附近设备」角标与在线设备计数**
+  - **前置依赖**：T29, T30, T31
+  - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/{LibraryScreen.kt,LibraryViewModel.kt}`、`app/src/main/java/com/vplib/ui/sync/`
+  - **实现要求**：在 L1 场景角落提供「附近设备」角标，显示局域网在线设备数量/发现状态，点击进入附近设备列表或同步面板；当前仅有左下「设备同步」入口，缺少独立附近设备角标与自动发现状态绑定。
+  - **验收标准（DoD）**：真机 `T69 nearby_devices_badge_flow` 通过：UIAutomator 可读取「附近设备」角标及其计数，点击可进入设备列表/同步面板。
+
+- [x] **T57：服务台搜索结果点击关闭浮层并触发镜头飞向目标书架**
+  - **前置依赖**：T19, T47, T49
+  - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/ServiceDeskDialog.kt`、`app/src/main/java/com/vplib/ui/library3d/LibraryScreen.kt`、`rust-core/crates/vplib-ffi/src/lib.rs`
+  - **实现要求**：在隔离测试书库下服务台搜索命中图书后展示可点击结果（书名/作者/位置）；点击结果关闭搜索浮层，调用 `navigate_to_shelf` 飞向目标书架并高亮书脊，随后可抽书查看详情；当前无书可搜且无结果导航。
+  - **验收标准（DoD）**：真机服务台搜索命中与结果飞行用例（`T66` 相关流程）通过：搜索命中、点击后浮层关闭、截图镜头变化并出现目标书架高亮。
+
+- [x] **T58：分类索引点击分类行在 3D 场景中高亮对应分类区域**
+  - **前置依赖**：T19, T47, T49
+  - **目标路径**：`app/src/main/java/com/vplib/ui/library3d/{CategoryIndexSheet.kt,LibraryScreen.kt,LibraryViewModel.kt}`、`rust-core/crates/vplib-renderer/src/context.rs`
+  - **实现要求**：分类索引抽屉中点击/选择某分类行时，除了筛选列表外，还需向 Rust/场景发送高亮命令，高亮 3D 场景中该分类对应的书架/色区；清除筛选或关闭抽屉时恢复；当前仅筛选列表并提示空态。
+  - **验收标准（DoD）**：真机 `T68 category_index_region_highlight_flow` 通过：选择分类行后截图出现可测高亮变化且日志包含区域高亮标记。
+
+- [x] **T60：设备同步本机 6 位配对码、自动发现与 QUIC 配对/同步真实接线**
+  - **前置依赖**：T26–T32, T59
+  - **目标路径**：`app/src/main/java/com/vplib/ui/sync/{SyncPanelSheet.kt,PairingDialog.kt}`、`rust-core/crates/vplib-sync/`、`rust-core/crates/vplib-ffi/src/lib.rs`
+  - **实现要求**：同步面板展示本机动态 6 位配对码/二维码，接入 mDNS 自动发现与 QUIC/TLS 配对、设备信任与增量同步；替换当前仅 UI 占位与自动化假数据；同步完成后局部刷新受影响 3D 书架。
+  - **验收标准（DoD）**：真机 `T70 sync_pairing_local_code_flow` 与 T32 通过：可读取「本机配对码」及 6 位数字，发现/配对/同步链路日志正常且无崩溃。
+
+- [x] **T61：Android 3D/L3 渲染帧率诊断与 ≥45~60fps 验收**
+  - **前置依赖**：T07, T09, T21, T22
+  - **目标路径**：`rust-core/crates/vplib-renderer/src/{context.rs,loop_runner.rs}`、`rust-core/crates/vplib-ffi/src/android_jni.rs`、`app/src/main/java/com/vplib/ui/library3d/`、`tests/device/Run-RealDeviceTests.ps1`
+  - **实现要求**：为共享 wgpu 渲染线程增加可采样的帧率/帧时间遥测（例如每秒日志 `render fps`/`frame_time_ms` 或调试查询接口），覆盖 L1 交互、L2 滑动与 L3 翻页/卷曲；真机用例 `TET13/TET14/TET15` 通过读取 SurfaceView/渲染线程真实 present 时间戳或等价遥测计算并断言帧率达标，禁止用 Compose `gfxinfo` 帧数代替 3D 渲染帧。
+  - **验收标准（DoD）**：真机 `TET13 l1_frame_rate`、`TET14 l2_frame_rate`、`TET15 l3_frame_rate` 均通过：实测帧率 ≥45fps（目标 60fps），日志/证据包含采样帧数与时长，无持续掉帧/ANR。
+
+- [x] **T62：阅读页中央 30% 点击菜单（字号调节、字体选择、从其他目录导入字体）**
+  - **前置依赖**：T53
+  - **目标路径**：`app/src/main/java/com/vplib/ui/reader/ReaderContentScreen.kt`、`app/src/main/java/com/vplib/data/parser/ReaderFontStore.kt`
+  - **实现要求**：阅读页中央 30% 区域命中后弹出阅读设置菜单（羊皮纸底部面板）；支持字号加减（13sp–28sp）并立即作用于正文；支持系统默认/宋体/黑体/楷体及导入字体切换；通过 SAF `OpenDocument` 从任意目录选择 `.ttf/.otf/.ttc`，校验字体魔数与大小上限后原子写入应用私有 `files/fonts/`（临时文件+fsync+rename），并持久化字号与字体选择；点击「完成」或遮罩可关闭菜单，翻页/滑动不受影响。
+  - **验收标准（DoD）**：真机 `TET207 reader_center_tap_settings_menu_flow` 通过：中央点击打开菜单、A+/A- 改变字号、选择宋体生效、从 DocumentsUI 导入字体成功并自动选中、关闭/遮罩/再次打开均正常且无崩溃。
