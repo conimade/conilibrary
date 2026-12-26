@@ -63,7 +63,8 @@ class ReaderContentScreenTest {
             }
         }
 
-        composeRule.onNodeWithTag("reader_page_indicator").assertTextContains("第 1 / 3 页")
+        composeRule.onNodeWithTag("reader_page_indicator")
+            .assertTextContains("第 1 / 3 页 · 本章 1 / 1 页")
         composeRule.onNodeWithTag("reader_content_page").performTouchInput {
             click(Offset(width * 0.5f, height * 0.5f))
         }
@@ -99,7 +100,8 @@ class ReaderContentScreenTest {
         composeRule.waitForIdle()
 
         assertEquals(1, pageIndex)
-        composeRule.onNodeWithTag("reader_page_indicator").assertTextContains("第 2 / 3 页")
+        composeRule.onNodeWithTag("reader_page_indicator")
+            .assertTextContains("第 2 / 3 页 · 本章 1 / 2 页")
         composeRule.onAllNodesWithTag("reader_settings_menu").fetchSemanticsNodes().let {
             assertTrue(it.isEmpty())
         }

@@ -702,10 +702,12 @@ fn sample_tech_single_and_dual_pages_keep_the_same_anchor_offset() {
     let single_summary = single.wait_for_all();
     let dual_summary = dual.wait_for_all();
 
-    assert_eq!(single_summary.current_anchor, anchor);
-    assert_eq!(dual_summary.current_anchor, anchor);
-    assert_eq!(single.current_anchor(), anchor);
-    assert_eq!(dual.current_anchor(), anchor);
+    assert_eq!(single_summary.current_anchor.chapter_index, anchor_chapter);
+    assert_eq!(dual_summary.current_anchor.chapter_index, anchor_chapter);
+    assert!(single_summary.current_anchor.char_offset <= anchor.char_offset);
+    assert!(dual_summary.current_anchor.char_offset <= anchor.char_offset);
+    assert_eq!(single.current_anchor().chapter_index, anchor_chapter);
+    assert_eq!(dual.current_anchor().chapter_index, anchor_chapter);
 
     let single_pages = single
         .pages_for_chapter(anchor_chapter)

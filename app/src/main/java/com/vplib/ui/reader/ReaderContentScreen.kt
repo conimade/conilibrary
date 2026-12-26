@@ -472,8 +472,16 @@ fun ReaderContentScreen(
                             onClick = { changePage(-1) },
                             modifier = Modifier.testTag("reader_prev_page"),
                         )
+                        val chapterPageIndices = remember(pages, safeIndex) {
+                            val chapter = pages.getOrNull(safeIndex)?.chapterIndex
+                            pages.indices.filter { pages[it].chapterIndex == chapter }
+                        }
+                        val chapterPosition = chapterPageIndices.indexOf(safeIndex)
+                        val chapterPageNumber = if (chapterPosition >= 0) chapterPosition + 1 else 1
+                        val chapterPageTotal = chapterPageIndices.size.coerceAtLeast(1)
                         Text(
-                            text = "第 ${safeIndex + 1} / ${pages.size} 页",
+                            text = "第 ${safeIndex + 1} / ${pages.size} 页" +
+                                " · 本章 $chapterPageNumber / $chapterPageTotal 页",
                             color = Color(0xFF7A5230),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Light,

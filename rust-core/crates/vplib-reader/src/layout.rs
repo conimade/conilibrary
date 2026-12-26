@@ -797,18 +797,17 @@ pub fn paginate_chapter(
 
 /// Paginate one chapter, returning `None` if cancellation was requested.
 ///
-/// When `anchor_offset` is present, a page boundary is forced at the exact
-/// character offset so that font-size or line-height changes keep the current
-/// page start anchored without drift.
+/// The optional anchor offset is retained for interface compatibility; pages
+/// always flow naturally to fill the viewport without forced page breaks.
 pub fn paginate_chapter_cancellable(
     chapter_index: usize,
     blocks: &[SemanticBlock],
     config: &LayoutConfig,
     measurer: &TextMeasurer,
-    anchor_offset: Option<u64>,
+    _anchor_offset: Option<u64>,
     cancel: &dyn Fn() -> bool,
 ) -> Option<Vec<PageLayout>> {
-    let flow = build_flow_lines(blocks, config, measurer, anchor_offset, cancel)?;
+    let flow = build_flow_lines(blocks, config, measurer, cancel)?;
     if cancel() {
         return None;
     }
@@ -836,7 +835,6 @@ fn build_flow_lines(
     blocks: &[SemanticBlock],
     config: &LayoutConfig,
     measurer: &TextMeasurer,
-    anchor_offset: Option<u64>,
     cancel: &dyn Fn() -> bool,
 ) -> Option<Vec<FlowLine>> {
     let base_size = config.font_size.max(1.0);
@@ -876,19 +874,14 @@ fn build_flow_lines(
         };
 
         match block {
-            SemanticBlock::Heading {
-                level,
-                spans,
-                char_offset,
-                ..
-            } => {
+            SemanticBlock::Heading { level, spans, .. } => {
                 let font_size = base_size * heading_scale(*level);
                 let base_style = TextStyle {
                     bold: true,
                     ..TextStyle::default()
                 };
                 let chars = collect_inline_chars(spans, base_style, font_size, measurer);
-                let force = anchor_offset == Some(*char_offset);
+                let force = false;
                 append_inline_block(
                     &mut flow,
                     &chars,
@@ -898,12 +891,9 @@ fn build_flow_lines(
                     0.0,
                     0.0,
                     force,
-                    anchor_offset,
                 );
             }
-            SemanticBlock::Paragraph {
-                spans, char_offset, ..
-            } => {
+            SemanticBlock::Paragraph { spans, .. } => {
                 let base_style = TextStyle::default();
                 let first_line_indent = spans
                     .first()
@@ -914,7 +904,7 @@ fn build_flow_lines(
                     .map(|span| f32::from(span.style.left_indent_em_x10) / 10.0 * base_size)
                     .unwrap_or(0.0);
                 let chars = collect_inline_chars(spans, base_style, base_size, measurer);
-                let force = anchor_offset == Some(*char_offset);
+                let force = false;
                 append_inline_block(
                     &mut flow,
                     &chars,
@@ -924,7 +914,6 @@ fn build_flow_lines(
                     0.0,
                     if first_line_indent { base_size * 2.0 } else { 0.0 },
                     force,
-                    anchor_offset,
                 );
             }
             SemanticBlock::ListItem {
@@ -972,7 +961,7 @@ fn build_flow_lines(
                 }
                 chars.extend(collect_inline_chars(spans, base_style, base_size, measurer));
                 let body_indent = base_size * 1.5;
-                let force = anchor_offset == Some(*char_offset);
+                let force = false;
                 // Hanging indent: first line starts at body_indent (marker +
                 // text), wrapped lines align with the body text start.
                 append_inline_block(
@@ -989,7 +978,6 @@ fn build_flow_lines(
                             0.0
                         },
                     force,
-                    anchor_offset,
                 );
             }
             SemanticBlock::Blockquote {
@@ -1008,7 +996,7 @@ fn build_flow_lines(
                 let chars = collect_inline_chars(spans, base_style, block_size, measurer);
                 let left_indent = style.border_width_f32() + style.padding_left();
                 let right_indent = style.padding_right();
-                let force = anchor_offset == Some(*char_offset);
+                let force = false;
                 let mut temp: Vec<FlowLine> = Vec::new();
                 append_inline_block(
                     &mut temp,
@@ -1023,7 +1011,6 @@ fn build_flow_lines(
                         0.0
                     },
                     force,
-                    anchor_offset,
                 );
                 attach_block_decor(
                     &mut temp,
@@ -1061,7 +1048,7 @@ fn build_flow_lines(
                 );
                 let left_indent = style.padding_left();
                 let right_indent = style.padding_right();
-                let force = anchor_offset == Some(*char_offset);
+                let force = false;
                 let mut temp: Vec<FlowLine> = Vec::new();
                 append_code_block(
                     &mut temp,
@@ -1071,7 +1058,6 @@ fn build_flow_lines(
                     left_indent,
                     right_indent,
                     force,
-                    anchor_offset,
                 );
                 let code_meta = Arc::new(CodeBlockMeta {
                     language: language.clone(),
@@ -1102,7 +1088,7 @@ fn build_flow_lines(
                 char_offset,
                 ..
             } => {
-                let force = anchor_offset == Some(*char_offset);
+                let force = false;
                 let content_width = config.content_width();
                 let intrinsic = config
                     .image_sizes
@@ -1168,7 +1154,7 @@ fn build_flow_lines(
                         (usable * fraction).max(1.0)
                     })
                     .collect();
-                let force = anchor_offset == Some(*char_offset);
+                let force = false;
                 append_table_row(
                     &mut flow,
                     cells,
@@ -1189,7 +1175,7 @@ fn build_flow_lines(
                 }
             }
             SemanticBlock::Divider { char_offset, .. } => {
-                let force = anchor_offset == Some(*char_offset);
+                let force = false;
                 flow.push(FlowLine {
                     kind: LayoutLineKind::Divider,
                     glyphs: Vec::new(),
@@ -1488,27 +1474,14 @@ fn append_inline_block(
     left_indent: f32,
     right_indent: f32,
     first_line_indent: f32,
-    mut force_break_first: bool,
-    anchor_offset: Option<u64>,
+    force_break_first: bool,
 ) {
     if chars.is_empty() {
         return;
     }
-    let mut first_part: &[TextChar] = chars;
-    let mut second_part: Option<&[TextChar]> = None;
-    if let Some(anchor) = anchor_offset {
-        if let Some(position) = chars.iter().position(|item| item.char_offset == anchor) {
-            if position == 0 {
-                force_break_first = true;
-            } else {
-                first_part = &chars[..position];
-                second_part = Some(&chars[position..]);
-            }
-        }
-    }
     append_inline_run(
         flow,
-        first_part,
+        chars,
         config,
         font_size,
         left_indent,
@@ -1516,18 +1489,6 @@ fn append_inline_block(
         first_line_indent,
         force_break_first,
     );
-    if let Some(second) = second_part {
-        append_inline_run(
-            flow,
-            second,
-            config,
-            font_size,
-            left_indent,
-            right_indent,
-            0.0,
-            true,
-        );
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1817,7 +1778,6 @@ fn append_code_block(
     left_indent: f32,
     right_indent: f32,
     force_break_first: bool,
-    anchor_offset: Option<u64>,
 ) {
     if chars.is_empty() {
         return;
@@ -1827,44 +1787,17 @@ fn append_code_block(
     } else {
         0.0
     };
-    let mut next_line_number = 1u32;
-    let mut first_part: &[TextChar] = chars;
-    let mut second_part: Option<&[TextChar]> = None;
-    let mut first_force = force_break_first;
-    if let Some(anchor) = anchor_offset {
-        if let Some(position) = chars.iter().position(|item| item.char_offset == anchor) {
-            if position == 0 {
-                first_force = true;
-            } else {
-                first_part = &chars[..position];
-                second_part = Some(&chars[position..]);
-            }
-        }
-    }
-    next_line_number = append_code_run(
+    let _ = append_code_run(
         flow,
-        first_part,
+        chars,
         config,
         font_size,
         left_indent,
         right_indent,
         gutter_width,
-        first_force,
-        next_line_number,
+        force_break_first,
+        1,
     );
-    if let Some(second) = second_part {
-        append_code_run(
-            flow,
-            second,
-            config,
-            font_size,
-            left_indent,
-            right_indent,
-            gutter_width,
-            true,
-            next_line_number,
-        );
-    }
 }
 
 /// Lays out one physical code source line as a single non-wrapped row and
@@ -2592,20 +2525,15 @@ fn pack_pages(chapter_index: usize, flow: Vec<FlowLine>, config: &LayoutConfig) 
 }
 
 /// Convenience helper returning the page containing a given character offset.
+///
+/// Offsets that fall into the newline/paragraph gap between two pages belong
+/// to the preceding page; offsets before the first page safely map to page 0.
 pub fn find_page_for_offset(pages: &[PageLayout], offset: u64) -> Option<usize> {
     if pages.is_empty() {
         return None;
     }
-    if let Some(index) = pages
-        .iter()
-        .position(|page| page.char_offset_start == offset)
-    {
-        return Some(index);
-    }
-    if let Some(index) = pages.iter().position(|page| page.contains_offset(offset)) {
-        return Some(index);
-    }
-    Some(pages.len() - 1)
+    let idx = pages.partition_point(|page| page.char_offset_start <= offset);
+    Some(idx.saturating_sub(1))
 }
 
 #[cfg(test)]
@@ -2763,22 +2691,73 @@ mod tests {
     }
 
     #[test]
-    fn anchor_force_breaks_page_at_exact_character_offset() {
+    fn anchor_option_does_not_force_page_breaks() {
         let measurer = TextMeasurer::shared();
         let config = LayoutConfig::new(180.0, 160.0, 18.0);
         let text = "一二三四五六七八九十，一二三四五六七八九十。一二三四五六七八九十，一二三四五六七八九十。一二三四五六七八九十，一二三四五六七八九十。一二三四五六七八九十，一二三四五六七八九十。";
         let block = paragraph_block(text, 100);
-        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
-        assert!(pages.len() > 1);
-        let anchor = pages[1].char_offset_start;
+        let natural = paginate_chapter(0, std::slice::from_ref(&block), &config, &measurer, None);
+        assert!(natural.len() > 1);
+        let anchor = natural[1].char_offset_start;
         let anchored =
-            paginate_chapter(0, &[paragraph_block(text, 100)], &config, &measurer, Some(anchor));
-        let page = anchored
+            paginate_chapter(0, &[block], &config, &measurer, Some(anchor));
+        assert_eq!(anchored, natural, "anchor must not alter natural pagination");
+    }
+
+    #[test]
+    fn reflow_preserves_all_characters_without_gaps() {
+        let measurer = TextMeasurer::shared();
+        let text = "春风又绿江南岸，明月何时照我还。小桥流水人家，古道西风瘦马。\
+夕阳西下，断肠人在天涯。读书破万卷，下笔如有神。会当凌绝顶，一览众山小。";
+        let mut blocks = Vec::new();
+        let mut offset = 0u64;
+        for index in 0..12 {
+            let paragraph = format!("第{index}段：{text}");
+            let len = paragraph.chars().count() as u64;
+            blocks.push(paragraph_block(&paragraph, offset));
+            offset += len + 1;
+        }
+        let expected: String = blocks
             .iter()
-            .find(|page| page.char_offset_start == anchor)
-            .expect("anchor page must start exactly at anchor offset");
-        assert!(!page.lines.is_empty());
-        assert_eq!(page.lines[0].char_offset_start, anchor);
+            .flat_map(|block| block.spans().iter())
+            .flat_map(|span| span.text.chars())
+            .collect();
+        for font_size in [14.0, 18.0, 24.0, 30.0] {
+            let config = LayoutConfig::new(220.0, 320.0, font_size);
+            let pages = paginate_chapter(0, &blocks, &config, &measurer, Some(offset / 2));
+            assert!(!pages.is_empty());
+            let actual: String = pages
+                .iter()
+                .flat_map(|page| page.lines.iter())
+                .flat_map(|line| line.glyphs.iter())
+                .map(|glyph| glyph.ch)
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "font_size={font_size} reflow must preserve every character"
+            );
+        }
+    }
+
+    #[test]
+    fn find_page_handles_inter_paragraph_gap_offsets() {
+        let page = |page_index: usize, start: u64, end: u64| PageLayout {
+            chapter_index: 0,
+            page_index,
+            char_offset_start: start,
+            char_offset_end: end,
+            width: 200.0,
+            height: 200.0,
+            lines: Vec::new(),
+            block_boxes: Vec::new(),
+        };
+        let pages = vec![page(0, 10, 149), page(1, 151, 300)];
+        assert_eq!(find_page_for_offset(&pages, 150), Some(0));
+        assert_eq!(find_page_for_offset(&pages, 149), Some(0));
+        assert_eq!(find_page_for_offset(&pages, 151), Some(1));
+        assert_eq!(find_page_for_offset(&pages, 999), Some(1));
+        assert_eq!(find_page_for_offset(&pages, 0), Some(0));
+        assert_eq!(find_page_for_offset(&[], 150), None);
     }
 
     #[test]
@@ -3684,20 +3663,28 @@ mod tests {
                 &measurer,
                 Some(anchor),
             );
-            let anchored = pages
+            let anchor_page_index = find_page_for_offset(&pages, anchor)
+                .expect("anchor offset must resolve to a page");
+            let anchor_page = &pages[anchor_page_index];
+            assert!(
+                anchor_page
+                    .lines
+                    .iter()
+                    .flat_map(|line| &line.glyphs)
+                    .any(|glyph| glyph.char_offset == anchor),
+                "anchor glyph must live on the located page (wrap={wrap}, numbers={show_numbers})"
+            );
+            let anchor_line = anchor_page
+                .lines
                 .iter()
-                .find(|page| page.char_offset_start == anchor)
-                .unwrap_or_else(|| {
-                    panic!("anchor page must start at {anchor} (wrap={wrap}, numbers={show_numbers})")
-                });
-            let first = &anchored.lines[0];
-            assert_eq!(first.glyphs[0].char_offset, anchor);
-            assert_eq!(first.text(), "let second = 2;");
+                .find(|line| line.glyphs.first().is_some_and(|glyph| glyph.char_offset == anchor))
+                .expect("anchor must start the second source line");
+            assert_eq!(anchor_line.text(), "let second = 2;");
             if show_numbers {
-                let number = first.code_line_number.expect("line number metadata");
+                let number = anchor_line.code_line_number.expect("line number metadata");
                 assert_eq!(number.number, 2);
             } else {
-                assert!(first.code_line_number.is_none());
+                assert!(anchor_line.code_line_number.is_none());
             }
 
             let offsets: Vec<u64> = pages

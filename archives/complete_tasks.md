@@ -612,3 +612,32 @@
     2. 集成测试走 `load_epub → Paginator` 与双页布局，断言 CSS 样式生效、代码字体族为等宽、语法颜色存在、列表/表格/图片排版成功。
     3. 全链路字符校验：各章 span 文本拼接与源文本关键片段一致、`char_offset` 严格递增且连续；对每个字形 `char_offset` 调用 `glyph_at_offset` / `hit_test` 往返一致；单页与双页模式下锚定同一 `char_offset` 可见且偏移值不变。
   - **验收标准（DoD）**：`cd rust-core && cargo test -p vplib-reader --test golden_tech_book` 通过；`cargo check --workspace && cargo test --workspace` 通过。
+
+---
+
+# ConiLibrary 阅读器重排与页码定位修复任务清单（已完成归档）
+
+- [x] **T-REFLOW-01：移除 `layout.rs` 中的“锚点强制断页”逻辑，恢复全章自然流式重排**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`
+  - **完成情况**：移除 `append_inline_block` / `append_code_block` 的 `anchor_offset` 切分逻辑；`build_flow_lines` 所有分支 `force_break_first = false`；保留 `paginate_chapter` / `paginate_chapter_cancellable` 的 `anchor_offset: Option<u64>` 兼容签名。
+  - **验收标准**：`cargo test -p vplib-reader` 通过；自然分页无半空残页。
+
+- [x] **T-REFLOW-02：修复 `find_page_for_offset` 跨页间隙空洞导致的“跳到章末” Bug**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`
+  - **完成情况**：使用 `partition_point(|page| page.char_offset_start <= offset)` 二分查找并返回 `Some(idx.saturating_sub(1))`；新增 `find_page_handles_inter_paragraph_gap_offsets` 测试。
+  - **验收标准**：跨段落间隙 `offset = 150` 返回 `Some(0)`。
+
+- [x] **T-REFLOW-03：修复 `paginator.rs` 重排后锚点漂移并补充连续页码完整性测试**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/paginator.rs`、`layout.rs`、`dual_page.rs`、`tests/golden_tech_book.rs`
+  - **完成情况**：`Paginator::change_layout` 不再覆写 `state.anchor`；`schedule_generation` 所有 Job 的 `anchor_offset` 设为 `None`；新增 `reflow_preserves_all_characters_without_gaps`、`find_page_handles_inter_paragraph_gap_offsets`、`repeated_font_size_changes_keep_original_anchor_without_drift` 测试并更新旧锚点断页断言。
+  - **验收标准**：`cargo test -p vplib-reader` 全部通过。
+
+- [x] **T-REFLOW-04：统一修复宿主层（`vplib-desktop` 与 `vplib-ffi` / Android）重排后 UI 页码与双页对开对齐**
+  - **目标文件**：`rust-core/crates/vplib-desktop/src/ui/reader_hud.rs`、`app/src/main/java/com/vplib/ui/reader/ReaderContentScreen.kt`
+  - **完成情况**：双页 `current_page_index` 使用 `raw & !1` 对齐偶数左页并同步渲染/翻页/命中；字体缩放锁定原始锚点并在重排后刷新总页数；`total_pages()` 为 `None` 时显示章内页码，完成后显示全书总页数；Android 阅读页新增本章页码/总页数显示并补充测试。
+  - **验收标准**：`cargo test --workspace` 与 Android `ReaderContentScreenTest` 通过。
+
+- [x] **T-REFLOW-05：全量回归验证与清理**
+  - **目标文件**：整个 `rust-core` 工作区
+  - **完成情况**：运行 `cargo test --workspace` 全部通过；安装 `clippy` 组件后执行 `cargo clippy --workspace --all-targets` 成功完成，修复了本次新增测试中的 `clone` 警告，剩余均为仓库既有告警。
+  - **验收标准**：零编译错误、零测试失败。

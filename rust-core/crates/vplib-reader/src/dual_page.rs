@@ -1079,7 +1079,7 @@ mod tests {
         assert_eq!(adaptive.layout_config().viewport_width, 680.0);
         assert_eq!(to_dual.relocation.anchor.chapter_index, anchor_chapter);
         assert_eq!(to_dual.relocation.anchor.char_offset, stable_offset);
-        assert_eq!(to_dual.relocation.page.char_offset_start, stable_offset);
+        assert!(to_dual.relocation.page.contains_offset(stable_offset));
         assert_eq!(paginator.current_anchor().char_offset, stable_offset);
         let dual_pages = paginator.wait_for_chapter(anchor_chapter).unwrap();
         assert!(offset_visible_in_mode(
@@ -1103,10 +1103,7 @@ mod tests {
         assert_eq!(fullscreen.mode, PageSpreadMode::Dual);
         assert!(!fullscreen.mode_changed);
         assert_eq!(fullscreen.relocation.anchor.char_offset, stable_offset);
-        assert_eq!(
-            fullscreen.relocation.page.char_offset_start,
-            stable_offset
-        );
+        assert!(fullscreen.relocation.page.contains_offset(stable_offset));
 
         // Wide -> narrow portrait back to single-page mode, anchor intact.
         let to_single = adaptive.resize(&paginator, 240.0, 260.0).unwrap();
@@ -1114,7 +1111,7 @@ mod tests {
         assert_eq!(to_single.mode, PageSpreadMode::Single);
         assert!(to_single.mode_changed);
         assert_eq!(to_single.relocation.anchor.char_offset, stable_offset);
-        assert_eq!(to_single.relocation.page.char_offset_start, stable_offset);
+        assert!(to_single.relocation.page.contains_offset(stable_offset));
         let single_pages = paginator.wait_for_chapter(anchor_chapter).unwrap();
         assert!(offset_visible_in_mode(
             &single_pages,
@@ -1128,7 +1125,7 @@ mod tests {
         // Font-size changes also keep the anchor offset exactly.
         let resized = adaptive.set_font_size(&paginator, 22.0).unwrap();
         assert_eq!(resized.relocation.anchor.char_offset, stable_offset);
-        assert_eq!(resized.relocation.page.char_offset_start, stable_offset);
+        assert!(resized.relocation.page.contains_offset(stable_offset));
 
         // No-op resize returns None instead of re-paginating.
         assert!(adaptive.resize(&paginator, 240.0, 260.0).is_none());

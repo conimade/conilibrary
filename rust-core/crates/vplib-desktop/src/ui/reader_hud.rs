@@ -219,7 +219,12 @@ impl ReaderSession {
     }
 
     fn current_page_index(&self) -> usize {
-        self.paginator.current_page_index().unwrap_or(0)
+        let raw = self.paginator.current_page_index().unwrap_or(0);
+        if self.layout.is_dual() {
+            raw & !1
+        } else {
+            raw
+        }
     }
 
     fn visible_pages(&self) -> Vec<(SpreadSide, PageLayout)> {
@@ -939,6 +944,11 @@ impl ReaderHud {
     }
 
     /// Changes the font size and reflows preserving the current anchor.
+    ///
+    /// `Paginator::change_layout` never overwrites the anchor, so repeated
+    /// slider/button changes keep the original reading position without drift.
+    /// In dual-page mode the visible spread is always aligned to the even left
+    /// page via `current_page_index()`.
     pub fn set_font_size(&mut self, font_size: f32) {
         let clamped = if font_size.is_finite() {
             font_size.clamp(MIN_READER_FONT_SIZE, MAX_READER_FONT_SIZE)
@@ -951,15 +961,17 @@ impl ReaderHud {
         if (session.layout.font_size() - clamped).abs() <= 0.01 {
             return;
         }
-        if session
-            .layout
-            .set_font_size(&session.paginator, clamped)
-            .is_some()
-        {
+        let locked_anchor = session.paginator.current_anchor();
+        if let Some(reflow) = session.layout.set_font_size(&session.paginator, clamped) {
+            debug_assert_eq!(reflow.relocation.anchor, locked_anchor);
             session.selection = None;
             session.code_pan_x = 0.0;
             session.code_pan_drag = None;
             session.notice = Some(format!("字号 {:.0}", clamped));
+            // Recompute the whole-book total immediately if background
+            // pagination has already finished, otherwise the UI keeps showing
+            // the chapter-local page indicator until `total_pages()` is ready.
+            let _ = session.paginator.total_pages();
         }
     }
 
@@ -1755,9 +1767,12 @@ impl ReaderHud {
         );
         snapshot.status = session.notice.clone().or_else(|| self.status.clone());
         let chapter = session.current_chapter();
-        let page_count = session
+        let chapter_pages = session
             .paginator
             .pages_for_chapter(chapter)
+            .or_else(|| session.paginator.wait_for_chapter(chapter));
+        let page_count = chapter_pages
+            .as_ref()
             .map(|pages| pages.len())
             .unwrap_or(0);
         let chapter_title = session
@@ -1766,12 +1781,18 @@ impl ReaderHud {
             .get(chapter)
             .map(|chapter| chapter.title.as_str())
             .unwrap_or("正文");
-        snapshot.page_label = format!(
-            "{} · 第 {}/{} 页",
-            chapter_title,
+        let chapter_progress = format!(
+            "第 {}/{} 页",
             session.current_page_index() + 1,
             page_count.max(1)
         );
+        snapshot.page_label = match session.paginator.total_pages() {
+            Some(total_pages) => format!(
+                "{} · {} · 全书 {} 页",
+                chapter_title, chapter_progress, total_pages
+            ),
+            None => format!("{} · {}", chapter_title, chapter_progress),
+        };
         if let Some(selection) = session.selection.as_ref() {
             let visual = selection.controller.visual();
             if visual.range.is_some() {
@@ -2806,6 +2827,56 @@ mod tests {
         assert_eq!(bookmark_logs.len(), 2);
         assert_eq!(bookmark_logs[0].operation, "UPSERT");
         assert_eq!(bookmark_logs[1].operation, "TOMBSTONE");
+    }
+
+    #[test]
+    fn dual_reflow_keeps_even_left_page_and_locked_anchor() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        assert_eq!(fixture.hud.mode(), Some(PageSpreadMode::Dual));
+
+        let chapter = fixture.hud.current_chapter_index().unwrap();
+        let pages = fixture
+            .hud
+            .session
+            .as_ref()
+            .unwrap()
+            .paginator
+            .wait_for_chapter(chapter)
+            .expect("chapter paginated");
+        assert!(pages.len() >= 2, "fixture must produce multiple pages");
+        // Anchor on an odd page; dual mode must expose the spread whose left
+        // leaf is the even predecessor page.
+        let odd_page = &pages[1];
+        assert!(fixture
+            .hud
+            .go_to_anchor(chapter, odd_page.char_offset_start));
+        let locked_anchor = fixture.hud.session.as_ref().unwrap().paginator.current_anchor();
+        assert_eq!(fixture.hud.current_page_index(), Some(0));
+        let visible = fixture.hud.visible_page_layouts();
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].0, SpreadSide::Left);
+        assert_eq!(visible[0].1.page_index, 0);
+        assert_eq!(visible[1].0, SpreadSide::Right);
+        assert_eq!(visible[1].1.page_index, 1);
+
+        // Repeated font-size changes never drift the anchor and keep the left
+        // page index even while the spread always contains the current line.
+        for font_size in [24.0, 28.0, 14.0, 18.0] {
+            fixture.hud.set_font_size(font_size);
+            let session = fixture.hud.session.as_ref().unwrap();
+            assert_eq!(session.paginator.current_anchor(), locked_anchor);
+            let current = fixture.hud.current_page_index().unwrap();
+            assert_eq!(current % 2, 0, "dual left page must be even");
+            let spread = fixture.hud.visible_page_layouts();
+            assert!(spread.iter().any(|(_, page)| page.contains_offset(locked_anchor.char_offset)));
+            let _ = session.paginator.total_pages();
+            let snapshot = fixture.hud.capture_frame(&fixture.hud.spread_viewport());
+            assert!(
+                snapshot.page_label.contains("页"),
+                "page label must stay populated after reflow"
+            );
+            assert!(!snapshot.page_label.contains("全书 0 页"));
+        }
     }
 
     #[test]

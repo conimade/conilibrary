@@ -5,9 +5,9 @@
 //! while a small low-priority thread pool quietly paginates the remaining
 //! chapters in the background to build the full-book page index.
 //!
-//! Changing font size or line height re-anchors at the current page's
-//! `char_offset` and forces a page boundary there, so the reader position does
-//! not drift across reflow.
+//! Changing font size or line height keeps the reading anchor's exact
+//! `char_offset` and naturally reflows the whole chapter, so the reader
+//! position does not drift across reflow.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -377,7 +377,7 @@ impl Paginator {
     }
 
     /// Reflow with new typography settings while preserving the exact current
-    /// page first-character offset.
+    /// reading anchor; returns the page that now contains that anchor.
     pub fn change_layout(&self, config: LayoutConfig) -> Option<AnchorRelocation> {
         let anchor = self.current_anchor();
         let generation = schedule_generation(&self.shared, config, anchor, false);
@@ -395,18 +395,8 @@ impl Paginator {
         };
         let page_index = find_page_for_offset(&pages, stored_anchor.char_offset)?;
         let page = pages[page_index].clone();
-        let new_anchor = ReadingAnchor {
-            chapter_index: stored_anchor.chapter_index,
-            char_offset: page.char_offset_start,
-        };
-        {
-            let mut state = lock_state(&self.shared);
-            if state.generation == generation {
-                state.anchor = new_anchor;
-            }
-        }
         Some(AnchorRelocation {
-            anchor: new_anchor,
+            anchor: stored_anchor,
             page_index,
             page,
             chapter_page_count: pages.len(),
@@ -527,16 +517,11 @@ fn schedule_generation(
             ordered.push(current + 1);
         }
         for chapter_index in ordered {
-            let anchor_offset = if chapter_index == current {
-                Some(anchor.char_offset)
-            } else {
-                None
-            };
             state.high_queue.push_back(Job {
                 generation,
                 chapter_index,
                 config: config.clone(),
-                anchor_offset,
+                anchor_offset: None,
             });
         }
     }
@@ -746,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_font_size_changes_keep_current_page_start_offset() {
+    fn repeated_font_size_changes_keep_original_anchor_without_drift() {
         let book = Arc::new(sample_book(8, 5));
         let config = LayoutConfig::new(220.0, 260.0, 18.0);
         let anchor_chapter = 3;
@@ -765,25 +750,43 @@ mod tests {
             .go_to_page(anchor_chapter, 1)
             .expect("second page exists");
         let stable_offset = second_page.char_offset_start;
+        let original_page_index = 1usize;
         assert_ne!(stable_offset, anchor.char_offset);
         assert_eq!(paginator.current_anchor().char_offset, stable_offset);
 
-        for font_size in [24.0, 16.0, 28.0, 18.0, 21.0] {
+        for font_size in [24.0, 28.0, 14.0, 18.0] {
             let new_config = LayoutConfig::new(220.0, 260.0, font_size);
             let relocation = paginator
                 .change_layout(new_config)
                 .expect("layout change keeps anchor");
             assert_eq!(
-                relocation.page.char_offset_start, stable_offset,
-                "font_size={font_size} must keep current page first char offset"
+                relocation.anchor.char_offset, stable_offset,
+                "font_size={font_size} must keep the original anchor offset"
             );
-            assert_eq!(relocation.anchor.char_offset, stable_offset);
             assert_eq!(relocation.anchor.chapter_index, anchor_chapter);
-            assert_eq!(relocation.page.lines[0].char_offset_start, stable_offset);
-            let current = paginator.current_page().expect("current page available");
-            assert_eq!(current.char_offset_start, stable_offset);
+            assert!(
+                relocation.page.contains_offset(stable_offset),
+                "font_size={font_size} must locate the page containing the anchor"
+            );
+            let current_pages = paginator
+                .wait_for_chapter(anchor_chapter)
+                .expect("chapter paginated");
+            assert_eq!(
+                relocation.page_index,
+                find_page_for_offset(&current_pages, stable_offset).unwrap()
+            );
             assert_eq!(paginator.current_anchor().char_offset, stable_offset);
+            let current = paginator.current_page().expect("current page available");
+            assert!(current.contains_offset(stable_offset));
         }
+
+        // Restoring the original font size returns to the original page.
+        assert_eq!(
+            paginator
+                .current_page_index()
+                .expect("current page index"),
+            original_page_index
+        );
     }
 
     #[test]
