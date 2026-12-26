@@ -1518,9 +1518,34 @@ fn syntax_line_comment(family: &str, chars: &[(char, TextStyle)], index: usize) 
     }
 }
 
+/// Whether the language family uses C-style `/* ... */` block comments.
+fn syntax_supports_block_comment(family: &str) -> bool {
+    matches!(
+        family,
+        "rust" | "go" | "js" | "clike" | "css" | "sql"
+    )
+}
+
+/// Lightweight lexer state carried across newlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyntaxState {
+    Normal,
+    BlockComment,
+    String {
+        quote: char,
+        triple: bool,
+        multiline: bool,
+        escapes: bool,
+    },
+}
+
 /// Applies lightweight rule-based syntax colours when a code block has a
 /// language but no colours from the source XHTML. The original character
 /// sequence is always preserved.
+///
+/// Highlighting uses a small cross-line state machine so block comments and
+/// backtick/triple-quoted strings keep their colour across line breaks, and
+/// comment markers inside strings are never treated as comments.
 fn apply_syntax_highlight(spans: Vec<RawSpan>, language: &str) -> Vec<RawSpan> {
     let Some(family) = syntax_language_family(language) else {
         return spans;
@@ -1559,17 +1584,100 @@ fn apply_syntax_highlight(spans: Vec<RawSpan>, language: &str) -> Vec<RawSpan> {
         style.text_color = Some(color);
         style
     };
+    let char_at = |index: usize| -> Option<char> { chars.get(index).map(|(ch, _)| *ch) };
 
     let mut index = 0usize;
+    let mut state = SyntaxState::Normal;
     while index < chars.len() {
+        match state {
+            SyntaxState::BlockComment => {
+                let base_style = chars[index].1;
+                let mut text = String::new();
+                let mut closed = false;
+                while index < chars.len() {
+                    let current = chars[index].0;
+                    text.push(current);
+                    index += 1;
+                    if current == '*' && char_at(index) == Some('/') {
+                        text.push('/');
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                }
+                push(&mut out, &text, colored(base_style, SYNTAX_COMMENT_COLOR));
+                if closed {
+                    state = SyntaxState::Normal;
+                }
+                continue;
+            }
+            SyntaxState::String {
+                quote,
+                triple,
+                multiline,
+                escapes,
+            } => {
+                let base_style = chars[index].1;
+                let mut text = String::new();
+                let mut escaped = false;
+                let mut closed = false;
+                while index < chars.len() {
+                    let current = chars[index].0;
+                    if escaped {
+                        text.push(current);
+                        index += 1;
+                        escaped = false;
+                        continue;
+                    }
+                    if current == '\\' && escapes {
+                        text.push(current);
+                        index += 1;
+                        escaped = true;
+                        continue;
+                    }
+                    if triple {
+                        if current == quote
+                            && char_at(index + 1) == Some(quote)
+                            && char_at(index + 2) == Some(quote)
+                        {
+                            text.push(quote);
+                            text.push(quote);
+                            text.push(quote);
+                            index += 3;
+                            closed = true;
+                            break;
+                        }
+                    } else if current == quote {
+                        text.push(current);
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    if !multiline && current == '\n' {
+                        // Leave the newline for the Normal state so the line
+                        // break itself keeps the base style.
+                        break;
+                    }
+                    text.push(current);
+                    index += 1;
+                }
+                push(&mut out, &text, colored(base_style, SYNTAX_STRING_COLOR));
+                if closed || (!multiline && char_at(index) == Some('\n')) {
+                    state = SyntaxState::Normal;
+                }
+                continue;
+            }
+            SyntaxState::Normal => {}
+        }
+
         let (ch, base_style) = chars[index];
         if ch.is_whitespace() {
             push(&mut out, &ch.to_string(), base_style);
             index += 1;
             continue;
         }
-        // Comments: consume until end of line.
-        if syntax_line_comment(family, &chars, index) || (ch == '/' && chars.get(index + 1).map(|(c, _)| *c) == Some('*')) {
+        // Line comments: consume until end of line.
+        if syntax_line_comment(family, &chars, index) {
             let mut text = String::new();
             while index < chars.len() && chars[index].0 != '\n' {
                 text.push(chars[index].0);
@@ -1578,30 +1686,97 @@ fn apply_syntax_highlight(spans: Vec<RawSpan>, language: &str) -> Vec<RawSpan> {
             push(&mut out, &text, colored(base_style, SYNTAX_COMMENT_COLOR));
             continue;
         }
-        // Strings: consume to the closing quote or end of line.
-        if ch == '"' || ch == '\'' || ch == '`' {
-            let quote = ch;
+        // Block comments: open a cross-line comment state.
+        if ch == '/'
+            && char_at(index + 1) == Some('*')
+            && syntax_supports_block_comment(family)
+        {
             let mut text = String::new();
-            text.push(quote);
-            index += 1;
-            let mut escaped = false;
+            text.push('/');
+            text.push('*');
+            index += 2;
+            let mut closed = false;
             while index < chars.len() {
                 let current = chars[index].0;
                 text.push(current);
                 index += 1;
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if current == '\\' && quote != '`' {
-                    escaped = true;
-                    continue;
-                }
-                if current == quote || current == '\n' {
+                if current == '*' && char_at(index) == Some('/') {
+                    text.push('/');
+                    index += 1;
+                    closed = true;
                     break;
                 }
             }
+            push(&mut out, &text, colored(base_style, SYNTAX_COMMENT_COLOR));
+            if !closed {
+                state = SyntaxState::BlockComment;
+            }
+            continue;
+        }
+        // Strings: open a cross-line state for backticks / triple quotes.
+        if ch == '"' || ch == '\'' || ch == '`' {
+            let quote = ch;
+            let triple = family == "python"
+                && quote != '`'
+                && char_at(index + 1) == Some(quote)
+                && char_at(index + 2) == Some(quote);
+            let multiline = triple || quote == '`';
+            let escapes = quote != '`';
+            let mut text = String::new();
+            let open_len = if triple { 3 } else { 1 };
+            for _ in 0..open_len {
+                text.push(quote);
+            }
+            index += open_len;
+            let mut escaped = false;
+            let mut closed = false;
+            while index < chars.len() {
+                let current = chars[index].0;
+                if escaped {
+                    text.push(current);
+                    index += 1;
+                    escaped = false;
+                    continue;
+                }
+                if current == '\\' && escapes {
+                    text.push(current);
+                    index += 1;
+                    escaped = true;
+                    continue;
+                }
+                if triple {
+                    if current == quote
+                        && char_at(index + 1) == Some(quote)
+                        && char_at(index + 2) == Some(quote)
+                    {
+                        text.push(quote);
+                        text.push(quote);
+                        text.push(quote);
+                        index += 3;
+                        closed = true;
+                        break;
+                    }
+                } else if current == quote {
+                    text.push(current);
+                    index += 1;
+                    closed = true;
+                    break;
+                }
+                if !multiline && current == '\n' {
+                    break;
+                }
+                text.push(current);
+                index += 1;
+            }
             push(&mut out, &text, colored(base_style, SYNTAX_STRING_COLOR));
+            if !closed && multiline {
+                state = SyntaxState::String {
+                    quote,
+                    triple,
+                    multiline,
+                    escapes,
+                };
+            }
             continue;
         }
         // Numbers.
@@ -1641,49 +1816,130 @@ fn apply_syntax_highlight(spans: Vec<RawSpan>, language: &str) -> Vec<RawSpan> {
     out
 }
 
-fn detect_code_language(arena: &DomArena, node: usize) -> Option<String> {
-    let from_attrs = |target: usize| -> Option<String> {
-        for attr in ["data-lang", "data-language", "lang"] {
-            if let Some(value) = attr_value(arena, target, attr) {
-                let value = value.trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-        if let Some(class) = attr_value(arena, target, "class") {
-            for part in class.split_whitespace() {
-                if let Some(lang) = part
-                    .strip_prefix("language-")
-                    .or_else(|| part.strip_prefix("lang-"))
-                {
-                    if !lang.is_empty() {
-                        return Some(lang.to_string());
-                    }
-                }
-            }
-        }
+/// Accepts only known language families and returns a normalized lowercase
+/// language tag; unknown values fall back to plain text (`None`).
+fn normalize_code_language(candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || syntax_language_family(trimmed).is_none() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    if value.len() < prefix.len() || !value.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if value[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&value[prefix.len()..])
+    } else {
         None
-    };
-    if let Some(language) = from_attrs(node) {
+    }
+}
+
+/// Extracts a language from class tokens such as `language-go`, `lang-go`,
+/// `brush: go`, `brush:go`, `sourceCode go`, `highlight-source-go` and
+/// (optionally) a bare `<pre class="go">` token.
+fn language_from_class_tokens(class: &str, allow_plain: bool) -> Option<String> {
+    let tokens: Vec<&str> = class.split_whitespace().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some(rest) = strip_prefix_ignore_case(token, "language-")
+            .or_else(|| strip_prefix_ignore_case(token, "lang-"))
+        {
+            if let Some(language) = normalize_code_language(rest) {
+                return Some(language);
+            }
+            continue;
+        }
+        if token.eq_ignore_ascii_case("brush:") {
+            if let Some(next) = tokens.get(index + 1) {
+                if let Some(language) = normalize_code_language(next) {
+                    return Some(language);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ignore_case(token, "brush:") {
+            if let Some(language) = normalize_code_language(rest) {
+                return Some(language);
+            }
+            continue;
+        }
+        if token.eq_ignore_ascii_case("sourcecode") {
+            if let Some(next) = tokens.get(index + 1) {
+                if let Some(language) = normalize_code_language(next) {
+                    return Some(language);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ignore_case(token, "highlight-source-") {
+            if let Some(language) = normalize_code_language(rest) {
+                return Some(language);
+            }
+            continue;
+        }
+        if allow_plain {
+            if let Some(language) = normalize_code_language(token) {
+                return Some(language);
+            }
+        }
+    }
+    None
+}
+
+fn language_from_attrs(
+    arena: &DomArena,
+    target: usize,
+    allow_plain_class: bool,
+) -> Option<String> {
+    for attr in ["data-lang", "data-language", "lang"] {
+        if let Some(value) = attr_value(arena, target, attr) {
+            if let Some(language) = normalize_code_language(&value) {
+                return Some(language);
+            }
+        }
+    }
+    if let Some(class) = attr_value(arena, target, "class") {
+        if let Some(language) = language_from_class_tokens(&class, allow_plain_class) {
+            return Some(language);
+        }
+    }
+    None
+}
+
+fn detect_code_language(arena: &DomArena, node: usize) -> Option<String> {
+    if let Some(language) = language_from_attrs(arena, node, true) {
         return Some(language);
     }
-    // Search the first `<code>` descendant (skipping text nodes).
+    // Search `<pre>` descendants (e.g. `<pre><code class="language-go">`).
     let mut stack = arena.nodes[node].children.clone();
     stack.reverse();
     while let Some(current) = stack.pop() {
         if let NodeData::Element { name, .. } = &arena.nodes[current].data {
             let tag = local_tag(name);
-            if let Some(language) = from_attrs(current) {
+            let allow_plain = tag == "pre" || tag == "code";
+            if let Some(language) = language_from_attrs(arena, current, allow_plain) {
                 return Some(language);
-            }
-            if tag == "code" {
-                continue;
             }
         }
         let mut children = arena.nodes[current].children.clone();
         children.reverse();
         stack.extend(children);
+    }
+    // Wrapper elements such as `<div class="highlight-source-go"><pre>...`.
+    let mut cursor = arena.nodes[node].parent;
+    while let Some(current) = cursor {
+        if let NodeData::Element { name, .. } = &arena.nodes[current].data {
+            let tag = local_tag(name);
+            if tag == "body" || tag == "html" {
+                break;
+            }
+            if let Some(language) = language_from_attrs(arena, current, false) {
+                return Some(language);
+            }
+        }
+        cursor = arena.nodes[current].parent;
     }
     None
 }
@@ -2389,6 +2645,170 @@ func main() {
             .filter(|span| span.text.contains("main"))
             .all(|span| span.style.text_color.is_none()));
         assert!(rest.contains("main()"));
+    }
+
+    fn code_block_of(xhtml: &str) -> (String, Vec<TextSpan>, Option<String>) {
+        let blocks = sanitize_xhtml(xhtml);
+        blocks
+            .into_iter()
+            .find_map(|block| match block {
+                SemanticBlock::CodeBlock {
+                    text,
+                    spans,
+                    language,
+                    ..
+                } => Some((text, spans, language)),
+                _ => None,
+            })
+            .expect("code block must exist")
+    }
+
+    #[test]
+    fn syntax_highlight_tracks_block_comments_across_lines() {
+        let xhtml = r#"<html><body><pre><code class="language-rust">/* first line
+   still comment // not line comment
+   fn not_keyword() {}
+*/ let x = 1; // real
+</code></pre></body></html>"#;
+        let (text, spans, language) = code_block_of(xhtml);
+        assert_eq!(language.as_deref(), Some("rust"));
+        let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, text);
+
+        let comment = spans
+            .iter()
+            .find(|span| span.text.contains("still comment"))
+            .expect("multiline comment span");
+        assert_eq!(comment.style.text_color, Some(SYNTAX_COMMENT_COLOR));
+        assert!(comment.text.contains("/* first line"));
+        assert!(comment.text.contains("fn not_keyword"));
+        assert!(comment.text.contains("*/"));
+        assert!(!comment.text.contains("let x"));
+
+        let keyword = spans
+            .iter()
+            .find(|span| span.text.trim_start().starts_with("let"))
+            .expect("let keyword span");
+        assert_eq!(keyword.style.text_color, Some(SYNTAX_KEYWORD_COLOR));
+
+        let trailing = spans
+            .iter()
+            .find(|span| span.text.contains("// real"))
+            .expect("trailing line comment");
+        assert_eq!(trailing.style.text_color, Some(SYNTAX_COMMENT_COLOR));
+    }
+
+    #[test]
+    fn syntax_highlight_keeps_multiline_strings_colored() {
+        let python = r#"<html><body><pre><code class="language-python">s = """hello
+def not_a_keyword  # not a comment
+return still inside
+"""
+x = 1  # real comment
+</code></pre></body></html>"#;
+        let (text, spans, language) = code_block_of(python);
+        assert_eq!(language.as_deref(), Some("python"));
+        let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, text);
+
+        let string_span = spans
+            .iter()
+            .find(|span| span.text.contains("def not_a_keyword"))
+            .expect("triple-quoted string span");
+        assert_eq!(string_span.style.text_color, Some(SYNTAX_STRING_COLOR));
+        assert!(string_span.text.contains('\n'));
+        assert!(string_span.text.contains("# not a comment"));
+        assert!(string_span.text.contains("return still inside"));
+
+        let comment_span = spans
+            .iter()
+            .find(|span| span.text.contains("# real comment"))
+            .expect("real comment span");
+        assert_eq!(comment_span.style.text_color, Some(SYNTAX_COMMENT_COLOR));
+
+        let backtick = r#"<html><body><pre><code class="language-go">s := `line one
+func not_keyword() {} // not a comment
+line three`
+func main() {}
+</code></pre></body></html>"#;
+        let (text, spans, language) = code_block_of(backtick);
+        assert_eq!(language.as_deref(), Some("go"));
+        let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, text);
+        let raw_string = spans
+            .iter()
+            .find(|span| span.text.contains("func not_keyword"))
+            .expect("multiline backtick string span");
+        assert_eq!(raw_string.style.text_color, Some(SYNTAX_STRING_COLOR));
+        assert!(raw_string.text.contains("// not a comment"));
+        assert!(raw_string.text.contains('\n'));
+        let real_func = spans
+            .iter()
+            .find(|span| span.text == "func")
+            .expect("real func keyword");
+        assert_eq!(real_func.style.text_color, Some(SYNTAX_KEYWORD_COLOR));
+    }
+
+    #[test]
+    fn syntax_highlight_ignores_comment_markers_inside_strings() {
+        let xhtml = r#"<html><body><pre><code class="language-python">s = "http://example.com/#def return"
+# real comment
+x = 2
+</code></pre></body></html>"#;
+        let (text, spans, language) = code_block_of(xhtml);
+        assert_eq!(language.as_deref(), Some("python"));
+        let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, text);
+        let string_span = spans
+            .iter()
+            .find(|span| span.text.contains("http://example.com"))
+            .expect("string span");
+        assert_eq!(string_span.style.text_color, Some(SYNTAX_STRING_COLOR));
+        assert!(string_span.text.contains("#def return"));
+        assert!(!spans
+            .iter()
+            .any(|span| span.text.contains("def") && span.text != string_span.text));
+        let comment_span = spans
+            .iter()
+            .find(|span| span.text.contains("# real comment"))
+            .expect("real comment span");
+        assert_eq!(comment_span.style.text_color, Some(SYNTAX_COMMENT_COLOR));
+        assert!(!comment_span.text.contains("http://"));
+    }
+
+    #[test]
+    fn detects_common_code_language_markup_variants() {
+        let known_cases = [
+            r#"<html><body><pre class="sourceCode go"><code>func main() {}</code></pre></body></html>"#,
+            r#"<html><body><pre><code class="brush: go">func main() {}</code></pre></body></html>"#,
+            r#"<html><body><pre><code class="brush:go">func main() {}</code></pre></body></html>"#,
+            r#"<html><body><div class="highlight highlight-source-go"><pre>func main() {}</pre></div></body></html>"#,
+            r#"<html><body><pre class="go">func main() {}</pre></body></html>"#,
+        ];
+        for xhtml in known_cases {
+            let (text, spans, language) = code_block_of(xhtml);
+            assert_eq!(language.as_deref(), Some("go"), "fixture: {xhtml}");
+            assert_eq!(text, "func main() {}");
+            let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+            assert_eq!(joined, text);
+            let keyword = spans
+                .iter()
+                .find(|span| span.text == "func")
+                .expect("func keyword span");
+            assert_eq!(
+                keyword.style.text_color,
+                Some(SYNTAX_KEYWORD_COLOR),
+                "fixture: {xhtml}"
+            );
+        }
+
+        let unknown = r#"<html><body><pre><code class="language-unknown">func main() {}</code></pre></body></html>"#;
+        let (text, spans, language) = code_block_of(unknown);
+        assert_eq!(language, None);
+        assert_eq!(text, "func main() {}");
+        assert!(spans.iter().all(|span| span.style.text_color.is_none()));
+        let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, text);
     }
 
     #[test]

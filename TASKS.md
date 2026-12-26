@@ -10,15 +10,6 @@
 
 ## 阶段十四：语法高亮增强与交互体验升级（`vplib-reader`）
 
-- [ ] **T76：跨行语法高亮状态机与语言标记兼容**
-  - **前置依赖**：T65
-  - **目标路径**：`rust-core/crates/vplib-reader/src/sanitizer.rs`
-  - **实现要求**：
-    1. `detect_code_language` 在现有 `language-*`、`lang-*`、`data-lang`/`data-language` 之外，兼容 `class="sourceCode go"`、`class="brush: go"`（或 `brush:go`）、`highlight-source-go`、`<pre class="go">` 等常见标记；仅接受已知语言族，未知语言回退纯文本。
-    2. 轻量高亮改为跨行状态机：`/* ... */` 块注释跨行维持注释色直到 `*/`；反引号/三引号多行字符串跨行保持字符串色，其中的关键词与注释符不再误着色；字符串内的 `//`、`#` 不当作注释。
-    3. 生成 span 拼接后必须与原文逐字符一致，`char_offset` 顺序不变；已有 HTML 着色不被覆盖。
-  - **验收标准（DoD）**：单元测试覆盖多行块注释、多行字符串、字符串内注释符与 `brush: go` / `sourceCode go` 标记；`cargo check/test --workspace` 通过。
-
 - [ ] **T77：代码块语言角标与复制整段代码查询接口**
   - **前置依赖**：T65
   - **目标路径**：`rust-core/crates/vplib-reader/src/{render_pass.rs,layout.rs,selection.rs,lib.rs}`、`rust-core/crates/vplib-desktop/src/ui/reader_hud.rs`、`app/src/main/java/com/vplib/ui/reader/`（如需改 `vplib.udl` 等受保护文件，须先按 `AGENTS.md` 第 2 节获得批准）
