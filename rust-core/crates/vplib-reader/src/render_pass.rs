@@ -24,9 +24,9 @@ use thiserror::Error;
 
 use crate::dual_page::{compose_spread_plan, SpreadPageContent};
 use crate::layout::{
-    code_block_badge_label, code_block_badge_width, script_baseline_shift, LayoutGlyph,
-    LayoutLine, LayoutLineKind, PageLayout, CODE_BADGE_FONT_SIZE, CODE_BADGE_HEIGHT,
-    CODE_BADGE_HORIZONTAL_PADDING, CODE_BADGE_MARGIN,
+    code_block_badge_label, code_block_badge_width, code_line_number_text_width,
+    script_baseline_shift, LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout,
+    CODE_BADGE_FONT_SIZE, CODE_BADGE_HEIGHT, CODE_BADGE_HORIZONTAL_PADDING, CODE_BADGE_MARGIN,
 };
 use crate::sanitizer::StyleColor;
 
@@ -679,6 +679,8 @@ pub enum TextRole {
     Footer,
     /// Uppercase language badge painted on the top-right of a code block.
     CodeBadge,
+    /// Non-selectable right-aligned line number painted in a code gutter.
+    CodeLineNumber,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -785,6 +787,9 @@ pub struct PageRenderPlan {
     pub gutter_shadow_rects: Vec<ColoredRect>,
     /// Code block language badges (top-right corner capsules).
     pub code_badges: Vec<CodeBlockBadgePlan>,
+    /// Maximum horizontal overflow of non-wrapped code rows; zero when all
+    /// code fits or when wrapping is enabled.
+    pub code_overflow_extent: f32,
     pub text_lines: Vec<TextLinePlan>,
 }
 
@@ -1211,6 +1216,30 @@ pub fn build_page_plan(
         let line_base_y = padding_y + line.y;
         match &line.kind {
             LayoutLineKind::Text => {
+                // Right-aligned, non-selectable line number in the code
+                // gutter. It is painted from plan metadata only, never from
+                // `line.glyphs`, so selection/char_offset stay raw-code only.
+                if let Some(number) = line.code_line_number {
+                    let label = number.number.max(1).to_string();
+                    let number_font_size = line.font_size.max(1.0);
+                    let label_width = code_line_number_text_width(number.number, number_font_size)
+                        .max(1.0);
+                    text_lines.push(TextLinePlan {
+                        spans: vec![TextSpanPlan {
+                            text: label,
+                            bold: false,
+                            italic: false,
+                            code: true,
+                            color: theme.foreground.with_alpha(140),
+                        }],
+                        x: padding_x + number.right_x - label_width,
+                        y: line_base_y,
+                        font_size: number_font_size,
+                        line_height: line.height.max(number_font_size * 1.05),
+                        role: TextRole::CodeLineNumber,
+                        max_width: Some(label_width),
+                    });
+                }
                 // Determine whether this line sits on a dark block background
                 // (code block in night theme) so default ink stays readable.
                 let line_center_y = line_base_y + line.height * 0.5;
@@ -1520,6 +1549,7 @@ pub fn build_page_plan(
         progress_fill,
         gutter_shadow_rects: Vec::new(),
         code_badges,
+        code_overflow_extent: layout.code_overflow_extent(),
         text_lines,
     }
 }
@@ -3071,6 +3101,8 @@ mod tests {
             font_size: 18.0,
             char_offset_start: 0,
             char_offset_end: 3,
+            code_line_number: None,
+            code_overflow: false,
         };
         let line2 = LayoutLine {
             kind: LayoutLineKind::Text,
@@ -3099,6 +3131,8 @@ mod tests {
             font_size: 18.0,
             char_offset_start: 3,
             char_offset_end: 5,
+            code_line_number: None,
+            code_overflow: false,
         };
         let image_line = LayoutLine {
             kind: LayoutLineKind::Image {
@@ -3112,6 +3146,8 @@ mod tests {
             font_size: 18.0,
             char_offset_start: 5,
             char_offset_end: 6,
+            code_line_number: None,
+            code_overflow: false,
         };
         let divider_line = LayoutLine {
             kind: LayoutLineKind::Divider,
@@ -3123,6 +3159,8 @@ mod tests {
             font_size: 18.0,
             char_offset_start: 6,
             char_offset_end: 7,
+            code_line_number: None,
+            code_overflow: false,
         };
         PageLayout {
             chapter_index: 2,
@@ -3418,6 +3456,7 @@ mod tests {
             progress_fill: None,
             gutter_shadow_rects: Vec::new(),
             code_badges: Vec::new(),
+            code_overflow_extent: 0.0,
             text_lines: Vec::new(),
         };
         let quad = build_overlay_vertices(&only_highlight, [100.0, 100.0]);
@@ -3465,6 +3504,8 @@ mod tests {
             font_size: 16.0,
             char_offset_start: 0,
             char_offset_end: 1,
+            code_line_number: None,
+            code_overflow: false,
         };
         let layout = PageLayout {
             chapter_index: 0,
@@ -3560,6 +3601,8 @@ mod tests {
             font_size: 18.0,
             char_offset_start: 0,
             char_offset_end: 2,
+            code_line_number: None,
+            code_overflow: false,
         };
         let block_box = LayoutBlockBox {
             x: 0.0,
@@ -3767,6 +3810,8 @@ mod tests {
                 font_size: 18.0,
                 char_offset_start: 0,
                 char_offset_end: 4,
+                code_line_number: None,
+                code_overflow: false,
             }],
             block_boxes: Vec::new(),
         };
@@ -3787,5 +3832,108 @@ mod tests {
         let sub_line = body.iter().find(|line| line.text() == "1").expect("sub line");
         assert!((sub_line.font_size - 12.6).abs() < 0.01);
         assert!(sub_line.y > main.y, "subscript is drawn below the baseline");
+    }
+
+    #[test]
+    fn code_line_number_plans_are_non_selectable_metadata_and_overflow_reported() {
+        use crate::layout::{paginate_chapter, LayoutConfig, TextMeasurer};
+        use crate::sanitizer::{BlockStyle, SemanticBlock};
+
+        let text = "let alpha = beta + gamma + delta + epsilon + zeta + eta;\nlet y = 2;";
+        let block = SemanticBlock::CodeBlock {
+            text: text.to_string(),
+            spans: Vec::new(),
+            language: Some("rust".to_string()),
+            style: BlockStyle {
+                preserve_whitespace: true,
+                font_size_percent: 90,
+                ..BlockStyle::default()
+            },
+            char_offset: 5,
+            char_len: text.chars().count() as u64,
+        };
+        let config = LayoutConfig::new(180.0, 600.0, 18.0)
+            .with_code_block_wrap(false)
+            .with_code_line_numbers(true);
+        let pages = paginate_chapter(0, &[block], &config, &TextMeasurer::shared(), None);
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        assert!(page.lines.iter().all(|line| line.code_line_number.is_some()));
+        assert!(page.lines[0].code_overflow);
+        assert_eq!(
+            page.text(),
+            "let alpha = beta + gamma + delta + epsilon + zeta + eta;\nlet y = 2;\n"
+        );
+
+        let page_size = [240.0, 640.0];
+        let plan = build_page_plan(
+            &PageContent::new(page.clone()),
+            &ReaderTheme::parchment(),
+            page_size,
+        );
+        assert!(plan.code_overflow_extent > 0.0);
+        let numbers: Vec<&TextLinePlan> = plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::CodeLineNumber)
+            .collect();
+        assert_eq!(numbers.len(), 2);
+        assert_eq!(numbers[0].text(), "1");
+        assert_eq!(numbers[1].text(), "2");
+        assert!(numbers.iter().all(|line| line.spans.iter().all(|span| span.code)));
+        let padding_x = (page_size[0] - page.width) * 0.5;
+        for (line, number_plan) in page.lines.iter().zip(&numbers) {
+            let gap = crate::layout::code_line_number_gap(line.font_size);
+            let right_edge = number_plan.x + number_plan.max_width.unwrap_or(0.0);
+            assert!(
+                (right_edge - (padding_x + line.x - gap)).abs() < 0.05,
+                "line number is right-aligned before the code body"
+            );
+            assert!(number_plan.x >= padding_x);
+        }
+        // Line-number labels are only in CodeLineNumber plans; body text
+        // plans never include the gutter digits and keep raw code text.
+        assert!(plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::Body)
+            .any(|line| line.text().starts_with("let alpha")));
+
+        // Wrapping ON clears overflow metadata while keeping number plans.
+        let wrap_pages = paginate_chapter(
+            0,
+            &[SemanticBlock::CodeBlock {
+                text: text.to_string(),
+                spans: Vec::new(),
+                language: Some("rust".to_string()),
+                style: BlockStyle {
+                    preserve_whitespace: true,
+                    font_size_percent: 90,
+                    ..BlockStyle::default()
+                },
+                char_offset: 5,
+                char_len: text.chars().count() as u64,
+            }],
+            &config.clone().with_code_block_wrap(true),
+            &TextMeasurer::shared(),
+            None,
+        );
+        let wrap_plan = build_page_plan(
+            &PageContent::new(wrap_pages[0].clone()),
+            &ReaderTheme::parchment(),
+            page_size,
+        );
+        assert_eq!(wrap_plan.code_overflow_extent, 0.0);
+        let wrap_numbers = wrap_plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::CodeLineNumber)
+            .count();
+        assert_eq!(wrap_numbers, 2);
+        assert!(wrap_plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::Body)
+            .all(|line| !line.text().starts_with('1') && !line.text().starts_with('2')));
     }
 }

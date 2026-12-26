@@ -39,6 +39,22 @@ class ReaderFontStore(context: Context) {
         prefs.edit().putString(KEY_FONT_ID, fontId).apply()
     }
 
+    /** Code wrapping is on by default; existing reader prefs keep old keys. */
+    fun loadCodeBlockWrap(): Boolean =
+        prefs.getBoolean(KEY_CODE_BLOCK_WRAP, DEFAULT_CODE_BLOCK_WRAP)
+
+    fun saveCodeBlockWrap(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CODE_BLOCK_WRAP, enabled).apply()
+    }
+
+    /** Code line numbers are off by default (non-selectable gutter metadata). */
+    fun loadShowCodeLineNumbers(): Boolean =
+        prefs.getBoolean(KEY_SHOW_CODE_LINE_NUMBERS, DEFAULT_SHOW_CODE_LINE_NUMBERS)
+
+    fun saveShowCodeLineNumbers(show: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_CODE_LINE_NUMBERS, show).apply()
+    }
+
     /** Built-in fonts first, then imported fonts sorted by display label. */
     fun listFonts(): List<ReaderFontOption> {
         val imported = fontDir.listFiles()
@@ -144,7 +160,11 @@ class ReaderFontStore(context: Context) {
         const val PREFS_NAME = "reader_prefs"
         const val KEY_FONT_SIZE = "font_size_sp"
         const val KEY_FONT_ID = "font_id"
+        const val KEY_CODE_BLOCK_WRAP = "code_block_wrap"
+        const val KEY_SHOW_CODE_LINE_NUMBERS = "show_code_line_numbers"
         const val DEFAULT_FONT_SIZE_SP = 17
+        const val DEFAULT_CODE_BLOCK_WRAP = true
+        const val DEFAULT_SHOW_CODE_LINE_NUMBERS = false
         const val MIN_FONT_SIZE_SP = 13
         const val MAX_FONT_SIZE_SP = 28
         const val FONT_SIZE_STEP = 1

@@ -1,11 +1,14 @@
 package com.vplib.ui.reader
 
+import android.content.Context
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -13,11 +16,15 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.test.core.app.ApplicationProvider
+import com.vplib.data.parser.ReaderFontStore
 import com.vplib.data.parser.ReaderPage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -186,5 +193,111 @@ class ReaderContentScreenTest {
         }
         composeRule.waitForIdle()
         assertEquals(1, exitCount)
+    }
+
+    @Test
+    fun settingsSwitchesPersistCodeWrapAndLineNumberToggles() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        try {
+            composeRule.setContent {
+                MaterialTheme {
+                    ReaderContentScreen(
+                        bookTitle = "测试书",
+                        pages = samplePages,
+                        pageIndex = 0,
+                        loading = false,
+                        error = null,
+                        onPageChange = {},
+                    )
+                }
+            }
+            composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+                click(Offset(width * 0.5f, height * 0.5f))
+            }
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag("reader_settings_gear").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("reader_settings_gear").performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag("reader_settings_title").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeRule.onNodeWithTag("reader_import_font").assertIsDisplayed()
+            composeRule.onNodeWithTag("reader_code_block_wrap_switch").performScrollTo()
+            composeRule.onNodeWithTag("reader_code_block_wrap_state").assertTextContains("当前：折行")
+            composeRule.onNodeWithTag("reader_code_line_numbers_state").assertTextContains("当前：隐藏")
+            composeRule.onNodeWithTag("reader_code_block_wrap_switch").assertIsOn()
+            composeRule.onNodeWithTag("reader_code_line_numbers_switch").assertIsOff()
+
+            composeRule.onNodeWithTag("reader_code_block_wrap_switch").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("reader_code_block_wrap_state").assertTextContains("当前：横向滚动")
+            composeRule.onNodeWithTag("reader_code_block_wrap_switch").assertIsOff()
+            assertFalse(prefs.getBoolean(ReaderFontStore.KEY_CODE_BLOCK_WRAP, true))
+
+            composeRule.onNodeWithTag("reader_code_line_numbers_switch").performScrollTo()
+            composeRule.onNodeWithTag("reader_code_line_numbers_switch").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("reader_code_line_numbers_state").assertTextContains("当前：显示")
+            composeRule.onNodeWithTag("reader_code_line_numbers_switch").assertIsOn()
+            assertTrue(prefs.getBoolean(ReaderFontStore.KEY_SHOW_CODE_LINE_NUMBERS, false))
+        } finally {
+            prefs.edit().clear().commit()
+        }
+    }
+
+    @Test
+    fun longPressOnCodeBlockStillSelectsCleanedCodeWithNumbersAndNoWrap() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear()
+            .putBoolean(ReaderFontStore.KEY_CODE_BLOCK_WRAP, false)
+            .putBoolean(ReaderFontStore.KEY_SHOW_CODE_LINE_NUMBERS, true)
+            .commit()
+        try {
+            val codeBody = "fn main() {\n    println!(\"hi\");\n    let x = 1;\n    let y = 2;\n    return x + y;\n}"
+            val codePage = ReaderPage(
+                chapterIndex = 0,
+                startCharOffset = 40,
+                chapterTitle = "第一章",
+                text = "```rust\n$codeBody\n```",
+            )
+            var selectedText: String? = null
+            var startOffset = -1
+            var endOffset = -1
+            composeRule.setContent {
+                MaterialTheme {
+                    ReaderContentScreen(
+                        bookTitle = "代码之书",
+                        pages = listOf(codePage),
+                        pageIndex = 0,
+                        loading = false,
+                        error = null,
+                        onPageChange = {},
+                        onTextSelected = { selection ->
+                            selectedText = selection.selectedText
+                            startOffset = selection.startCharOffset.toInt()
+                            endOffset = selection.endCharOffset.toInt()
+                        },
+                    )
+                }
+            }
+            composeRule.onNodeWithTag("reader_code_line_numbers").assertIsDisplayed()
+            composeRule.onAllNodesWithTag("reader_code_line").fetchSemanticsNodes().let {
+                assertEquals(6, it.size)
+            }
+            composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+                longClick(Offset(width * 0.5f, height * 0.45f))
+            }
+            composeRule.waitForIdle()
+            assertNotNull("long press inside code block must notify selection", selectedText)
+            assertEquals(codeBody, selectedText)
+            assertEquals(40 + "```rust\n".length, startOffset)
+            assertEquals(startOffset + codeBody.length, endOffset)
+        } finally {
+            prefs.edit().clear().commit()
+        }
     }
 }

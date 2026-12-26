@@ -118,6 +118,9 @@ impl DesktopApp {
         let logical_viewport = [state.width as f32, state.height as f32];
         let mut reader = ReaderHud::new();
         reader.resize(logical_viewport[0], logical_viewport[1]);
+        reader.attach_settings_store(crate::ui::reader_hud::ReaderSettingsStore::new(
+            crate::ui::reader_hud::ReaderSettingsStore::default_path(),
+        ));
         Ok(Self {
             window: None,
             state,
@@ -893,13 +896,24 @@ impl ApplicationHandler<()> for DesktopApp {
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.controller.scene.state() == SceneState::ReadingL3 {
                     if self.reader.paging_keys_enabled() {
+                        let shift = self.modifiers.state().shift_key();
                         match delta {
-                            MouseScrollDelta::LineDelta(_, y) => {
+                            MouseScrollDelta::LineDelta(x, y) => {
+                                if self.reader.handle_code_wheel(x, y, shift) {
+                                    window.request_redraw();
+                                    return;
+                                }
                                 if y.abs() > 0.05 {
                                     self.reader.handle_wheel_delta(y);
                                 }
                             }
                             MouseScrollDelta::PixelDelta(position) => {
+                                let dx_lines = position.x as f32 / 32.0;
+                                let dy_lines = position.y as f32 / 32.0;
+                                if self.reader.handle_code_wheel(dx_lines, dy_lines, shift) {
+                                    window.request_redraw();
+                                    return;
+                                }
                                 self.reader_wheel_accum += position.y as f32;
                                 if self.reader_wheel_accum.abs() >= 24.0 {
                                     let delta = self.reader_wheel_accum;

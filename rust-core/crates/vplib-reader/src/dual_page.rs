@@ -492,15 +492,19 @@ fn merge_spread_side(
             });
         }
     }
+    target.code_overflow_extent = target
+        .code_overflow_extent
+        .max(source.code_overflow_extent);
     for line in &source.text_lines {
         let local_x = line.x;
         if local_x >= side_width {
             continue;
         }
-        let clamped_x = local_x.max(0.0);
-        let available = (side_width - clamped_x).max(1.0);
+        // Preserve negative x for horizontally panned code rows so the pan
+        // offset is not clamped back to the page edge when composing a spread.
+        let available = (side_width - local_x.max(0.0)).max(1.0);
         let mut merged: TextLinePlan = line.clone();
-        merged.x = dx + clamped_x;
+        merged.x = dx + local_x;
         merged.max_width = Some(
             merged
                 .max_width
@@ -557,6 +561,7 @@ pub fn compose_spread_plan(
             Vec::new()
         },
         code_badges: Vec::new(),
+        code_overflow_extent: 0.0,
         text_lines: Vec::new(),
     };
     if let Some(source) = left_plan.as_ref() {
@@ -759,6 +764,47 @@ impl AdaptiveSpreadLayout {
         self.apply(paginator, width, height, font_size)
     }
 
+    /// Toggles character-level code wrapping (true) vs single-line horizontal
+    /// overflow layout (false) and reflows while preserving the anchor.
+    pub fn set_code_block_wrap(
+        &mut self,
+        paginator: &Paginator,
+        code_block_wrap: bool,
+    ) -> Option<SpreadReflow> {
+        let show_numbers = self.config.show_code_line_numbers;
+        self.set_code_layout(paginator, code_block_wrap, show_numbers)
+    }
+
+    /// Toggles non-selectable right-aligned code line numbers and reflows
+    /// while preserving the anchor.
+    pub fn set_code_line_numbers(
+        &mut self,
+        paginator: &Paginator,
+        show_code_line_numbers: bool,
+    ) -> Option<SpreadReflow> {
+        let wrap = self.config.code_block_wrap;
+        self.set_code_layout(paginator, wrap, show_code_line_numbers)
+    }
+
+    /// Updates both code formatting toggles in a single reflow while
+    /// preserving the current reading anchor.
+    pub fn set_code_layout(
+        &mut self,
+        paginator: &Paginator,
+        code_block_wrap: bool,
+        show_code_line_numbers: bool,
+    ) -> Option<SpreadReflow> {
+        let [width, height] = self.viewport;
+        self.apply_with_toggles(
+            paginator,
+            width,
+            height,
+            self.font_size,
+            code_block_wrap,
+            show_code_line_numbers,
+        )
+    }
+
     fn apply(
         &mut self,
         paginator: &Paginator,
@@ -766,9 +812,33 @@ impl AdaptiveSpreadLayout {
         height: f32,
         font_size: f32,
     ) -> Option<SpreadReflow> {
+        let wrap = self.config.code_block_wrap;
+        let show_numbers = self.config.show_code_line_numbers;
+        self.apply_with_toggles(
+            paginator,
+            width,
+            height,
+            font_size,
+            wrap,
+            show_numbers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_with_toggles(
+        &mut self,
+        paginator: &Paginator,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        code_block_wrap: bool,
+        show_code_line_numbers: bool,
+    ) -> Option<SpreadReflow> {
         let previous_mode = self.mode;
         let mode = spread_mode_for_viewport(width, height);
-        let config = dual_page_layout_config(width, height, font_size);
+        let mut config = dual_page_layout_config(width, height, font_size);
+        config.code_block_wrap = code_block_wrap;
+        config.show_code_line_numbers = show_code_line_numbers;
         if self.mode == mode
             && self.viewport == [width, height]
             && self.font_size == font_size
@@ -839,6 +909,8 @@ mod tests {
             font_size: 18.0,
             char_offset_start: offset,
             char_offset_end: offset + text.chars().count() as u64,
+            code_line_number: None,
+            code_overflow: false,
         }
     }
 

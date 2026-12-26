@@ -38,6 +38,13 @@ pub struct LayoutConfig {
     pub divider_height: f32,
     /// Intrinsic pixel sizes of chapter images keyed by resource `src`.
     pub image_sizes: HashMap<String, [u32; 2]>,
+    /// When true (default) long code lines wrap at character boundaries;
+    /// when false each physical code line stays on one row and overflow is
+    /// flagged for horizontal panning by the interaction layer.
+    pub code_block_wrap: bool,
+    /// When true draws non-selectable right-aligned line numbers in the code
+    /// block's left gutter and indents the code body accordingly.
+    pub show_code_line_numbers: bool,
 }
 
 impl LayoutConfig {
@@ -52,7 +59,21 @@ impl LayoutConfig {
             image_height: 160.0,
             divider_height: 24.0,
             image_sizes: HashMap::new(),
+            code_block_wrap: true,
+            show_code_line_numbers: false,
         }
+    }
+
+    /// Toggles character-level code wrapping vs single-line overflow layout.
+    pub fn with_code_block_wrap(mut self, wrap: bool) -> Self {
+        self.code_block_wrap = wrap;
+        self
+    }
+
+    /// Toggles right-aligned code line numbers in the left gutter.
+    pub fn with_code_line_numbers(mut self, show: bool) -> Self {
+        self.show_code_line_numbers = show;
+        self
     }
 
     /// Registers an image's intrinsic pixel size so its box keeps aspect ratio.
@@ -130,6 +151,20 @@ pub struct LayoutLine {
     pub font_size: f32,
     pub char_offset_start: u64,
     pub char_offset_end: u64,
+    /// Non-selectable code line number metadata (painted by the render pass,
+    /// never present in `glyphs`, so selection offsets stay raw-code only).
+    pub code_line_number: Option<CodeLineNumber>,
+    /// True when this code row is wider than the available column (only when
+    /// code wrapping is disabled); the host can pan overflowing rows.
+    pub code_overflow: bool,
+}
+
+/// Right-aligned line number painted in the code block's left gutter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodeLineNumber {
+    pub number: u32,
+    /// Right edge of the right-aligned number in content-box coordinates.
+    pub right_x: f32,
 }
 
 impl LayoutLine {
@@ -153,6 +188,33 @@ pub const CODE_BADGE_HORIZONTAL_PADDING: f32 = 5.0;
 /// Vertical space reserved at the top of a language-tagged code block so the
 /// badge never covers the first code line.
 pub const CODE_BADGE_TOP_RESERVE: f32 = CODE_BADGE_HEIGHT + CODE_BADGE_MARGIN * 2.0;
+
+/// Monospace advance ratio used to size the non-selectable line-number gutter.
+pub const CODE_LINE_NUMBER_ADVANCE_RATIO: f32 = 0.6;
+/// Gap between the line-number gutter and the code body (em ratio).
+pub const CODE_LINE_NUMBER_GAP_RATIO: f32 = 0.6;
+/// Left padding before the widest right-aligned line number (em ratio).
+pub const CODE_LINE_NUMBER_PADDING_RATIO: f32 = 0.3;
+
+/// Total gutter width reserved left of code text for right-aligned numbers.
+pub fn code_line_number_gutter_width(total_lines: u32, font_size: f32) -> f32 {
+    let digits = total_lines.max(1).to_string().len() as f32;
+    (digits * CODE_LINE_NUMBER_ADVANCE_RATIO
+        + CODE_LINE_NUMBER_GAP_RATIO
+        + CODE_LINE_NUMBER_PADDING_RATIO)
+        * font_size.max(1.0)
+}
+
+/// Advance width of a rendered line-number string (monospace digits).
+pub fn code_line_number_text_width(number: u32, font_size: f32) -> f32 {
+    let digits = number.max(1).to_string().len() as f32;
+    digits * CODE_LINE_NUMBER_ADVANCE_RATIO * font_size.max(1.0)
+}
+
+/// Horizontal gap between the line-number right edge and the code body.
+pub fn code_line_number_gap(font_size: f32) -> f32 {
+    CODE_LINE_NUMBER_GAP_RATIO * font_size.max(1.0)
+}
 
 /// Formats a language tag for the code block corner badge (uppercase).
 pub fn code_block_badge_label(language: &str) -> String {
@@ -259,6 +321,38 @@ impl PageLayout {
             out.push('\n');
         }
         out
+    }
+
+    /// Maximum horizontal overflow beyond the page content width among code
+    /// rows laid out without wrapping. Zero when everything fits.
+    pub fn code_overflow_extent(&self) -> f32 {
+        self.lines
+            .iter()
+            .filter(|line| line.code_overflow)
+            .map(|line| (line.x + line.width - self.width).max(0.0))
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Returns a copy with horizontally overflowing code rows panned left by
+    /// `pan_x` pixels (clamped to the available overflow). Only code rows
+    /// marked `code_overflow` move; block boxes and prose stay anchored.
+    pub fn with_code_pan(&self, pan_x: f32) -> Self {
+        let max_pan = self.code_overflow_extent();
+        let pan = if pan_x.is_finite() {
+            pan_x.clamp(0.0, max_pan)
+        } else {
+            0.0
+        };
+        let mut panned = self.clone();
+        if pan <= 0.0 {
+            return panned;
+        }
+        for line in &mut panned.lines {
+            if line.code_overflow {
+                line.x -= pan;
+            }
+        }
+        panned
     }
 }
 
@@ -671,6 +765,8 @@ struct FlowLine {
     char_offset_end: u64,
     block: Option<FlowBlock>,
     table: Option<TableFlowMeta>,
+    code_line_number: Option<CodeLineNumber>,
+    code_overflow: bool,
     /// Height of the lines that must follow this line on the same page
     /// (heading keep-with-next); `0.0` when unused.
     keep_with_next: f32,
@@ -1040,6 +1136,8 @@ fn build_flow_lines(
                     char_offset_end: *char_offset + 1,
                     block: None,
                     keep_with_next: 0.0,
+                    code_line_number: None,
+                    code_overflow: false,
                     table: None,
                 });
             }
@@ -1101,6 +1199,8 @@ fn build_flow_lines(
                     char_offset_end: *char_offset + 1,
                     block: None,
                     keep_with_next: 0.0,
+                    code_line_number: None,
+                    code_overflow: false,
                     table: None,
                 });
             }
@@ -1630,7 +1730,9 @@ fn wrap_text_run(
             char_offset_end,
             block: None,
             keep_with_next: 0.0,
-                    table: None,
+            code_line_number: None,
+            code_overflow: false,
+            table: None,
         });
         if first_line && pending_force {
             pending_force = false;
@@ -1684,6 +1786,20 @@ fn glyph_metrics(
     (width, spacing)
 }
 
+fn count_code_physical_lines(chars: &[TextChar]) -> u32 {
+    if chars.is_empty() {
+        return 0;
+    }
+    let newlines = chars
+        .iter()
+        .filter(|item| item.ch == '\n' || item.ch == '\r')
+        .count() as u32;
+    let trailing_newline = chars
+        .last()
+        .is_some_and(|item| item.ch == '\n' || item.ch == '\r');
+    (newlines + u32::from(!trailing_newline)).max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_code_block(
     flow: &mut Vec<FlowLine>,
@@ -1698,6 +1814,12 @@ fn append_code_block(
     if chars.is_empty() {
         return;
     }
+    let gutter_width = if config.show_code_line_numbers {
+        code_line_number_gutter_width(count_code_physical_lines(chars), font_size)
+    } else {
+        0.0
+    };
+    let mut next_line_number = 1u32;
     let mut first_part: &[TextChar] = chars;
     let mut second_part: Option<&[TextChar]> = None;
     let mut first_force = force_break_first;
@@ -1711,14 +1833,16 @@ fn append_code_block(
             }
         }
     }
-    append_code_run(
+    next_line_number = append_code_run(
         flow,
         first_part,
         config,
         font_size,
         left_indent,
         right_indent,
+        gutter_width,
         first_force,
+        next_line_number,
     );
     if let Some(second) = second_part {
         append_code_run(
@@ -1728,8 +1852,70 @@ fn append_code_block(
             font_size,
             left_indent,
             right_indent,
+            gutter_width,
             true,
+            next_line_number,
         );
+    }
+}
+
+/// Lays out one physical code source line as a single non-wrapped row and
+/// flags horizontal overflow when it exceeds the available column width.
+#[allow(clippy::too_many_arguments)]
+fn layout_code_single_line(
+    segment: &[TextChar],
+    config: &LayoutConfig,
+    font_size: f32,
+    indent: f32,
+    available_width: f32,
+    force_break: bool,
+    line_number: Option<CodeLineNumber>,
+) -> FlowLine {
+    let mut glyphs = Vec::with_capacity(segment.len());
+    let mut x = 0.0f32;
+    let mut prev: Option<char> = None;
+    let mut prev_style: Option<TextStyle> = None;
+    let mut max_size = font_size;
+    for item in segment {
+        let (glyph_width, spacing) =
+            glyph_metrics(prev, item.ch, item.width, item.font_size, true);
+        let spacing = spacing + inline_code_spacing(prev_style, item.style, item.font_size, true);
+        max_size = max_size.max(item.font_size);
+        glyphs.push(LayoutGlyph {
+            ch: item.ch,
+            char_offset: item.char_offset,
+            x: x + spacing,
+            width: glyph_width,
+            style: item.style,
+            font_size: item.font_size,
+        });
+        x += spacing + glyph_width;
+        prev = Some(item.ch);
+        prev_style = Some(item.style);
+    }
+    let line_height = max_size * config.line_height_multiplier;
+    let char_offset_start = glyphs.first().map(|glyph| glyph.char_offset).unwrap_or(0);
+    let char_offset_end = glyphs
+        .last()
+        .map(|glyph| glyph.char_offset + 1)
+        .unwrap_or(char_offset_start + 1);
+    FlowLine {
+        kind: LayoutLineKind::Text,
+        glyphs,
+        x: indent,
+        width: x,
+        height: line_height,
+        font_size: max_size,
+        space_before: 0.0,
+        space_after: 0.0,
+        force_page_break: force_break,
+        char_offset_start,
+        char_offset_end,
+        block: None,
+        table: None,
+        code_line_number: line_number,
+        code_overflow: x > available_width + 0.001,
+        keep_with_next: 0.0,
     }
 }
 
@@ -1741,11 +1927,22 @@ fn append_code_run(
     font_size: f32,
     left_indent: f32,
     right_indent: f32,
+    gutter_width: f32,
     force_break_first: bool,
-) {
+    mut next_line_number: u32,
+) -> u32 {
     let mut line_start = 0usize;
     let mut first_line = true;
     let mut pending_force = force_break_first;
+    let code_indent = left_indent + gutter_width;
+    let number_right_x = code_indent - code_line_number_gap(font_size);
+    let make_line_number = |number: u32, show: bool| {
+        show.then_some(CodeLineNumber {
+            number,
+            right_x: number_right_x,
+        })
+    };
+    let content_width = config.content_width();
     for index in 0..=chars.len() {
         let at_end = index == chars.len();
         let is_newline = at_end || chars[index].ch == '\n' || chars[index].ch == '\r';
@@ -1753,20 +1950,46 @@ fn append_code_run(
             continue;
         }
         if index > line_start {
-            let mut lines = wrap_text_run(
-                &chars[line_start..index],
-                config,
-                font_size,
-                left_indent,
-                right_indent,
-                0.0,
-                pending_force,
-                true,
-            );
-            if !lines.is_empty() {
-                pending_force = false;
-                flow.append(&mut lines);
+            let segment = &chars[line_start..index];
+            let line_number =
+                make_line_number(next_line_number, config.show_code_line_numbers);
+            if config.code_block_wrap {
+                let mut lines = wrap_text_run(
+                    segment,
+                    config,
+                    font_size,
+                    code_indent,
+                    right_indent,
+                    0.0,
+                    pending_force,
+                    true,
+                );
+                if let Some(first) = lines.first_mut() {
+                    first.code_line_number = line_number;
+                    first.code_overflow = false;
+                }
+                if !lines.is_empty() {
+                    pending_force = false;
+                    flow.append(&mut lines);
+                }
+            } else {
+                let available = (content_width - code_indent - right_indent).max(1.0);
+                let mut line = layout_code_single_line(
+                    segment,
+                    config,
+                    font_size,
+                    code_indent,
+                    available,
+                    pending_force,
+                    line_number,
+                );
+                if !line.glyphs.is_empty() {
+                    pending_force = false;
+                    line.code_overflow = line.width > available + 0.001;
+                    flow.push(line);
+                }
             }
+            next_line_number = next_line_number.saturating_add(1);
         } else if index < chars.len() {
             // Preserve explicit empty physical lines inside a code block.
             let offset = chars[index].char_offset;
@@ -1774,10 +1997,12 @@ fn append_code_run(
                 .get(line_start)
                 .map(|item| item.font_size)
                 .unwrap_or(font_size);
+            let line_number =
+                make_line_number(next_line_number, config.show_code_line_numbers);
             flow.push(FlowLine {
                 kind: LayoutLineKind::Text,
                 glyphs: Vec::new(),
-                x: left_indent,
+                x: code_indent,
                 width: 0.0,
                 height: max_size * config.line_height_multiplier,
                 font_size: max_size,
@@ -1787,14 +2012,18 @@ fn append_code_run(
                 char_offset_start: offset,
                 char_offset_end: offset + 1,
                 block: None,
+                table: None,
+                code_line_number: line_number,
+                code_overflow: false,
                 keep_with_next: 0.0,
-                    table: None,
             });
             pending_force = false;
+            next_line_number = next_line_number.saturating_add(1);
         }
         line_start = index + 1;
         first_line = false;
     }
+    next_line_number
 }
 
 struct PlacedLine {
@@ -2115,6 +2344,8 @@ fn append_table_row(
             char_offset_end: row_id + 1,
             block: None,
             keep_with_next: 0.0,
+            code_line_number: None,
+            code_overflow: false,
             table: Some(TableFlowMeta {
                 table_id,
                 row_id,
@@ -2138,7 +2369,9 @@ fn append_table_row(
         char_offset_end: row_id + 1,
         block: None,
         keep_with_next: 0.0,
-            table: Some(TableFlowMeta {
+        code_line_number: None,
+        code_overflow: false,
+        table: Some(TableFlowMeta {
             table_id,
             row_id,
             is_header: header,
@@ -2180,6 +2413,8 @@ fn place_flow_line(
             font_size: flow_line.font_size,
             char_offset_start: flow_line.char_offset_start,
             char_offset_end: flow_line.char_offset_end,
+            code_line_number: flow_line.code_line_number,
+            code_overflow: flow_line.code_overflow,
         },
         block: flow_line.block,
         space_after,
@@ -3306,6 +3541,169 @@ mod tests {
                 )
                 .expect("hit inside script glyph box");
             assert_eq!(hit.char_offset, script_box.char_offset);
+        }
+    }
+
+    #[test]
+    fn code_wrap_toggle_controls_line_count_and_overflow_markers() {
+        let measurer = TextMeasurer::shared();
+        let long_line = "let very_long_line = compute_alpha_beta_gamma_delta_epsilon_zeta_eta_theta();";
+        let text = format!("{long_line}\nlet y = 2;");
+        let first_len = long_line.chars().count() as u64;
+
+        let wrap_config = LayoutConfig::new(180.0, 600.0, 18.0).with_code_block_wrap(true);
+        let wrap_pages = paginate_chapter(
+            0,
+            &[sample_code_block(&text, 7)],
+            &wrap_config,
+            &measurer,
+            None,
+        );
+        let wrap_lines: Vec<&LayoutLine> = wrap_pages.iter().flat_map(|page| &page.lines).collect();
+        assert!(
+            wrap_lines.len() > 2,
+            "wrapping ON must split the long source line, got {} rows",
+            wrap_lines.len()
+        );
+        assert!(wrap_lines.iter().all(|line| !line.code_overflow));
+        assert_eq!(wrap_pages[0].code_overflow_extent(), 0.0);
+        // Wrapping preserves raw glyph offsets: the long line still starts at
+        // its original block offset and wraps without inserting gutter glyphs.
+        assert_eq!(wrap_lines[0].glyphs.first().unwrap().char_offset, 7);
+        let wrapped_text: String = wrap_lines.iter().map(|line| line.text()).collect();
+        assert_eq!(
+            wrapped_text.replace('\n', ""),
+            text.replace('\n', ""),
+            "wrapping must preserve every source character"
+        );
+
+        let scroll_config = LayoutConfig::new(180.0, 600.0, 18.0).with_code_block_wrap(false);
+        let scroll_pages = paginate_chapter(
+            0,
+            &[sample_code_block(&text, 7)],
+            &scroll_config,
+            &measurer,
+            None,
+        );
+        let scroll_lines: Vec<&LayoutLine> = scroll_pages.iter().flat_map(|page| &page.lines).collect();
+        assert_eq!(scroll_lines.len(), 2, "wrap OFF lays one row per physical source line");
+        assert_eq!(scroll_lines[0].text(), long_line);
+        assert!(scroll_lines[0].code_overflow);
+        assert!(!scroll_lines[1].code_overflow);
+        assert!(scroll_pages[0].code_overflow_extent() > 0.0);
+        assert_eq!(scroll_lines[0].glyphs.first().unwrap().char_offset, 7);
+        let first_last = scroll_lines[0].glyphs.last().unwrap().char_offset;
+        let second_first = scroll_lines[1].glyphs.first().unwrap().char_offset;
+        assert_eq!(second_first, first_last + 2, "newline offset stays raw ({first_len})");
+        assert_eq!(scroll_lines[1].text(), "let y = 2;");
+    }
+
+    #[test]
+    fn code_line_numbers_are_metadata_only_and_keep_offsets_and_panning() {
+        let measurer = TextMeasurer::shared();
+        let long_line = "let very_long_line = compute_alpha_beta_gamma_delta_epsilon_zeta_eta_theta();";
+        let text = format!("{long_line}\nlet y = 2;");
+        let base = LayoutConfig::new(180.0, 600.0, 18.0).with_code_block_wrap(false);
+        let with_numbers = base.clone().with_code_line_numbers(true);
+
+        let plain_pages = paginate_chapter(0, &[sample_code_block(&text, 11)], &base, &measurer, None);
+        let number_pages =
+            paginate_chapter(0, &[sample_code_block(&text, 11)], &with_numbers, &measurer, None);
+        let plain_lines: Vec<&LayoutLine> = plain_pages.iter().flat_map(|p| &p.lines).collect();
+        let number_lines: Vec<&LayoutLine> = number_pages.iter().flat_map(|p| &p.lines).collect();
+        assert_eq!(plain_lines.len(), 2);
+        assert_eq!(number_lines.len(), 2);
+
+        let expected_gutter = code_line_number_gutter_width(2, plain_lines[0].font_size);
+        for (index, (plain, number_line)) in plain_lines.iter().zip(&number_lines).enumerate() {
+            let number = number_line.code_line_number.expect("line number metadata");
+            assert_eq!(number.number as usize, index + 1);
+            assert!(
+                (number_line.x - (plain.x + expected_gutter)).abs() < 0.01,
+                "code body shifts right by gutter width"
+            );
+            assert!(
+                (number.right_x - (number_line.x - code_line_number_gap(plain.font_size))).abs()
+                    < 0.01,
+                "line number is right-aligned inside the gutter"
+            );
+            assert_eq!(number_line.text(), plain.text(), "line numbers never enter glyph text");
+            let plain_offsets: Vec<u64> = plain.glyphs.iter().map(|g| g.char_offset).collect();
+            let number_offsets: Vec<u64> =
+                number_line.glyphs.iter().map(|g| g.char_offset).collect();
+            assert_eq!(number_offsets, plain_offsets, "char_offset stays raw-code only");
+            assert_eq!(number_line.code_overflow, plain.code_overflow);
+        }
+        // Page text excludes the metadata line numbers entirely.
+        let expected_text = "let very_long_line = compute_alpha_beta_gamma_delta_epsilon_zeta_eta_theta();\nlet y = 2;\n";
+        assert_eq!(number_pages[0].text(), expected_text);
+
+        // Horizontal pan only shifts overflowing code rows, preserving glyphs
+        // and anchors, and clamps to the layout's overflow extent.
+        let page = &number_pages[0];
+        let extent = page.code_overflow_extent();
+        assert!(extent > 0.0);
+        let half = page.with_code_pan(extent * 0.5);
+        assert!((half.lines[0].x - (page.lines[0].x - extent * 0.5)).abs() < 0.01);
+        assert!((half.lines[1].x - page.lines[1].x).abs() < 0.01);
+        assert_eq!(half.lines[0].glyphs[0].char_offset, page.lines[0].glyphs[0].char_offset);
+        assert_eq!(half.lines[0].text(), page.lines[0].text());
+        assert!(half.lines[0].code_overflow);
+        let clamped = page.with_code_pan(extent * 10.0);
+        assert!((clamped.lines[0].x - (page.lines[0].x - extent)).abs() < 0.01);
+    }
+
+    #[test]
+    fn code_block_anchor_offsets_are_identical_across_wrap_and_line_number_modes() {
+        let measurer = TextMeasurer::shared();
+        let first_line = "let first_value = 1;\n";
+        let second_line = "let second = 2;\n";
+        let third_line = "let third_value = 3;";
+        let text = format!("{first_line}{second_line}{third_line}");
+        let block_offset = 30u64;
+        let anchor = block_offset + first_line.chars().count() as u64;
+        let mut reference_offsets: Option<Vec<u64>> = None;
+
+        for (wrap, show_numbers) in [(true, false), (true, true), (false, false), (false, true)] {
+            let config = LayoutConfig::new(360.0, 400.0, 18.0)
+                .with_code_block_wrap(wrap)
+                .with_code_line_numbers(show_numbers);
+            let pages = paginate_chapter(
+                0,
+                &[sample_code_block(&text, block_offset)],
+                &config,
+                &measurer,
+                Some(anchor),
+            );
+            let anchored = pages
+                .iter()
+                .find(|page| page.char_offset_start == anchor)
+                .unwrap_or_else(|| {
+                    panic!("anchor page must start at {anchor} (wrap={wrap}, numbers={show_numbers})")
+                });
+            let first = &anchored.lines[0];
+            assert_eq!(first.glyphs[0].char_offset, anchor);
+            assert_eq!(first.text(), "let second = 2;");
+            if show_numbers {
+                let number = first.code_line_number.expect("line number metadata");
+                assert_eq!(number.number, 2);
+            } else {
+                assert!(first.code_line_number.is_none());
+            }
+
+            let offsets: Vec<u64> = pages
+                .iter()
+                .flat_map(|page| &page.lines)
+                .flat_map(|line| &line.glyphs)
+                .map(|glyph| glyph.char_offset)
+                .collect();
+            // Glyph offsets are raw code offsets (line-number glyphs never
+            // enter `glyphs`), identical for both wrap and numbering modes.
+            assert_eq!(offsets.len(), first_line.chars().count() + second_line.chars().count() + third_line.chars().count() - 2);
+            match &reference_offsets {
+                Some(reference) => assert_eq!(&offsets, reference),
+                None => reference_offsets = Some(offsets),
+            }
         }
     }
 }

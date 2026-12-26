@@ -1142,6 +1142,8 @@ mod tests {
             font_size: 18.0,
             char_offset_start: 0,
             char_offset_end: 4,
+            code_line_number: None,
+            code_overflow: false,
         };
         let line2 = LayoutLine {
             kind: LayoutLineKind::Text,
@@ -1158,6 +1160,8 @@ mod tests {
             font_size: 18.0,
             char_offset_start: 4,
             char_offset_end: 8,
+            code_line_number: None,
+            code_overflow: false,
         };
         PageLayout {
             chapter_index: 2,
@@ -1539,5 +1543,36 @@ mod tests {
         );
         assert_eq!(SelectionState::DraggingHandle.label(), "DraggingHandle");
         assert_eq!(SelectionState::MenuActive.label(), "MenuActive");
+    }
+
+    #[test]
+    fn code_line_number_metadata_is_excluded_from_selection_mapping() {
+        let mut layout = sample_layout();
+        layout.lines[0].x = 20.0;
+        layout.lines[0].code_line_number = Some(crate::layout::CodeLineNumber {
+            number: 1,
+            right_x: 14.0,
+        });
+        layout.lines[0].code_overflow = true;
+        let index = GlyphHitBoxIndex::from_page_layout(&layout, [360.0, 640.0]);
+
+        // Only raw code glyphs enter the hit-box index: no line-number digit.
+        assert_eq!(index.lines()[0].glyphs.len(), 4);
+        assert_eq!(index.text_in_range(SelectionRange::new(0, 4)), "你好世界");
+
+        // A point inside the line-number gutter (left of the indented code
+        // body) never resolves to a selectable glyph.
+        let gutter_x = 24.0 + 10.0;
+        let line_y = 32.0 + 10.0;
+        assert!(index.hit_test(gutter_x, line_y).is_none());
+        assert!(index.glyph_at_offset(99).is_none());
+
+        // Code body moved right by the gutter; offsets stay raw-code only.
+        let hit = index.hit_test(24.0 + 20.0 + 5.0, line_y).unwrap();
+        assert_eq!(hit.char_offset, 0);
+        assert_eq!(hit.ch, '你');
+        assert_eq!(index.glyph_at_offset(0).unwrap().ch, '你');
+        assert_eq!(index.glyph_at_offset(1).unwrap().ch, '好');
+        assert_eq!(index.glyph_at_offset(4).unwrap().ch, '阅');
     }
 }

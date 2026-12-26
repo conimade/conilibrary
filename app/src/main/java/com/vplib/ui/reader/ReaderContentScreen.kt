@@ -10,8 +10,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,11 +23,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,6 +61,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
@@ -117,13 +122,24 @@ fun ReaderContentScreen(
     val scope = rememberCoroutineScope()
     var fontSizeSp by remember { mutableStateOf(fontStore.loadFontSizeSp()) }
     var selectedFontId by remember { mutableStateOf(fontStore.loadFontId()) }
+    var codeBlockWrap by remember { mutableStateOf(fontStore.loadCodeBlockWrap()) }
+    var showCodeLineNumbers by remember { mutableStateOf(fontStore.loadShowCodeLineNumbers()) }
     var fonts by remember { mutableStateOf(fontStore.listFonts()) }
     var showMenu by remember { mutableStateOf(false) }
     var showSettingsPage by remember { mutableStateOf(false) }
     var importStatus by remember { mutableStateOf<String?>(null) }
     var boxOriginInRoot by remember { mutableStateOf(Offset.Zero) }
-    var textOriginInRoot by remember { mutableStateOf(Offset.Zero) }
-    var textLayoutResult by remember(safeIndex) { mutableStateOf<TextLayoutResult?>(null) }
+    val placements = remember(safeIndex, page?.text, codeBlockWrap, showCodeLineNumbers) {
+        ReaderTextPlacementRegistry()
+    }
+    val pageSegments = remember(page, codeBlockWrap, showCodeLineNumbers) {
+        val current = page
+        if (current == null) {
+            emptyList()
+        } else {
+            segmentReaderPage(current.text, ReaderCodeBlockApi.findCodeBlocks(current))
+        }
+    }
 
     val fontPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -194,9 +210,14 @@ fun ReaderContentScreen(
             .fillMaxSize()
             .background(READER_PARCHMENT)
             .testTag("reader_content_page")
-            .pointerInput(safeIndex, pages.size, showMenu) {
+            .pointerInput(safeIndex, pages.size, showMenu, placements) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    if (placements.isInCodePanArea(down.position + boxOriginInRoot)) {
+                        // Let the code block's horizontal scroll/pan handle this
+                        // drag instead of turning the page.
+                        return@awaitEachGesture
+                    }
                     val startX = down.position.x
                     val startY = down.position.y
                     val widthPx = size.width.toFloat().coerceAtLeast(1f)
@@ -253,7 +274,7 @@ fun ReaderContentScreen(
                 }
             }
             .onGloballyPositioned { boxOriginInRoot = it.positionInRoot() }
-            .pointerInput(safeIndex, pages.size, showMenu, page?.text) {
+            .pointerInput(safeIndex, pages.size, showMenu, page?.text, placements) {
                 detectTapGestures(
                     onTap = { offset ->
                         LibrarySurfaceView.notifyActiveUserActivity()
@@ -279,49 +300,48 @@ fun ReaderContentScreen(
                     },
                     onLongPress = { offset ->
                         if (!showMenu) {
-                            val layout = textLayoutResult
                             val text = page?.text
-                            if (layout != null && text != null && text.isNotEmpty()) {
-                                val textOriginInBox = textOriginInRoot - boxOriginInRoot
-                                val local = offset - textOriginInBox
-                                val raw = layout.getOffsetForPosition(local).coerceIn(0, text.length)
-                                val anchor = raw.coerceAtMost(text.length - 1).coerceAtLeast(0)
-                                val codeBlock = ReaderCodeBlockApi.codeBlockAt(page, anchor)
-                                val selection = if (codeBlock != null && codeBlock.text.isNotEmpty()) {
-                                    // Long-pressing inside a code block selects the
-                                    // whole cleaned block so the menu's Copy action
-                                    // copies the entire code block to the clipboard.
-                                    TextSelectionDto(
-                                        bookId = bookId,
-                                        chapterIndex = page.chapterIndex.toUInt(),
-                                        startCharOffset = (page.startCharOffset + codeBlock.startIndex).toUInt(),
-                                        endCharOffset = (page.startCharOffset + codeBlock.endIndex).toUInt(),
-                                        selectedText = codeBlock.text,
-                                        paragraphText = text,
-                                    )
-                                } else {
-                                    fun isWordChar(c: Char): Boolean = c.isLetterOrDigit()
-                                    var start = anchor
-                                    var end = anchor + 1
-                                    if (isWordChar(text[anchor])) {
-                                        while (start > 0 && isWordChar(text[start - 1])) start--
-                                        while (end < text.length && isWordChar(text[end])) end++
+                            if (text != null && text.isNotEmpty()) {
+                                val hit = placements.locate(offset + boxOriginInRoot)
+                                if (hit != null && hit.selectable) {
+                                    val anchor = hit.charOffset.coerceIn(0, text.length - 1)
+                                    val codeBlock = ReaderCodeBlockApi.codeBlockAt(page, anchor)
+                                    val selection = if (codeBlock != null && codeBlock.text.isNotEmpty()) {
+                                        // Long-pressing inside a code block selects the
+                                        // whole cleaned block so the menu's Copy action
+                                        // copies the entire code block to the clipboard.
+                                        TextSelectionDto(
+                                            bookId = bookId,
+                                            chapterIndex = page.chapterIndex.toUInt(),
+                                            startCharOffset = (page.startCharOffset + codeBlock.startIndex).toUInt(),
+                                            endCharOffset = (page.startCharOffset + codeBlock.endIndex).toUInt(),
+                                            selectedText = codeBlock.text,
+                                            paragraphText = text,
+                                        )
+                                    } else {
+                                        fun isWordChar(c: Char): Boolean = c.isLetterOrDigit()
+                                        var start = anchor
+                                        var end = anchor + 1
+                                        if (isWordChar(text[anchor])) {
+                                            while (start > 0 && isWordChar(text[start - 1])) start--
+                                            while (end < text.length && isWordChar(text[end])) end++
+                                        }
+                                        TextSelectionDto(
+                                            bookId = bookId,
+                                            chapterIndex = page.chapterIndex.toUInt(),
+                                            startCharOffset = (page.startCharOffset + start).toUInt(),
+                                            endCharOffset = (page.startCharOffset + end).toUInt(),
+                                            selectedText = text.substring(start, end),
+                                            paragraphText = text,
+                                        )
                                     }
-                                    TextSelectionDto(
-                                        bookId = bookId,
-                                        chapterIndex = page.chapterIndex.toUInt(),
-                                        startCharOffset = (page.startCharOffset + start).toUInt(),
-                                        endCharOffset = (page.startCharOffset + end).toUInt(),
-                                        selectedText = text.substring(start, end),
-                                        paragraphText = text,
+                                    notifyTextSelected?.invoke(selection)
+                                    Log.i(
+                                        READER_LOG_TAG,
+                                        "VplibReader: text selected start=${selection.startCharOffset} " +
+                                            "end=${selection.endCharOffset} language=${codeBlock?.language}",
                                     )
                                 }
-                                notifyTextSelected?.invoke(selection)
-                                Log.i(
-                                    READER_LOG_TAG,
-                                    "VplibReader: text selected start=${selection.startCharOffset} " +
-                                        "end=${selection.endCharOffset} language=${codeBlock?.language}",
-                                )
                             }
                         }
                     },
@@ -381,19 +401,66 @@ fun ReaderContentScreen(
                         modifier = Modifier.testTag("reader_chapter_title"),
                     )
                     Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = page.text,
-                        color = READER_INK,
-                        fontFamily = fontFamily,
-                        fontSize = fontSizeSp.sp,
-                        lineHeight = (fontSizeSp * 1.65f).sp,
-                        onTextLayout = { textLayoutResult = it },
+                    BoxWithConstraints(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .onGloballyPositioned { textOriginInRoot = it.positionInRoot() }
                             .testTag("reader_page_text"),
-                    )
+                    ) {
+                        val availableWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(vertical = 2.dp),
+                        ) {
+                            pageSegments.forEachIndexed { segmentIndex, segment ->
+                                when (segment) {
+                                    is ReaderPageSegment.Prose -> {
+                                        val prose = page.text.substring(segment.startIndex, segment.endIndex)
+                                        val key = "prose_$segmentIndex"
+                                        Text(
+                                            text = prose,
+                                            color = READER_INK,
+                                            fontFamily = fontFamily,
+                                            fontSize = fontSizeSp.sp,
+                                            lineHeight = (fontSizeSp * 1.65f).sp,
+                                            onTextLayout = { placements.registerLayout(key, it) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .onGloballyPositioned { coordinates ->
+                                                    placements.registerGeometry(
+                                                        key = key,
+                                                        coordinates = coordinates,
+                                                        charStart = segment.startIndex,
+                                                        selectable = true,
+                                                    )
+                                                }
+                                                .testTag("reader_page_prose"),
+                                        )
+                                    }
+                                    is ReaderPageSegment.Code -> {
+                                        val codeLayout = ReaderCodeLayout.layout(
+                                            text = segment.block.text,
+                                            wrap = codeBlockWrap,
+                                            showLineNumbers = showCodeLineNumbers,
+                                            fontSizePx = with(density) { fontSizeSp.sp.toPx() },
+                                            availableWidthPx = availableWidthPx,
+                                        )
+                                        ReaderCodeBlockView(
+                                            block = segment.block,
+                                            layout = codeLayout,
+                                            fontSizeSp = fontSizeSp,
+                                            codeBlockWrap = codeBlockWrap,
+                                            showLineNumbers = showCodeLineNumbers,
+                                            registry = placements,
+                                            keyPrefix = "code_$segmentIndex",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -447,6 +514,7 @@ fun ReaderContentScreen(
                         shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
                     )
                     .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 18.dp)
+                    .verticalScroll(rememberScrollState())
                     .testTag("reader_settings_menu"),
             ) {
                 if (!showSettingsPage) {
@@ -697,8 +765,311 @@ fun ReaderContentScreen(
                         modifier = Modifier.testTag("reader_font_import_status"),
                     )
                 }
+
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "代码块折行 / 横向滚动",
+                            color = READER_INK,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (codeBlockWrap) "当前：折行" else "当前：横向滚动",
+                            color = Color(0xFF7A5230),
+                            fontSize = 12.sp,
+                            modifier = Modifier.testTag("reader_code_block_wrap_state"),
+                        )
+                    }
+                    Switch(
+                        checked = codeBlockWrap,
+                        onCheckedChange = { checked ->
+                            codeBlockWrap = checked
+                            fontStore.saveCodeBlockWrap(checked)
+                            Log.i(READER_LOG_TAG, "VplibReader: code_block_wrap=$checked")
+                        },
+                        modifier = Modifier.testTag("reader_code_block_wrap_switch"),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "显示代码行号",
+                            color = READER_INK,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (showCodeLineNumbers) "当前：显示" else "当前：隐藏",
+                            color = Color(0xFF7A5230),
+                            fontSize = 12.sp,
+                            modifier = Modifier.testTag("reader_code_line_numbers_state"),
+                        )
+                    }
+                    Switch(
+                        checked = showCodeLineNumbers,
+                        onCheckedChange = { checked ->
+                            showCodeLineNumbers = checked
+                            fontStore.saveShowCodeLineNumbers(checked)
+                            Log.i(READER_LOG_TAG, "VplibReader: show_code_line_numbers=$checked")
+                        },
+                        modifier = Modifier.testTag("reader_code_line_numbers_switch"),
+                    )
+                }
             }
         }
+    }
+}
+
+/** Renders one Android code block body with optional gutter/panning. */
+@Composable
+private fun ReaderCodeBlockView(
+    block: ReaderCodeBlockHit,
+    layout: ReaderCodeBlockLayout,
+    fontSizeSp: Int,
+    codeBlockWrap: Boolean,
+    showLineNumbers: Boolean,
+    registry: ReaderTextPlacementRegistry,
+    keyPrefix: String,
+) {
+    val density = LocalDensity.current
+    val gutterDp = with(density) { layout.gutterWidthPx.toDp() }
+    val codeLineHeight = (fontSizeSp * 1.45f).sp
+    val codeBackground = Color(0xFFEDE0CB)
+    val numberColor = Color(0xFF8A735A)
+    val horizontalScroll = rememberScrollState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .background(codeBackground, RoundedCornerShape(6.dp))
+            .onGloballyPositioned { coordinates ->
+                if (layout.overflowExtentPx > 0f) {
+                    registry.registerCodePanArea("${keyPrefix}_pan", coordinates)
+                }
+            }
+            .testTag("reader_code_block"),
+    ) {
+        if (codeBlockWrap) {
+            layout.lines.forEachIndexed { index, line ->
+                val lineKey = "${keyPrefix}_line_$index"
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    if (showLineNumbers) {
+                        Text(
+                            text = line.lineNumber?.toString() ?: "",
+                            color = numberColor,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = codeLineHeight,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier
+                                .width(gutterDp)
+                                .onGloballyPositioned { coordinates ->
+                                    registry.registerBlocker("${lineKey}_number", coordinates)
+                                }
+                                .testTag("reader_code_line_number"),
+                        )
+                    }
+                    Text(
+                        text = line.text.ifEmpty { " " },
+                        color = READER_INK,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = fontSizeSp.sp,
+                        lineHeight = codeLineHeight,
+                        onTextLayout = { registry.registerLayout(lineKey, it) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .onGloballyPositioned { coordinates ->
+                                registry.registerGeometry(
+                                    key = lineKey,
+                                    coordinates = coordinates,
+                                    charStart = block.startIndex + line.startOffset,
+                                    selectable = true,
+                                )
+                            }
+                            .testTag("reader_code_line"),
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+            ) {
+                if (showLineNumbers) {
+                    Column(
+                        modifier = Modifier
+                            .width(gutterDp)
+                            .onGloballyPositioned { coordinates ->
+                                registry.registerBlocker("${keyPrefix}_gutter", coordinates)
+                            }
+                            .testTag("reader_code_line_numbers"),
+                    ) {
+                        layout.lines.forEach { line ->
+                            Text(
+                                text = line.lineNumber?.toString() ?: "",
+                                color = numberColor,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = codeLineHeight,
+                                textAlign = TextAlign.End,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(horizontalScroll),
+                ) {
+                    Column {
+                        layout.lines.forEachIndexed { index, line ->
+                            val lineKey = "${keyPrefix}_line_$index"
+                            Text(
+                                text = line.text.ifEmpty { " " },
+                                color = READER_INK,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = codeLineHeight,
+                                maxLines = 1,
+                                softWrap = false,
+                                onTextLayout = { registry.registerLayout(lineKey, it) },
+                                modifier = Modifier
+                                    .onGloballyPositioned { coordinates ->
+                                        registry.registerGeometry(
+                                            key = lineKey,
+                                            coordinates = coordinates,
+                                            charStart = block.startIndex + line.startOffset,
+                                            selectable = true,
+                                        )
+                                    }
+                                    .testTag("reader_code_line"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One selectable text span resolved from an Android long-press point. */
+private data class ReaderPlacementHit(
+    val charOffset: Int,
+    val selectable: Boolean,
+)
+
+/**
+ * Tracks per-text-node geometry on the Android reader page so long-press
+ * selection offsets remain exact for segmented prose and code rows.
+ * Line-number nodes are recorded only as blockers, never as selectable text,
+ * so gutter glyphs cannot participate in selection or shift `char_offset`.
+ */
+private class ReaderTextPlacementRegistry {
+    private data class Entry(
+        var layout: TextLayoutResult? = null,
+        var origin: Offset = Offset.Zero,
+        var size: IntSize = IntSize.Zero,
+        var charStart: Int = 0,
+        var selectable: Boolean = true,
+    )
+
+    private data class RectEntry(
+        val origin: Offset,
+        val size: IntSize,
+    )
+
+    private val entries = HashMap<String, Entry>()
+    private val blockers = HashMap<String, RectEntry>()
+    private val codePanAreas = HashMap<String, RectEntry>()
+
+    fun registerLayout(key: String, layout: TextLayoutResult) {
+        entries.getOrPut(key) { Entry() }.layout = layout
+    }
+
+    fun registerGeometry(
+        key: String,
+        coordinates: androidx.compose.ui.layout.LayoutCoordinates,
+        charStart: Int,
+        selectable: Boolean,
+    ) {
+        val entry = entries.getOrPut(key) { Entry() }
+        entry.origin = coordinates.positionInRoot()
+        entry.size = coordinates.size
+        entry.charStart = charStart
+        entry.selectable = selectable
+    }
+
+    fun registerBlocker(
+        key: String,
+        coordinates: androidx.compose.ui.layout.LayoutCoordinates,
+    ) {
+        blockers[key] = RectEntry(coordinates.positionInRoot(), coordinates.size)
+    }
+
+    fun registerCodePanArea(
+        key: String,
+        coordinates: androidx.compose.ui.layout.LayoutCoordinates,
+    ) {
+        codePanAreas[key] = RectEntry(coordinates.positionInRoot(), coordinates.size)
+    }
+
+    fun isInCodePanArea(rootPosition: Offset): Boolean =
+        codePanAreas.values.any { contains(it.origin, it.size, rootPosition) }
+
+    fun locate(rootPosition: Offset): ReaderPlacementHit? {
+        if (blockers.values.any { contains(it.origin, it.size, rootPosition) }) {
+            return null
+        }
+        val active = entries.values.filter {
+            it.layout != null && it.size.width > 0 && it.size.height > 0
+        }
+        if (active.isEmpty()) return null
+        val chosen = active.firstOrNull { contains(it.origin, it.size, rootPosition) }
+            ?: active.minByOrNull { distanceSquared(it, rootPosition) }
+            ?: return null
+        val layout = chosen.layout ?: return null
+        val length = layout.layoutInput.text.length
+        if (length <= 0) return null
+        val local = Offset(
+            rootPosition.x - chosen.origin.x,
+            rootPosition.y - chosen.origin.y,
+        )
+        val indexInText = layout.getOffsetForPosition(local).coerceIn(0, length - 1)
+        return ReaderPlacementHit(
+            charOffset = chosen.charStart + indexInText,
+            selectable = chosen.selectable,
+        )
+    }
+
+    private fun contains(origin: Offset, size: IntSize, point: Offset): Boolean =
+        point.x >= origin.x &&
+            point.y >= origin.y &&
+            point.x <= origin.x + size.width &&
+            point.y <= origin.y + size.height
+
+    private fun distanceSquared(entry: Entry, point: Offset): Float {
+        val clampedX = point.x.coerceIn(entry.origin.x, entry.origin.x + entry.size.width)
+        val clampedY = point.y.coerceIn(entry.origin.y, entry.origin.y + entry.size.height)
+        val dx = point.x - clampedX
+        val dy = point.y - clampedY
+        return dx * dx + dy * dy
     }
 }
 

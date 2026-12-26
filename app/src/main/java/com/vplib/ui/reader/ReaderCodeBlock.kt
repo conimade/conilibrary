@@ -40,6 +40,33 @@ object ReaderCodeBlockApi {
     }
 
     /**
+     * Enumerates the disjoint whole code blocks on [page] in reading order.
+     * Returned `startIndex`/`endIndex` are page-local code-body ranges whose
+     * substring equals each hit's cleaned `text`; surrounding fence lines stay
+     * in the page's prose ranges.
+     */
+    fun findCodeBlocks(page: ReaderPage): List<ReaderCodeBlockHit> {
+        val text = page.text
+        if (text.isEmpty()) return emptyList()
+        val found = ArrayList<ReaderCodeBlockHit>()
+        val seen = HashSet<Pair<Int, Int>>()
+        var cursor = 0
+        while (cursor < text.length) {
+            val hit = codeBlockAt(text, cursor)
+            if (hit != null) {
+                val key = hit.startIndex to hit.endIndex
+                if (hit.startIndex >= 0 && hit.endIndex <= text.length && seen.add(key)) {
+                    found.add(hit.copy(charOffset = page.startCharOffset + hit.startIndex))
+                }
+                cursor = maxOf(cursor + 1, hit.endIndex)
+            } else {
+                cursor += 1
+            }
+        }
+        return found.sortedBy { it.startIndex }
+    }
+
+    /**
      * Returns the whole code block under [charOffset] in [text], or null when
      * the point is outside any recognized code block. Supports Markdown-style
      * fenced blocks (with optional language info string) and indented or

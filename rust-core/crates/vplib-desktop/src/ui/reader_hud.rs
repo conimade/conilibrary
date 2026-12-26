@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Pos2, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use vplib_reader::{
@@ -30,7 +31,7 @@ use vplib_reader::{
     CodeBlockHit, GlyphHitBoxIndex, HighlightRange, PageContent, PageLayout, PageRenderPlan,
     PageSpreadMode, Paginator, PaginatorBook, ReaderChrome, ReaderTextSelection, ReaderTheme,
     ReadingAnchor, Rect, RgbaColor, SelectionController, SelectionHandle, SelectionRange,
-    SelectionState, SelectionVisual, SpreadSide, SpreadViewport, WavyUnderlineRange,
+    SelectionState, SelectionVisual, SpreadSide, SpreadViewport, TextRole, WavyUnderlineRange,
     spread_pair_for_page,
 };
 
@@ -46,6 +47,106 @@ pub const NOTE_STYLE_NOTE: &str = "NOTE";
 pub const DEFAULT_READER_FONT_SIZE: f32 = 18.0;
 const MIN_READER_FONT_SIZE: f32 = 10.0;
 const MAX_READER_FONT_SIZE: f32 = 48.0;
+
+/// Persisted desktop reader settings file name (atomic JSON store).
+pub const READER_SETTINGS_FILE: &str = "reader_settings.json";
+pub const DEFAULT_CODE_BLOCK_WRAP: bool = true;
+pub const DEFAULT_SHOW_CODE_LINE_NUMBERS: bool = false;
+
+/// Reader typography/interaction toggles persisted across sessions.
+///
+/// Missing fields in older JSON files fall back to the struct defaults
+/// (`code_block_wrap = true`, `show_code_line_numbers = false`) without
+/// rewriting or discarding the existing fields, so migration is lossless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReaderSettings {
+    pub code_block_wrap: bool,
+    pub show_code_line_numbers: bool,
+}
+
+impl Default for ReaderSettings {
+    fn default() -> Self {
+        Self {
+            code_block_wrap: DEFAULT_CODE_BLOCK_WRAP,
+            show_code_line_numbers: DEFAULT_SHOW_CODE_LINE_NUMBERS,
+        }
+    }
+}
+
+impl ReaderSettings {
+    pub fn sanitized(self) -> Self {
+        self
+    }
+}
+
+/// Errors produced while persisting reader settings.
+#[derive(Debug, Error)]
+pub enum ReaderSettingsStoreError {
+    #[error("failed to serialize reader settings: {0}")]
+    Serialize(#[from] serde_json::Error),
+    #[error("failed to atomically write reader settings: {0}")]
+    Atomic(#[from] vplib_sync::atomic_fs::AtomicFsError),
+}
+
+/// Atomic JSON settings store using the shared crash-safe writer
+/// (`.tmp -> verify/fsync -> .bak -> rename`), never overwriting in place.
+#[derive(Debug, Clone)]
+pub struct ReaderSettingsStore {
+    path: PathBuf,
+}
+
+impl ReaderSettingsStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Default `%APPDATA%\ConiLibrary\reader_settings.json` path with
+    /// XDG/home fallbacks matching `window_state`.
+    pub fn default_path() -> PathBuf {
+        let file_name = READER_SETTINGS_FILE;
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata)
+                .join(crate::window_state::APP_DATA_DIR)
+                .join(file_name);
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg)
+                .join(crate::window_state::APP_DATA_DIR)
+                .join(file_name);
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join(crate::window_state::APP_DATA_DIR)
+                .join(file_name);
+        }
+        std::env::temp_dir()
+            .join(crate::window_state::APP_DATA_DIR)
+            .join(file_name)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Loads saved settings. Missing, corrupt or partial files fall back to
+    /// safe defaults per missing field without deleting the old file.
+    pub fn load(&self) -> ReaderSettings {
+        fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<ReaderSettings>(&text).ok())
+            .map(ReaderSettings::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, settings: &ReaderSettings) -> Result<(), ReaderSettingsStoreError> {
+        let bytes = serde_json::to_vec_pretty(settings)?;
+        vplib_sync::atomic_fs::atomic_write(&self.path, &bytes)?;
+        Ok(())
+    }
+}
 
 /// Errors surfaced while opening a book or persisting annotations.
 #[derive(Debug, Error)]
@@ -81,6 +182,13 @@ struct NoteEditor {
     draft: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CodePanDrag {
+    side: SpreadSide,
+    start_pointer_x: f32,
+    start_pan_x: f32,
+}
+
 struct ReaderSession {
     book_id: i64,
     title: String,
@@ -93,6 +201,10 @@ struct ReaderSession {
     selection: Option<ActiveSelection>,
     editing_note: Option<NoteEditor>,
     notice: Option<String>,
+    /// Horizontal cumulative pan offset for overflowing non-wrapped code rows.
+    code_pan_x: f32,
+    /// Active horizontal drag on an overflowing code row (never selection).
+    code_pan_drag: Option<CodePanDrag>,
 }
 
 impl ReaderSession {
@@ -119,18 +231,61 @@ impl ReaderSession {
             let (left, right) = spread_pair_for_page(self.current_page_index());
             let mut visible = Vec::new();
             if let Some(page) = pages.get(left) {
-                visible.push((SpreadSide::Left, page.clone()));
+                visible.push((
+                    SpreadSide::Left,
+                    page.with_code_pan(self.code_pan_x),
+                ));
             }
             if let Some(page) = pages.get(right) {
-                visible.push((SpreadSide::Right, page.clone()));
+                visible.push((
+                    SpreadSide::Right,
+                    page.with_code_pan(self.code_pan_x),
+                ));
             }
             visible
         } else {
             pages
                 .get(self.current_page_index())
-                .map(|page| vec![(SpreadSide::Left, page.clone())])
+                .map(|page| {
+                    vec![(
+                        SpreadSide::Left,
+                        page.with_code_pan(self.code_pan_x),
+                    )]
+                })
                 .unwrap_or_default()
         }
+    }
+
+    fn current_page_indices(&self) -> Vec<usize> {
+        let pages = self.chapter_pages(self.current_chapter());
+        let Some(pages) = pages else {
+            return Vec::new();
+        };
+        let current = self.current_page_index();
+        if self.layout.is_dual() {
+            let (left, right) = spread_pair_for_page(current);
+            [Some(left), Some(right)]
+                .into_iter()
+                .flatten()
+                .filter(|index| *index < pages.len())
+                .collect()
+        } else if current < pages.len() {
+            vec![current]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Maximum horizontal overflow across visible pages (unpanned layouts).
+    fn current_code_overflow_extent(&self) -> f32 {
+        let Some(pages) = self.chapter_pages(self.current_chapter()) else {
+            return 0.0;
+        };
+        self.current_page_indices()
+            .into_iter()
+            .filter_map(|index| pages.get(index))
+            .map(PageLayout::code_overflow_extent)
+            .fold(0.0f32, f32::max)
     }
 
     fn page_progress(
@@ -188,7 +343,12 @@ impl ReaderSession {
             progress * 100.0
         );
         let chrome = ReaderChrome::new(header, footer).with_progress(progress as f32);
-        let mut content = PageContent::new(page.clone()).with_chrome(chrome);
+        let layout = if self.code_pan_x > 0.0 {
+            page.with_code_pan(self.code_pan_x)
+        } else {
+            page.clone()
+        };
+        let mut content = PageContent::new(layout).with_chrome(chrome);
         for note in &self.notes {
             if note.is_deleted || note.book_id != self.book_id {
                 continue;
@@ -240,6 +400,10 @@ pub struct ReaderHud {
     /// Clipboard text queued by a code-block copy request; flushed with
     /// `egui::Context::copy_text` on the next draw.
     pending_clipboard: Option<String>,
+    /// Reader code display toggles (wrapping vs horizontal pan, line numbers).
+    settings: ReaderSettings,
+    /// Optional atomic JSON store; when attached every toggle persists there.
+    settings_store: Option<ReaderSettingsStore>,
 }
 
 impl Default for ReaderHud {
@@ -259,7 +423,143 @@ impl ReaderHud {
             exit_requested: false,
             ui_regions: Vec::new(),
             pending_clipboard: None,
+            settings: ReaderSettings::default(),
+            settings_store: None,
         }
+    }
+
+    /// Creates a HUD that loads and persists reader settings in `store`.
+    pub fn with_settings_store(mut self, store: ReaderSettingsStore) -> Self {
+        self.settings = store.load();
+        self.settings_store = Some(store);
+        self
+    }
+
+    /// Attaches a settings store, loading its saved toggles and reflowing an
+    /// active session without touching the reading anchor.
+    pub fn attach_settings_store(&mut self, store: ReaderSettingsStore) {
+        self.settings = store.load();
+        self.settings_store = Some(store);
+        self.apply_reader_settings();
+    }
+
+    /// Current persisted reader display settings.
+    pub fn settings(&self) -> ReaderSettings {
+        self.settings
+    }
+
+    /// Toggles character-level code wrapping vs single-line horizontal pan.
+    pub fn set_code_block_wrap(&mut self, wrap: bool) {
+        if self.settings.code_block_wrap == wrap {
+            return;
+        }
+        self.settings.code_block_wrap = wrap;
+        self.reset_code_pan();
+        self.apply_reader_settings();
+        self.persist_reader_settings();
+    }
+
+    pub fn toggle_code_block_wrap(&mut self) {
+        let next = !self.settings.code_block_wrap;
+        self.set_code_block_wrap(next);
+    }
+
+    /// Toggles non-selectable right-aligned code line numbers.
+    pub fn set_code_line_numbers(&mut self, show: bool) {
+        if self.settings.show_code_line_numbers == show {
+            return;
+        }
+        self.settings.show_code_line_numbers = show;
+        self.apply_reader_settings();
+        self.persist_reader_settings();
+    }
+
+    pub fn toggle_code_line_numbers(&mut self) {
+        let next = !self.settings.show_code_line_numbers;
+        self.set_code_line_numbers(next);
+    }
+
+    fn persist_reader_settings(&mut self) {
+        if let Some(store) = self.settings_store.as_ref() {
+            let _ = store.save(&self.settings);
+        }
+    }
+
+    fn apply_reader_settings(&mut self) {
+        let wrap = self.settings.code_block_wrap;
+        let show_numbers = self.settings.show_code_line_numbers;
+        self.reset_code_pan();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session
+            .layout
+            .set_code_layout(&session.paginator, wrap, show_numbers)
+            .is_some()
+        {
+            session.selection = None;
+            session.notice = Some(format!(
+                "代码显示：{}，行号{}",
+                if wrap { "折行" } else { "横向滚动" },
+                if show_numbers { "开" } else { "关" }
+            ));
+        }
+    }
+
+    fn reset_code_pan(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.code_pan_x = 0.0;
+            session.code_pan_drag = None;
+        }
+    }
+
+    /// Current horizontal pan offset for overflowing non-wrapped code rows.
+    pub fn code_pan_x(&self) -> f32 {
+        self.session
+            .as_ref()
+            .map(|session| session.code_pan_x)
+            .unwrap_or(0.0)
+    }
+
+    /// Maximum horizontal overflow of the visible page(s).
+    pub fn code_overflow_extent(&self) -> f32 {
+        self.session
+            .as_ref()
+            .map(ReaderSession::current_code_overflow_extent)
+            .unwrap_or(0.0)
+    }
+
+    /// Sets the horizontal pan offset (clamped to the current overflow).
+    pub fn set_code_pan(&mut self, pan_x: f32) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let max_pan = session.current_code_overflow_extent();
+        session.code_pan_x = if pan_x.is_finite() {
+            pan_x.clamp(0.0, max_pan)
+        } else {
+            0.0
+        };
+        session.code_pan_drag = None;
+    }
+
+    /// Pans overflowing code rows horizontally by `delta` pixels (positive
+    /// reveals content to the right), clamped to the horizontal overflow.
+    pub fn pan_code_horizontal(&mut self, delta: f32) -> bool {
+        if !delta.is_finite() || delta == 0.0 {
+            return false;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let max_pan = session.current_code_overflow_extent();
+        if max_pan <= 0.0 {
+            return false;
+        }
+        let before = session.code_pan_x;
+        session.code_pan_x = (before + delta).clamp(0.0, max_pan);
+        session.code_pan_drag = None;
+        (session.code_pan_x - before).abs() > f32::EPSILON
     }
 
     /// Current logical viewport used for pagination and hit testing.
@@ -286,6 +586,8 @@ impl ReaderHud {
         }
         self.viewport = [width, height];
         if let Some(session) = self.session.as_mut() {
+            session.code_pan_x = 0.0;
+            session.code_pan_drag = None;
             if let Some(reflow) = session.layout.resize(&session.paginator, width, height) {
                 session.selection = None;
                 if reflow.mode_changed {
@@ -327,7 +629,12 @@ impl ReaderHud {
         self.ui_regions.clear();
         self.session = None;
         match self.open_book_inner(book_id, books_dir, database) {
-            Ok(session) => {
+            Ok(mut session) => {
+                session.layout.set_code_layout(
+                    &session.paginator,
+                    self.settings.code_block_wrap,
+                    self.settings.show_code_line_numbers,
+                );
                 self.session = Some(session);
                 Ok(())
             }
@@ -415,6 +722,8 @@ impl ReaderHud {
             selection: None,
             editing_note: None,
             notice: None,
+            code_pan_x: 0.0,
+            code_pan_drag: None,
         })
     }
 
@@ -529,6 +838,8 @@ impl ReaderHud {
             .paginator
             .set_reading_anchor(ReadingAnchor::new(chapter_index, char_offset));
         session.selection = None;
+        session.code_pan_x = 0.0;
+        session.code_pan_drag = None;
         true
     }
 
@@ -568,6 +879,8 @@ impl ReaderHud {
         };
         if moved {
             session.selection = None;
+            session.code_pan_x = 0.0;
+            session.code_pan_drag = None;
             session.notice = None;
         }
         moved
@@ -618,6 +931,8 @@ impl ReaderHud {
         };
         if moved {
             session.selection = None;
+            session.code_pan_x = 0.0;
+            session.code_pan_drag = None;
             session.notice = None;
         }
         moved
@@ -642,6 +957,8 @@ impl ReaderHud {
             .is_some()
         {
             session.selection = None;
+            session.code_pan_x = 0.0;
+            session.code_pan_drag = None;
             session.notice = Some(format!("字号 {:.0}", clamped));
         }
     }
@@ -842,6 +1159,23 @@ impl ReaderHud {
             session.selection = None;
             return;
         };
+        // Dragging on a horizontally overflowing code row pans that code
+        // horizontally instead of starting a text selection. Selection on
+        // prose/non-overflow rows is unchanged.
+        if point_on_overflow_code_row(&page, page_size, local_x, local_y) {
+            session.selection = None;
+            session.code_pan_drag = Some(CodePanDrag {
+                side,
+                start_pointer_x: x,
+                start_pan_x: session.code_pan_x,
+            });
+            return;
+        }
+        let panned_page = if session.code_pan_x > 0.0 {
+            page.with_code_pan(session.code_pan_x)
+        } else {
+            page
+        };
         let reuse = session.selection.as_ref().is_some_and(|selection| {
             selection.side == side
                 && selection.chapter_index == chapter
@@ -864,7 +1198,7 @@ impl ReaderHud {
             return;
         }
         session.selection = None;
-        let index = GlyphHitBoxIndex::from_page_layout(&page, page_size);
+        let index = GlyphHitBoxIndex::from_page_layout(&panned_page, page_size);
         let mut controller = SelectionController::new(index);
         let state = controller.on_long_press(local_x, local_y);
         if state != SelectionState::Idle && controller.range().is_some() {
@@ -884,6 +1218,22 @@ impl ReaderHud {
             .as_ref()
             .is_none_or(|session| session.editing_note.is_some())
         {
+            return;
+        }
+        if let Some(drag) = self.session.as_ref().and_then(|session| session.code_pan_drag) {
+            let max_pan = self
+                .session
+                .as_ref()
+                .map(ReaderSession::current_code_overflow_extent)
+                .unwrap_or(0.0);
+            if let Some(session) = self.session.as_mut() {
+                let proposed = drag.start_pan_x - (x - drag.start_pointer_x);
+                session.code_pan_x = if proposed.is_finite() {
+                    proposed.clamp(0.0, max_pan)
+                } else {
+                    0.0
+                };
+            }
             return;
         }
         let Some(side) = self
@@ -915,6 +1265,14 @@ impl ReaderHud {
             .session
             .as_ref()
             .is_none_or(|session| session.editing_note.is_some())
+        {
+            return;
+        }
+        if self
+            .session
+            .as_mut()
+            .and_then(|session| session.code_pan_drag.take())
+            .is_some()
         {
             return;
         }
@@ -1200,6 +1558,29 @@ impl ReaderHud {
         std::mem::take(&mut self.exit_requested)
     }
 
+    /// Handles a horizontal wheel/shift-wheel gesture while overflowing
+    /// non-wrapped code rows are visible. Returns true when the event was
+    /// consumed by horizontal code panning (page turning is suppressed).
+    pub fn handle_code_wheel(&mut self, delta_x: f32, delta_y: f32, shift: bool) -> bool {
+        if self.is_editing_note() {
+            return false;
+        }
+        let extent = self
+            .session
+            .as_ref()
+            .map(ReaderSession::current_code_overflow_extent)
+            .unwrap_or(0.0);
+        if extent <= 0.0 {
+            return false;
+        }
+        let delta = if shift { delta_y } else { delta_x };
+        if !delta.is_finite() || delta == 0.0 {
+            return false;
+        }
+        self.pan_code_horizontal(delta * 36.0);
+        true
+    }
+
     /// Handles one scroll delta in L3: positive scrolls back, negative forward.
     pub fn handle_wheel_delta(&mut self, delta_y: f32) -> bool {
         if !delta_y.is_finite() || delta_y == 0.0 || self.is_editing_note() {
@@ -1259,6 +1640,25 @@ fn egui_color(color: RgbaColor) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a)
 }
 
+fn point_on_overflow_code_row(
+    page: &PageLayout,
+    page_size: [f32; 2],
+    local_x: f32,
+    local_y: f32,
+) -> bool {
+    let padding_x = ((page_size[0] - page.width) * 0.5).max(0.0);
+    let padding_y = ((page_size[1] - page.height) * 0.5).max(0.0);
+    let content_x = local_x - padding_x;
+    let content_y = local_y - padding_y;
+    page.lines.iter().any(|line| {
+        line.code_overflow
+            && content_y >= line.y
+            && content_y <= line.y + line.height
+            && content_x >= 0.0
+            && content_x <= page.width
+    })
+}
+
 fn rect_from_reader(rect: &Rect) -> egui::Rect {
     egui::Rect::from_min_size(
         Pos2::new(rect.x, rect.y),
@@ -1289,6 +1689,8 @@ enum ReaderToolbarAction {
     NextPage,
     FontDown,
     FontUp,
+    ToggleCodeWrap,
+    ToggleCodeLineNumbers,
     ToggleBookmark,
     Exit,
 }
@@ -1312,6 +1714,8 @@ struct ReaderFrameSnapshot {
     page_label: String,
     mode_label: &'static str,
     font_size: f32,
+    code_block_wrap: bool,
+    show_code_line_numbers: bool,
     bookmarked: bool,
     has_session: bool,
     error: Option<String>,
@@ -1331,6 +1735,8 @@ impl ReaderHud {
             page_label: String::new(),
             mode_label: spread_mode_label(mode),
             font_size: DEFAULT_READER_FONT_SIZE,
+            code_block_wrap: self.settings.code_block_wrap,
+            show_code_line_numbers: self.settings.show_code_line_numbers,
             bookmarked: false,
             has_session: false,
             error: self.error.clone(),
@@ -1516,6 +1922,29 @@ impl ReaderHud {
                                 toolbar_actions.push(ReaderToolbarAction::FontUp);
                             }
                             ui.separator();
+                            let wrap_label = if snapshot.code_block_wrap {
+                                "代码：折行"
+                            } else {
+                                "代码：横向滚动"
+                            };
+                            if ui
+                                .add(egui::Button::new(wrap_label).fill(button_fill))
+                                .clicked()
+                            {
+                                toolbar_actions.push(ReaderToolbarAction::ToggleCodeWrap);
+                            }
+                            let numbers_label = if snapshot.show_code_line_numbers {
+                                "行号：开"
+                            } else {
+                                "行号：关"
+                            };
+                            if ui
+                                .add(egui::Button::new(numbers_label).fill(button_fill))
+                                .clicked()
+                            {
+                                toolbar_actions.push(ReaderToolbarAction::ToggleCodeLineNumbers);
+                            }
+                            ui.separator();
                             let bookmark_label = if snapshot.bookmarked {
                                 "★ 书签 Ctrl+B"
                             } else {
@@ -1661,6 +2090,8 @@ impl ReaderHud {
                 }
                 ReaderToolbarAction::FontDown => self.adjust_font_size(-2.0),
                 ReaderToolbarAction::FontUp => self.adjust_font_size(2.0),
+                ReaderToolbarAction::ToggleCodeWrap => self.toggle_code_block_wrap(),
+                ReaderToolbarAction::ToggleCodeLineNumbers => self.toggle_code_line_numbers(),
                 ReaderToolbarAction::ToggleBookmark => {
                     if let Err(error) = self.toggle_bookmark(database, device_id, now_ms) {
                         self.set_status_error(format!("切换书签失败：{error}"));
@@ -1840,13 +2271,34 @@ fn paint_page_plan(painter: &egui::Painter, plan: &PageRenderPlan) {
             .first()
             .map(|span| egui_color(span.color))
             .unwrap_or(Color32::from_rgb(40, 32, 24));
-        painter.text(
-            Pos2::new(line.x, line.y),
-            Align2::LEFT_TOP,
-            text,
-            FontId::new(line.font_size.max(1.0), FontFamily::Proportional),
-            color,
-        );
+        let monospace = line.role == TextRole::CodeLineNumber
+            || line.spans.iter().any(|span| span.code);
+        let family = if monospace {
+            FontFamily::Monospace
+        } else {
+            FontFamily::Proportional
+        };
+        if line.role == TextRole::CodeLineNumber {
+            // Right-align line numbers against the gutter edge (`max_width`
+            // carries the measured label width; `x + max_width` is its right
+            // edge). They are metadata-only, never selection glyphs.
+            let right_x = line.x + line.max_width.unwrap_or(0.0);
+            painter.text(
+                Pos2::new(right_x, line.y),
+                Align2::RIGHT_TOP,
+                text,
+                FontId::new(line.font_size.max(1.0), family),
+                color,
+            );
+        } else {
+            painter.text(
+                Pos2::new(line.x, line.y),
+                Align2::LEFT_TOP,
+                text,
+                FontId::new(line.font_size.max(1.0), family),
+                color,
+            );
+        }
     }
 }
 
@@ -1883,6 +2335,7 @@ mod tests {
     use crate::ui_overlay::OverlayState;
     use std::fs;
     use tempfile::TempDir;
+    use vplib_reader::{LayoutBlockBox, LayoutLine, TextLinePlan};
 
     fn sample_reader_text() -> String {
         let paragraph = "城市在清晨的雾气里慢慢醒来，图书馆的钟声穿过长廊，落在每一排书脊上。读者推门而入，翻开一本旧书，纸页间夹着昨天的批注与书签。";
@@ -1921,6 +2374,136 @@ mod tests {
             sync_version: 1,
             ..BookEntity::default()
         }
+    }
+
+    fn build_code_epub_with_code(code: &str) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+
+        fn write_zip_file<W: Write + std::io::Seek>(
+            zip: &mut zip::ZipWriter<W>,
+            name: &str,
+            data: &[u8],
+        ) {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file(name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+
+        let container = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+        let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>代码测试</dc:title>
+    <dc:language>zh-CN</dc:language>
+  </metadata>
+  <manifest>
+    <item id="chap1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="chap1"/>
+  </spine>
+</package>"#;
+        let escaped = code
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let chapter = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>第一章</title></head>
+<body>
+  <h1>第一章 代码</h1>
+  <p>下面的示例演示代码块折行与行号显示。</p>
+  <pre><code class="language-rust">{escaped}</code></pre>
+  <p>代码块后面的段落。</p>
+</body>
+</html>"#
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            write_zip_file(&mut zip, "mimetype", b"application/epub+zip");
+            write_zip_file(&mut zip, "META-INF/container.xml", container.as_bytes());
+            write_zip_file(&mut zip, "OEBPS/content.opf", opf.as_bytes());
+            write_zip_file(&mut zip, "OEBPS/chapter1.xhtml", chapter.as_bytes());
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    struct CodeReaderFixture {
+        _dir: TempDir,
+        database: Database,
+        books_dir: PathBuf,
+        store: ReaderSettingsStore,
+        hud: ReaderHud,
+    }
+
+    fn setup_code_reader(
+        code: &str,
+        initial: Option<ReaderSettings>,
+        viewport: [f32; 2],
+    ) -> CodeReaderFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        let store = ReaderSettingsStore::new(dir.path().join("reader_settings.json"));
+        if let Some(settings) = initial {
+            store.save(&settings).unwrap();
+        }
+        let mut database = Database::open(dir.path().join("reader-settings-test.db")).unwrap();
+        let epub = build_code_epub_with_code(code);
+        let content_hash = blake3::hash(&epub).to_hex().to_string();
+        let path = managed_book_path(&books_dir, &content_hash, EbookFormat::Epub);
+        fs::write(&path, &epub).unwrap();
+        let book = test_book(1, &content_hash, "READING", false, 100);
+        database.upsert_book(&book, "test-device", 100).unwrap();
+        let mut hud = ReaderHud::new().with_settings_store(store.clone());
+        hud.resize(viewport[0], viewport[1]);
+        hud.open_book(1, &books_dir, &database).unwrap();
+        CodeReaderFixture {
+            _dir: dir,
+            database,
+            books_dir,
+            store,
+            hud,
+        }
+    }
+
+    fn code_lines_in_boxes(page: &PageLayout) -> Vec<&LayoutLine> {
+        page.lines
+            .iter()
+            .filter(|line| {
+                let center_y = line.y + line.height * 0.5;
+                page.block_boxes.iter().any(|block| {
+                    block.code_text.is_some()
+                        && center_y >= block.y
+                        && center_y <= block.y + block.height
+                })
+            })
+            .collect()
+    }
+
+    fn code_page_from_hud(hud: &ReaderHud) -> (SpreadSide, PageLayout, LayoutBlockBox) {
+        let visible = hud.visible_page_layouts();
+        let (side, page) = visible
+            .iter()
+            .find(|(_, page)| page.block_boxes.iter().any(|block| block.code_text.is_some()))
+            .map(|(side, page)| (*side, page.clone()))
+            .expect("page with code block");
+        let code_box = page
+            .block_boxes
+            .iter()
+            .find(|block| block.code_text.is_some())
+            .cloned()
+            .unwrap();
+        (side, page, code_box)
     }
 
     struct ReaderFixture {
@@ -2578,5 +3161,190 @@ func main() {
             .and_then(|session| session.notice.as_deref())
             .is_some_and(|notice| notice.contains("GO")));
         assert!(!hud.copy_code_block_at(rect.x + 1.0, rect.y + 1.0));
+    }
+
+    #[test]
+    fn reader_settings_store_defaults_and_lossless_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ReaderSettingsStore::new(dir.path().join(READER_SETTINGS_FILE));
+        let defaults = store.load();
+        assert!(defaults.code_block_wrap);
+        assert!(!defaults.show_code_line_numbers);
+        assert_eq!(defaults, ReaderSettings::default());
+
+        let first = ReaderSettings {
+            code_block_wrap: false,
+            show_code_line_numbers: true,
+        };
+        store.save(&first).unwrap();
+        assert_eq!(store.load(), first);
+        let second = ReaderSettings {
+            code_block_wrap: true,
+            show_code_line_numbers: false,
+        };
+        store.save(&second).unwrap();
+        assert_eq!(store.load(), second);
+        let backup = fs::read_to_string(dir.path().join("reader_settings.json.bak")).unwrap();
+        let saved_first: ReaderSettings = serde_json::from_str(&backup).unwrap();
+        assert_eq!(saved_first, first);
+
+        // Legacy/partial JSON (missing the new toggles) loads with safe
+        // per-field defaults without rewriting or truncating the file.
+        let partial = r#"{"code_block_wrap":false}"#;
+        fs::write(store.path(), partial).unwrap();
+        let loaded = store.load();
+        assert!(!loaded.code_block_wrap);
+        assert!(!loaded.show_code_line_numbers);
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), partial);
+    }
+
+    #[test]
+    fn code_wrap_and_line_number_toggles_reflow_persist_and_preserve_offsets() {
+        let long_line = "let very_long_line = compute_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa_lambda_mu_nu_xi_omicron_pi_rho_sigma_tau();";
+        let code = format!("{long_line}\nlet y = 2;");
+        let mut fixture = setup_code_reader(&code, None, [800.0, 900.0]);
+        let store = fixture.store.clone();
+        let hud = &mut fixture.hud;
+        assert!(hud.settings().code_block_wrap);
+        assert!(!hud.settings().show_code_line_numbers);
+
+        let (side, wrap_page, _) = code_page_from_hud(hud);
+        let wrap_lines = code_lines_in_boxes(&wrap_page);
+        assert!(
+            wrap_lines.len() > 2,
+            "wrap ON splits the long source line, got {}",
+            wrap_lines.len()
+        );
+        assert!(wrap_lines
+            .iter()
+            .all(|line| !line.code_overflow && line.code_line_number.is_none()));
+        assert_eq!(wrap_page.code_overflow_extent(), 0.0);
+        let wrap_plan = hud.current_plan().unwrap();
+        assert_eq!(wrap_plan.code_overflow_extent, 0.0);
+        assert!(wrap_plan
+            .text_lines
+            .iter()
+            .all(|line| line.role != TextRole::CodeLineNumber));
+        let raw_offsets: Vec<(u64, char)> = wrap_lines
+            .iter()
+            .flat_map(|line| line.glyphs.iter().map(|glyph| (glyph.char_offset, glyph.ch)))
+            .collect();
+
+        let anchor_before = hud.session_summary().unwrap();
+        hud.set_code_block_wrap(false);
+        assert!(!hud.settings().code_block_wrap);
+        assert!(!store.load().code_block_wrap);
+        assert!(!store.load().show_code_line_numbers);
+        let anchor_after = hud.session_summary().unwrap();
+        assert_eq!(anchor_after.chapter_index, anchor_before.chapter_index);
+        assert_eq!(anchor_after.char_offset, anchor_before.char_offset);
+
+        let (_, scroll_page, _) = code_page_from_hud(hud);
+        let scroll_lines = code_lines_in_boxes(&scroll_page);
+        assert_eq!(scroll_lines.len(), 2);
+        assert_eq!(scroll_lines[0].text(), long_line);
+        assert_eq!(scroll_lines[1].text(), "let y = 2;");
+        assert!(scroll_lines[0].code_overflow);
+        assert!(!scroll_lines[1].code_overflow);
+        assert!(scroll_page.code_overflow_extent() > 0.0);
+        let scroll_offsets: Vec<(u64, char)> = scroll_lines
+            .iter()
+            .flat_map(|line| line.glyphs.iter().map(|glyph| (glyph.char_offset, glyph.ch)))
+            .collect();
+        assert_eq!(scroll_offsets, raw_offsets);
+
+        hud.set_code_line_numbers(true);
+        assert!(hud.settings().show_code_line_numbers);
+        assert!(store.load().show_code_line_numbers);
+        assert!(!store.load().code_block_wrap);
+        let (side_numbers, numbered_page, numbered_box) = code_page_from_hud(hud);
+        let numbered_lines = code_lines_in_boxes(&numbered_page);
+        assert_eq!(numbered_lines.len(), 2);
+        assert_eq!(numbered_lines[0].code_line_number.unwrap().number, 1);
+        assert_eq!(numbered_lines[1].code_line_number.unwrap().number, 2);
+        assert_eq!(numbered_lines[0].text(), long_line);
+        assert_eq!(numbered_lines[1].text(), "let y = 2;");
+        for (plain, numbered) in scroll_lines.iter().zip(&numbered_lines) {
+            let gutter = numbered.x - plain.x;
+            assert!(gutter > 0.0, "code body shifts right by the gutter");
+            assert!(numbered.code_line_number.unwrap().right_x < numbered.x);
+            assert_eq!(numbered.code_overflow, plain.code_overflow);
+        }
+        let numbered_offsets: Vec<(u64, char)> = numbered_lines
+            .iter()
+            .flat_map(|line| line.glyphs.iter().map(|glyph| (glyph.char_offset, glyph.ch)))
+            .collect();
+        assert_eq!(numbered_offsets, raw_offsets);
+
+        let numbered_plan = hud.current_plan().unwrap();
+        assert!(numbered_plan.code_overflow_extent > 0.0);
+        let number_plans: Vec<&TextLinePlan> = numbered_plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::CodeLineNumber)
+            .collect();
+        assert_eq!(number_plans.len(), 2);
+        assert_eq!(number_plans[0].text(), "1");
+        assert_eq!(number_plans[1].text(), "2");
+        let code_body_plan = numbered_plan
+            .text_lines
+            .iter()
+            .find(|line| line.role == TextRole::Body && line.text().starts_with("let very_long_line"))
+            .expect("code body text plan");
+        assert!(!code_body_plan.text().starts_with('1'));
+
+        // Panning shifts overflowing code bodies only; gutter numbers stay
+        // anchored and the raw code block query is unaffected.
+        let extent = hud.code_overflow_extent();
+        assert!(extent > 0.0);
+        let body_x_before = code_body_plan.x;
+        let number_x_before = number_plans[0].x;
+        hud.set_code_pan(extent * 0.5);
+        assert!((hud.code_pan_x() - extent * 0.5).abs() < 0.01);
+        let panned = hud.current_plan().unwrap();
+        let panned_body_x = panned
+            .text_lines
+            .iter()
+            .find(|line| line.role == TextRole::Body && line.text().starts_with("let very_long_line"))
+            .unwrap()
+            .x;
+        assert!((body_x_before - panned_body_x - extent * 0.5).abs() < 0.1);
+        let panned_number_x = panned
+            .text_lines
+            .iter()
+            .find(|line| line.role == TextRole::CodeLineNumber)
+            .unwrap()
+            .x;
+        assert!((panned_number_x - number_x_before).abs() < 0.01);
+        hud.set_code_pan(extent * 99.0);
+        assert!((hud.code_pan_x() - extent).abs() < 0.01);
+        hud.set_code_pan(0.0);
+        assert_eq!(hud.code_pan_x(), 0.0);
+
+        let spread = hud.spread_viewport();
+        let rect = if spread.mode.is_dual() {
+            spread.side_rect(side_numbers).unwrap()
+        } else {
+            spread.single_page_rect
+        };
+        let page_size = spread.page_size();
+        let padding_x = ((page_size[0] - numbered_page.width) * 0.5).max(0.0);
+        let padding_y = ((page_size[1] - numbered_page.height) * 0.5).max(0.0);
+        let x = rect.x + padding_x + numbered_box.x + numbered_box.width * 0.5;
+        let y = rect.y + padding_y + numbered_box.y + numbered_box.height * 0.5;
+        let hit = hud.code_block_at(x, y).expect("code block under pointer");
+        assert_eq!(hit.text, code);
+        assert!((hit.char_offset as u64) == numbered_lines[0].glyphs[0].char_offset);
+
+        hud.set_code_pan(extent * 0.5);
+        assert!(hud.handle_code_wheel(1.0, 0.0, false));
+        assert!(hud.code_pan_x() > extent * 0.5);
+        hud.toggle_code_line_numbers();
+        assert!(!hud.settings().show_code_line_numbers);
+        assert_eq!(hud.code_pan_x(), 0.0);
+        hud.toggle_code_block_wrap();
+        assert!(hud.settings().code_block_wrap);
+        assert!(store.load().code_block_wrap);
+        assert!(!store.load().show_code_line_numbers);
     }
 }
