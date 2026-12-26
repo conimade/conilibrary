@@ -209,9 +209,9 @@ fn mode_vertical_scroll(uv: vec2<f32>) -> vec3<f32> {
 }
 
 // Soft spine binding shadow for dual-page spreads. Mirrors SpineGutter in
-// dual_page.rs: gaussian core + quadratic falloff within +-0.028 of x = 0.5.
+// dual_page.rs: gaussian core + quadratic falloff within +-0.022 of x = 0.5.
 fn spine_gutter_shadow(uv: vec2<f32>) -> f32 {
-    let d = abs(uv.x - 0.5) / 0.028;
+    let d = abs(uv.x - 0.5) / 0.022;
     if (d >= 1.0) {
         return 0.0;
     }
@@ -296,7 +296,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     if (params.mode == 3u) {
         let gutter = spine_gutter_shadow(in.uv);
-        color = color * (1.0 - 0.55 * params.shadow_strength * gutter);
+        color = color * (1.0 - 0.16 * params.shadow_strength * gutter);
     }
     if (params.encode_srgb > 0.5) {
         color = encode_srgb(color);

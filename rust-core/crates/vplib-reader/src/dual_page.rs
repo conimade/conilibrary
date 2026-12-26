@@ -23,9 +23,10 @@ pub const DUAL_PAGE_ASPECT_THRESHOLD: f32 = 1.25;
 /// Horizontal position of the spine binding line as a viewport fraction.
 pub const SPINE_X_FRACTION: f32 = 0.5;
 /// Half width of the soft spine gutter gradient as a viewport fraction.
-pub const SPINE_GUTTER_HALF_WIDTH_FRACTION: f32 = 0.028;
-/// Peak opacity (0..=1) of the spine binding shadow.
-pub const SPINE_GUTTER_STRENGTH: f32 = 0.55;
+pub const SPINE_GUTTER_HALF_WIDTH_FRACTION: f32 = 0.022;
+/// Peak opacity (0..=1) of the spine binding shadow. Kept deliberately low so
+/// the gutter reads as a faint paper crease rather than a dark band.
+pub const SPINE_GUTTER_STRENGTH: f32 = 0.16;
 /// Shader mode value for the dual-page spread curl in `page_curl.wgsl`.
 pub const SPREAD_CURL_SHADER_MODE: u32 = 3;
 /// Number of horizontal strips used to rasterize the spine gutter gradient
@@ -374,7 +375,9 @@ impl SpineGutter {
             }
             let x = start * width + index as f32 * strip_w;
             strips.push(ColoredRect {
-                rect: Rect::new(x, 0.0, strip_w + 0.5, height),
+                // Adjacent strips must butt exactly, not overlap: overlapping
+                // translucent quads double-blend into visible dark seams.
+                rect: Rect::new(x, 0.0, strip_w, height),
                 color: RgbaColor::new(0, 0, 0, (alpha * 255.0).round() as u8),
             });
         }
@@ -1200,7 +1203,8 @@ mod tests {
     fn spine_gutter_shadow_is_centered_soft_and_bounded() {
         let gutter = SpineGutter::default();
         let center = gutter.shadow_factor(0.5);
-        assert!(center > 0.5, "center shadow should be strong: {center}");
+        assert!(center > 0.1, "center shadow should still be visible: {center}");
+        assert!(center < 0.35, "center shadow should stay subtle: {center}");
         assert!((center - SPINE_GUTTER_STRENGTH).abs() < 1e-5);
         assert_eq!(gutter.shadow_factor(0.1), 0.0);
         assert_eq!(gutter.shadow_factor(f32::NAN), 0.0);
@@ -1222,11 +1226,20 @@ mod tests {
             .max_by(|a, b| a.color.a.cmp(&b.color.a))
             .unwrap();
         assert!(peak.rect.contains(680.0, 455.0));
-        assert!(peak.color.a > 100);
+        assert!(peak.color.a > 20 && peak.color.a < 90);
         assert!(strips.iter().all(|strip| strip.rect.height == 910.0));
         assert!(strips
             .iter()
             .all(|strip| strip.rect.x >= 680.0 - 1360.0 * SPINE_GUTTER_HALF_WIDTH_FRACTION - 0.01));
+        // Adjacent translucent strips must not overlap (no double-blended seams).
+        for pair in strips.windows(2) {
+            assert!(
+                pair[0].rect.right() <= pair[1].rect.x + 1e-3,
+                "gutter strips overlap: {:?} vs {:?}",
+                pair[0].rect,
+                pair[1].rect
+            );
+        }
         assert!(gutter.shadow_strips([0.0, 0.0]).len() <= SPREAD_GUTTER_STRIPS);
     }
 
