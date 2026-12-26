@@ -1,3 +1,7 @@
+## Execution Rules
+- **Action Over Deliberation**: Do NOT spend more than 3 sentences analyzing before calling a tool. Read files, run commands, or apply edits immediately to verify assumptions.
+- **No Analysis Paralysis**: If you encounter an ambiguous design choice, pick the simplest working solution, implement it, and verify via compiler/tests rather than debating options in thought.
+- **Strict Loop Limit**: Never repeat the same reasoning step or re-read the same file without making a concrete state change.
 
 ## 🤖 AI Agent 工作区导航与必读指引（AI Agent Instructions）
 
