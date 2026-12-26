@@ -44,7 +44,7 @@ pub use pdf_bridge::{
     PDF_PIXEL_FORMAT_BGRA8888, PDF_PIXEL_FORMAT_RGBA8888,
 };
 pub use render_pass::{
-    build_page_plan, expand_wavy_stroke, ColoredRect, DecorationQuad, HighlightRange,
+    build_page_plan, expand_wavy_stroke, fit_aspect_rect, ColoredRect, DecorationQuad, HighlightRange,
     ImagePlacement, ImageUploadError, PageContent, PageCurlState, PageCurlUniform, PageRenderPlan,
     PageTurnMode, PaperStyle, ReaderChrome, ReaderRenderPass, ReaderTheme, Rect, RgbaColor,
     TextLinePlan, TextRole, TextSpanPlan, ThemeError, WaveSegment, WavyStroke,

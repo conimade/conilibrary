@@ -213,6 +213,8 @@ pub enum SemanticBlock {
     },
     Image {
         src: String,
+        width: Option<u32>,
+        height: Option<u32>,
         char_offset: u64,
         char_len: u64,
     },
@@ -422,7 +424,9 @@ impl Sanitizer {
         if tag == "img" {
             if let Some(src) = attr_value(arena, node, "src") {
                 if !src.trim().is_empty() {
-                    out.push(self.make_image(src));
+                    let width = image_dimension_attr(arena, node, "width");
+                    let height = image_dimension_attr(arena, node, "height");
+                    out.push(self.make_image(src, width, height));
                 }
             }
             return;
@@ -470,6 +474,11 @@ impl Sanitizer {
 
         if tag == "ul" || tag == "ol" {
             self.process_list(arena, rules, node, tag == "ol", &cs, out);
+            return;
+        }
+
+        if tag == "table" {
+            self.process_table(arena, rules, node, &cs, out);
             return;
         }
 
@@ -618,6 +627,98 @@ impl Sanitizer {
         }
     }
 
+    fn process_table(
+        &mut self,
+        arena: &DomArena,
+        rules: &StyleRuleMap,
+        node: usize,
+        cs: &ComputedStyle,
+        out: &mut Vec<SemanticBlock>,
+    ) {
+        let row_style = block_text_style(cs);
+        let mut rows: Vec<usize> = Vec::new();
+        collect_table_rows(arena, node, &mut rows);
+        for row in rows {
+            let mut row_raw: Vec<RawSpan> = Vec::new();
+            let mut first_cell = true;
+            for &child in &arena.nodes[row].children {
+                let NodeData::Element { name, .. } = &arena.nodes[child].data else {
+                    continue;
+                };
+                let cell_tag = local_tag(name);
+                if cell_tag != "td" && cell_tag != "th" {
+                    continue;
+                }
+                let cell_cs = compute_element_style(arena, rules, child, Some(cs));
+                let mut items = Vec::new();
+                collect_children_inline(
+                    arena,
+                    rules,
+                    child,
+                    Some(&cell_cs),
+                    None,
+                    false,
+                    &mut items,
+                );
+                let mut cell_raw: Vec<RawSpan> = Vec::new();
+                for item in items {
+                    if let InlineItem::Span(span) = item {
+                        cell_raw.push(span);
+                    }
+                }
+                let mut normalized = normalize_raw_spans(&cell_raw, false, false);
+                if normalized.is_empty() {
+                    continue;
+                }
+                if cell_tag == "th" {
+                    for span in &mut normalized {
+                        span.style.bold = true;
+                    }
+                }
+                if !first_cell {
+                    row_raw.push(RawSpan {
+                        text: "    ".to_string(),
+                        style: row_style,
+                    });
+                }
+                row_raw.extend(normalized);
+                first_cell = false;
+            }
+            if row_raw.is_empty() {
+                continue;
+            }
+            self.push_raw_paragraph(row_raw, out);
+            out.push(self.make_divider());
+        }
+    }
+
+    /// Emits an already-normalized raw span list as a paragraph, keeping
+    /// literal separator spaces intact.
+    fn push_raw_paragraph(&mut self, raw: Vec<RawSpan>, out: &mut Vec<SemanticBlock>) {
+        if raw.is_empty() {
+            return;
+        }
+        let start = self.next_char_offset;
+        let mut cursor = start;
+        let mut spans = Vec::with_capacity(raw.len());
+        for span in raw {
+            let len = span.text.chars().count() as u64;
+            spans.push(TextSpan {
+                text: span.text,
+                style: span.style,
+                char_offset: cursor,
+            });
+            cursor += len;
+        }
+        let char_len = cursor - start;
+        self.next_char_offset = cursor + 1;
+        out.push(SemanticBlock::Paragraph {
+            spans,
+            char_offset: start,
+            char_len,
+        });
+    }
+
     fn collect_code_block(
         &mut self,
         arena: &DomArena,
@@ -637,6 +738,10 @@ impl Sanitizer {
         let text: String = spans.iter().map(|span| span.text.as_str()).collect();
         if text.is_empty() {
             return None;
+        }
+        let language = detect_code_language(arena, node);
+        if let Some(lang) = language.as_deref() {
+            spans = apply_syntax_highlight(spans, lang);
         }
         let start = self.next_char_offset;
         let mut cursor = start;
@@ -658,7 +763,6 @@ impl Sanitizer {
         if style.font_size_percent == 0 {
             style.font_size_percent = 90;
         }
-        let language = detect_code_language(arena, node);
         Some(SemanticBlock::CodeBlock {
             text,
             spans: out_spans,
@@ -682,14 +786,18 @@ impl Sanitizer {
         for item in drained {
             match item {
                 InlineItem::Span(span) => spans.push(span),
-                InlineItem::Image(src) => {
+                InlineItem::Image {
+                    src,
+                    width,
+                    height,
+                } => {
                     if let Some(block) =
                         self.emit_inline_block(kind.clone(), std::mem::take(&mut spans), block_style, preserve)
                     {
                         out.push(block);
                     }
                     if !src.trim().is_empty() {
-                        out.push(self.make_image(src));
+                        out.push(self.make_image(src, width, height));
                     }
                 }
                 InlineItem::Divider => {
@@ -760,11 +868,18 @@ impl Sanitizer {
         })
     }
 
-    fn make_image(&mut self, src: String) -> SemanticBlock {
+    fn make_image(
+        &mut self,
+        src: String,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> SemanticBlock {
         let offset = self.next_char_offset;
         self.next_char_offset = offset + 1;
         SemanticBlock::Image {
             src,
+            width,
+            height,
             char_offset: offset,
             char_len: 0,
         }
@@ -797,7 +912,11 @@ struct RawSpan {
 #[derive(Debug, Clone)]
 enum InlineItem {
     Span(RawSpan),
-    Image(String),
+    Image {
+        src: String,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
     Divider,
 }
 
@@ -956,7 +1075,13 @@ fn collect_inline_items(
             }
             if tag == "img" {
                 if let Some(src) = attr_value(arena, node, "src") {
-                    out.push(InlineItem::Image(src));
+                    let width = image_dimension_attr(arena, node, "width");
+                    let height = image_dimension_attr(arena, node, "height");
+                    out.push(InlineItem::Image {
+                        src,
+                        width,
+                        height,
+                    });
                 }
                 return;
             }
@@ -1087,6 +1212,265 @@ fn collect_pre_node(
         }
         _ => {}
     }
+}
+
+fn image_dimension_attr(arena: &DomArena, node: usize, attr: &str) -> Option<u32> {
+    let value = attr_value(arena, node, attr)?;
+    let digits: String = value
+        .trim()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok().filter(|value| *value > 0)
+}
+
+fn collect_table_rows(arena: &DomArena, node: usize, out: &mut Vec<usize>) {
+    for &child in &arena.nodes[node].children {
+        if let NodeData::Element { name, .. } = &arena.nodes[child].data {
+            let tag = local_tag(name);
+            if tag == "tr" {
+                out.push(child);
+            } else if tag != "table" {
+                collect_table_rows(arena, child, out);
+            }
+        }
+    }
+}
+
+const SYNTAX_KEYWORD_COLOR: StyleColor = StyleColor::rgba(0x00, 0x33, 0xB3, 0xFF);
+const SYNTAX_STRING_COLOR: StyleColor = StyleColor::rgba(0xA3, 0x15, 0x15, 0xFF);
+const SYNTAX_COMMENT_COLOR: StyleColor = StyleColor::rgba(0x6A, 0x73, 0x7D, 0xFF);
+const SYNTAX_NUMBER_COLOR: StyleColor = StyleColor::rgba(0x09, 0x86, 0x58, 0xFF);
+
+const SYNTAX_KEYWORDS_COMMON: &[&str] = &[
+    "if", "else", "for", "while", "loop", "match", "switch", "case", "break", "continue",
+    "return", "fn", "func", "function", "def", "class", "struct", "enum", "interface", "impl",
+    "trait", "let", "const", "var", "val", "mut", "pub", "private", "public", "protected",
+    "static", "final", "import", "from", "use", "mod", "module", "package", "namespace",
+    "include", "using", "type", "typedef", "true", "false", "null", "nil", "None", "True",
+    "False", "self", "this", "super", "async", "await", "try", "catch", "except", "finally",
+    "throw", "raise", "yield", "in", "of", "as", "is", "new", "delete", "sizeof", "void",
+    "int", "float", "double", "char", "bool", "boolean", "byte", "string", "str", "String",
+    "u8", "u16", "u32", "u64", "i32", "i64", "usize", "f32", "f64", "error", "go", "chan",
+    "map", "range", "select", "defer", "where", "unsafe", "dyn", "crate", "elif", "lambda",
+    "pass", "with", "end", "then", "do", "begin", "and", "or", "not",
+];
+
+const SYNTAX_KEYWORDS_GO: &[&str] = &[
+    "package", "func", "var", "const", "type", "struct", "interface", "import", "return",
+    "if", "else", "for", "range", "go", "defer", "chan", "select", "switch", "case", "break",
+    "continue", "fallthrough", "default", "map", "nil", "true", "false", "iota", "make", "new",
+];
+
+const SYNTAX_KEYWORDS_RUST: &[&str] = &[
+    "fn", "let", "mut", "pub", "impl", "trait", "struct", "enum", "match", "use", "mod",
+    "self", "super", "crate", "where", "unsafe", "dyn", "async", "await", "move", "ref",
+    "loop", "while", "for", "in", "if", "else", "return", "break", "continue", "const",
+    "static", "type", "as", "true", "false",
+];
+
+const SYNTAX_KEYWORDS_PY: &[&str] = &[
+    "def", "class", "return", "if", "elif", "else", "for", "while", "break", "continue",
+    "import", "from", "as", "pass", "with", "try", "except", "finally", "raise", "yield",
+    "lambda", "None", "True", "False", "and", "or", "not", "in", "is", "async", "await",
+    "self", "global", "nonlocal", "del", "assert",
+];
+
+const SYNTAX_KEYWORDS_JS: &[&str] = &[
+    "function", "var", "let", "const", "class", "extends", "return", "if", "else", "for",
+    "while", "do", "switch", "case", "break", "continue", "import", "export", "from",
+    "default", "new", "this", "super", "try", "catch", "finally", "throw", "typeof",
+    "instanceof", "void", "delete", "in", "of", "async", "await", "yield", "true", "false",
+    "null", "undefined", "interface", "type", "enum", "implements", "public", "private",
+    "protected", "readonly", "static", "as",
+];
+
+const SYNTAX_KEYWORDS_SQL: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE",
+    "CREATE", "TABLE", "INDEX", "DROP", "ALTER", "JOIN", "LEFT", "RIGHT", "INNER", "ON",
+    "AND", "OR", "NOT", "NULL", "IS", "AS", "ORDER", "BY", "GROUP", "HAVING", "LIMIT",
+    "select", "from", "where", "insert", "into", "values", "update", "set", "delete", "create",
+    "table", "join", "on", "and", "or", "not", "null", "as", "order", "by", "group",
+];
+
+fn syntax_language_family(language: &str) -> Option<&'static str> {
+    let normalized = language.trim().to_ascii_lowercase();
+    let language = normalized.as_str();
+    match language {
+        "rust" | "rs" => Some("rust"),
+        "go" | "golang" => Some("go"),
+        "python" | "py" | "python3" => Some("python"),
+        "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx" => Some("js"),
+        "c" | "h" | "cpp" | "c++" | "cc" | "cxx" | "hpp" | "java" | "kotlin" | "kt"
+        | "csharp" | "cs" | "swift" | "dart" | "scala" | "php" | "objective-c" => Some("clike"),
+        "sql" => Some("sql"),
+        "sh" | "bash" | "shell" | "zsh" | "console" => Some("shell"),
+        "ruby" | "rb" => Some("python"),
+        "json" | "yaml" | "yml" | "toml" | "ini" => Some("config"),
+        "html" | "xml" | "xhtml" | "svg" => Some("markup"),
+        "css" | "scss" | "less" => Some("css"),
+        "lua" => Some("lua"),
+        _ => None,
+    }
+}
+
+fn syntax_is_keyword(family: &str, ident: &str) -> bool {
+    if SYNTAX_KEYWORDS_COMMON.contains(&ident) {
+        return true;
+    }
+    let extra: &[&str] = match family {
+        "go" => SYNTAX_KEYWORDS_GO,
+        "rust" => SYNTAX_KEYWORDS_RUST,
+        "python" | "shell" => SYNTAX_KEYWORDS_PY,
+        "js" => SYNTAX_KEYWORDS_JS,
+        "sql" => SYNTAX_KEYWORDS_SQL,
+        _ => &[],
+    };
+    extra.contains(&ident)
+}
+
+fn syntax_line_comment(family: &str, chars: &[(char, TextStyle)], index: usize) -> bool {
+    let rest_has = |prefix: &str| -> bool {
+        let mut cursor = index;
+        for expected in prefix.chars() {
+            match chars.get(cursor) {
+                Some((ch, _)) if *ch == expected => cursor += 1,
+                _ => return false,
+            }
+        }
+        true
+    };
+    if rest_has("//") || rest_has("<!--") {
+        return true;
+    }
+    match family {
+        "python" | "shell" | "config" => rest_has("#"),
+        "sql" | "lua" => rest_has("--"),
+        _ => false,
+    }
+}
+
+/// Applies lightweight rule-based syntax colours when a code block has a
+/// language but no colours from the source XHTML. The original character
+/// sequence is always preserved.
+fn apply_syntax_highlight(spans: Vec<RawSpan>, language: &str) -> Vec<RawSpan> {
+    let Some(family) = syntax_language_family(language) else {
+        return spans;
+    };
+    if spans.iter().any(|span| span.style.text_color.is_some()) {
+        return spans;
+    }
+    let mut chars: Vec<(char, TextStyle)> = Vec::new();
+    for span in &spans {
+        for ch in span.text.chars() {
+            chars.push((ch, span.style));
+        }
+    }
+    if chars.is_empty() {
+        return spans;
+    }
+
+    let mut out: Vec<RawSpan> = Vec::new();
+    let push = |out: &mut Vec<RawSpan>, text: &str, style: TextStyle| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.style == style {
+                last.text.push_str(text);
+                return;
+            }
+        }
+        out.push(RawSpan {
+            text: text.to_string(),
+            style,
+        });
+    };
+    let colored = |base: TextStyle, color: StyleColor| -> TextStyle {
+        let mut style = base;
+        style.text_color = Some(color);
+        style
+    };
+
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (ch, base_style) = chars[index];
+        if ch.is_whitespace() {
+            push(&mut out, &ch.to_string(), base_style);
+            index += 1;
+            continue;
+        }
+        // Comments: consume until end of line.
+        if syntax_line_comment(family, &chars, index) || (ch == '/' && chars.get(index + 1).map(|(c, _)| *c) == Some('*')) {
+            let mut text = String::new();
+            while index < chars.len() && chars[index].0 != '\n' {
+                text.push(chars[index].0);
+                index += 1;
+            }
+            push(&mut out, &text, colored(base_style, SYNTAX_COMMENT_COLOR));
+            continue;
+        }
+        // Strings: consume to the closing quote or end of line.
+        if ch == '"' || ch == '\'' || ch == '`' {
+            let quote = ch;
+            let mut text = String::new();
+            text.push(quote);
+            index += 1;
+            let mut escaped = false;
+            while index < chars.len() {
+                let current = chars[index].0;
+                text.push(current);
+                index += 1;
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if current == '\\' && quote != '`' {
+                    escaped = true;
+                    continue;
+                }
+                if current == quote || current == '\n' {
+                    break;
+                }
+            }
+            push(&mut out, &text, colored(base_style, SYNTAX_STRING_COLOR));
+            continue;
+        }
+        // Numbers.
+        if ch.is_ascii_digit() {
+            let mut text = String::new();
+            while index < chars.len()
+                && (chars[index].0.is_ascii_alphanumeric()
+                    || chars[index].0 == '_'
+                    || chars[index].0 == '.')
+            {
+                text.push(chars[index].0);
+                index += 1;
+            }
+            push(&mut out, &text, colored(base_style, SYNTAX_NUMBER_COLOR));
+            continue;
+        }
+        // Identifiers / keywords.
+        if ch.is_alphabetic() || ch == '_' {
+            let mut text = String::new();
+            while index < chars.len()
+                && (chars[index].0.is_alphanumeric() || chars[index].0 == '_')
+            {
+                text.push(chars[index].0);
+                index += 1;
+            }
+            let style = if syntax_is_keyword(family, &text) {
+                colored(base_style, SYNTAX_KEYWORD_COLOR)
+            } else {
+                base_style
+            };
+            push(&mut out, &text, style);
+            continue;
+        }
+        push(&mut out, &ch.to_string(), base_style);
+        index += 1;
+    }
+    out
 }
 
 fn detect_code_language(arena: &DomArena, node: usize) -> Option<String> {
@@ -1758,5 +2142,114 @@ mod tests {
                 index: 2
             }
         );
+    }
+
+    #[test]
+    fn syntax_highlights_uncolored_code_block() {
+        let xhtml = r#"<html><body><pre><code class="language-go">package main
+
+func main() {
+    fmt.Println("hi") // note
+}
+</code></pre></body></html>"#;
+        let blocks = sanitize_xhtml(xhtml);
+        let (text, spans) = blocks
+            .iter()
+            .find_map(|block| match block {
+                SemanticBlock::CodeBlock {
+                    text, spans, language, ..
+                } => {
+                    assert_eq!(language.as_deref(), Some("go"));
+                    Some((text.as_str(), spans))
+                }
+                _ => None,
+            })
+            .expect("code block");
+
+        // Concatenated spans must equal the original code text.
+        let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, text);
+
+        let mut colors: Vec<StyleColor> = spans
+            .iter()
+            .filter_map(|span| span.style.text_color)
+            .collect();
+        colors.sort_by_key(|color| color.0);
+        colors.dedup();
+        assert!(colors.len() >= 3, "expected keyword/string/comment colors: {colors:?}");
+        let func_span = spans
+            .iter()
+            .find(|span| span.text.contains("func"))
+            .expect("func keyword span");
+        assert!(func_span.style.text_color.is_some());
+        let comment_span = spans
+            .iter()
+            .find(|span| span.text.contains("// note"))
+            .expect("comment span");
+        assert_eq!(comment_span.style.text_color, Some(SYNTAX_COMMENT_COLOR));
+        let string_span = spans
+            .iter()
+            .find(|span| span.text.contains("\"hi\""))
+            .expect("string span");
+        assert_eq!(string_span.style.text_color, Some(SYNTAX_STRING_COLOR));
+    }
+
+    #[test]
+    fn html_colors_are_not_overwritten_by_syntax_highlight() {
+        let xhtml = r#"<html><body><pre><code class="language-go"><span style="color:#ff0000">func</span> main() {}
+</code></pre></body></html>"#;
+        let blocks = sanitize_xhtml(xhtml);
+        let spans = blocks
+            .iter()
+            .find_map(|block| match block {
+                SemanticBlock::CodeBlock { spans, .. } => Some(spans),
+                _ => None,
+            })
+            .unwrap();
+        let colored = spans
+            .iter()
+            .find(|span| span.text.contains("func"))
+            .unwrap();
+        assert_eq!(colored.style.text_color, Some(StyleColor::rgba(255, 0, 0, 255)));
+        let rest: String = spans
+            .iter()
+            .filter(|span| !span.text.contains("func"))
+            .map(|span| span.text.as_str())
+            .collect();
+        assert!(spans
+            .iter()
+            .filter(|span| span.text.contains("main"))
+            .all(|span| span.style.text_color.is_none()));
+        assert!(rest.contains("main()"));
+    }
+
+    #[test]
+    fn tables_emit_spaced_rows_and_dividers() {
+        let xhtml = r#"<html><body><table>
+<tr><th>名称</th><th>说明</th></tr>
+<tr><td>--port</td><td>端口</td></tr>
+</table></body></html>"#;
+        let blocks = sanitize_xhtml(xhtml);
+        let paragraphs: Vec<&Vec<TextSpan>> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                SemanticBlock::Paragraph { spans, .. } => Some(spans),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paragraphs.len(), 2, "one paragraph per table row");
+        let first_text: String = paragraphs[0].iter().map(|span| span.text.as_str()).collect();
+        let second_text: String = paragraphs[1].iter().map(|span| span.text.as_str()).collect();
+        assert!(first_text.contains("名称    说明"), "row text: {first_text:?}");
+        assert!(second_text.contains("--port    端口"), "row text: {second_text:?}");
+        assert!(paragraphs[0]
+            .iter()
+            .find(|span| span.text.contains("名称"))
+            .is_some_and(|span| span.style.bold));
+        let dividers = blocks
+            .iter()
+            .filter(|block| matches!(block, SemanticBlock::Divider { .. }))
+            .count();
+        assert!(dividers >= 2, "each row gets a separator line");
     }
 }

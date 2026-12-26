@@ -165,6 +165,8 @@ fn clip_to_page(rect: Rect, page_size: [f32; 2]) -> Option<Rect> {
 }
 
 impl GlyphHitBoxIndex {
+    // Hit boxes stay aligned with glyph advances; capsule overhang is handled
+    // in `hit_test` so selection visuals keep exact character bounds.
     /// Builds the spatial index using the same page-centering math as the
     /// render pass (layout content box centered inside the page).
     pub fn from_page_layout(page: &PageLayout, page_size: [f32; 2]) -> Self {
@@ -307,6 +309,24 @@ impl GlyphHitBoxIndex {
         if gidx < line.glyphs.len() {
             let candidate = &line.glyphs[gidx];
             if candidate.rect.contains(x, y) {
+                return Some(candidate);
+            }
+        }
+        // Inline-code capsules overhang their glyphs slightly; include that
+        // small horizontal padding in hit testing without changing glyph
+        // boxes or character offsets.
+        const CAPSULE_OVERHANG: f32 = 2.0;
+        for offset in [gidx.checked_sub(1), Some(gidx)].into_iter().flatten() {
+            let Some(candidate) = line.glyphs.get(offset) else {
+                continue;
+            };
+            let expanded = Rect::new(
+                candidate.rect.x - CAPSULE_OVERHANG,
+                candidate.rect.y,
+                candidate.rect.width + CAPSULE_OVERHANG * 2.0,
+                candidate.rect.height,
+            );
+            if expanded.contains(x, y) {
                 return Some(candidate);
             }
         }

@@ -1535,6 +1535,26 @@ impl ImageVertex {
     }
 }
 
+/// Fits an image box inside `outer` while preserving its intrinsic aspect
+/// ratio, centered on both axes.
+pub fn fit_aspect_rect(outer: Rect, intrinsic: [u32; 2]) -> Rect {
+    let [intrinsic_w, intrinsic_h] = intrinsic;
+    if intrinsic_w == 0 || intrinsic_h == 0 || !outer.is_valid() {
+        return outer;
+    }
+    let scale = (outer.width / intrinsic_w as f32)
+        .min(outer.height / intrinsic_h as f32)
+        .max(0.0001);
+    let width = (intrinsic_w as f32 * scale).min(outer.width).max(1.0);
+    let height = (intrinsic_h as f32 * scale).min(outer.height).max(1.0);
+    Rect::new(
+        outer.x + (outer.width - width) * 0.5,
+        outer.y + (outer.height - height) * 0.5,
+        width,
+        height,
+    )
+}
+
 fn build_image_vertices(placement: &ImagePlacement, page_size: [f32; 2]) -> [ImageVertex; 6] {
     let rect = placement.rect;
     let tl = to_ndc(rect.x, rect.y, page_size);
@@ -1753,6 +1773,8 @@ pub enum ImageUploadError {
 struct ImageResource {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
 }
 
 fn build_pipeline(
@@ -2451,6 +2473,8 @@ impl ReaderRenderPass {
             ImageResource {
                 _texture: texture,
                 bind_group,
+                width,
+                height,
             },
         );
         self.page_dirty[0] = true;
@@ -2627,10 +2651,14 @@ impl ReaderRenderPass {
 
         let mut image_draws: Vec<(wgpu::Buffer, String)> = Vec::new();
         for placement in &plan.image_rects {
-            if !self.images.contains_key(&placement.src) {
+            let Some(image) = self.images.get(&placement.src) else {
                 continue;
-            }
-            let vertices = build_image_vertices(placement, page_size);
+            };
+            let fitted = ImagePlacement {
+                src: placement.src.clone(),
+                rect: fit_aspect_rect(placement.rect, [image.width, image.height]),
+            };
+            let vertices = build_image_vertices(&fitted, page_size);
             let bytes: &[u8] = bytemuck::cast_slice(&vertices);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vplib-reader-image-vertices"),

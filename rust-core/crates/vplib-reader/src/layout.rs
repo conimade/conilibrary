@@ -36,6 +36,8 @@ pub struct LayoutConfig {
     pub line_height_multiplier: f32,
     pub image_height: f32,
     pub divider_height: f32,
+    /// Intrinsic pixel sizes of chapter images keyed by resource `src`.
+    pub image_sizes: HashMap<String, [u32; 2]>,
 }
 
 impl LayoutConfig {
@@ -49,7 +51,16 @@ impl LayoutConfig {
             line_height_multiplier: 1.6,
             image_height: 160.0,
             divider_height: 24.0,
+            image_sizes: HashMap::new(),
         }
+    }
+
+    /// Registers an image's intrinsic pixel size so its box keeps aspect ratio.
+    pub fn with_image_size(mut self, src: impl Into<String>, width: u32, height: u32) -> Self {
+        if width > 0 && height > 0 {
+            self.image_sizes.insert(src.into(), [width, height]);
+        }
+        self
     }
 
     pub fn with_padding(mut self, x: f32, y: f32) -> Self {
@@ -694,6 +705,8 @@ fn build_flow_lines(
                 );
             }
             SemanticBlock::ListItem {
+                ordered,
+                index,
                 spans,
                 char_offset,
                 ..
@@ -703,16 +716,54 @@ fn build_flow_lines(
                     .first()
                     .map(|span| span.style.first_line_indent)
                     .unwrap_or(false);
-                let chars = collect_inline_chars(spans, base_style, base_size, measurer);
+                let marker = if *ordered {
+                    format!("{index}. ")
+                } else {
+                    "\u{2022} ".to_string()
+                };
+                let mut marker_style = spans
+                    .first()
+                    .map(|span| span.style)
+                    .unwrap_or_default();
+                marker_style.code = false;
+                marker_style.inline_code = false;
+                marker_style.background_color = None;
+                let marker_size = base_size * marker_style.font_scale();
+                let marker_widths = measurer.measure_chars(&marker, marker_style, marker_size);
+                let mut marker_advance = 0.0f32;
+                let mut chars = Vec::new();
+                for (marker_index, ch) in marker.chars().enumerate() {
+                    let width = marker_widths
+                        .get(marker_index)
+                        .copied()
+                        .unwrap_or(marker_size * 0.5);
+                    marker_advance += width;
+                    chars.push(TextChar {
+                        ch,
+                        style: marker_style,
+                        char_offset: *char_offset,
+                        width,
+                        font_size: marker_size,
+                    });
+                }
+                chars.extend(collect_inline_chars(spans, base_style, base_size, measurer));
+                let body_indent = base_size * 1.5;
                 let force = anchor_offset == Some(*char_offset);
+                // Hanging indent: first line starts at body_indent (marker +
+                // text), wrapped lines align with the body text start.
                 append_inline_block(
                     &mut flow,
                     &chars,
                     config,
                     base_size,
-                    base_size * 1.5,
+                    body_indent + marker_advance,
                     0.0,
-                    if first_line_indent { base_size * 2.0 } else { 0.0 },
+                    -marker_advance
+                        + if first_line_indent {
+                            base_size * 2.0
+                        } else {
+                            0.0
+                        },
                     force,
                     anchor_offset,
                 );
@@ -805,14 +856,44 @@ fn build_flow_lines(
                 );
                 flow.extend(temp);
             }
-            SemanticBlock::Image { src, char_offset, .. } => {
+            SemanticBlock::Image {
+                src,
+                width,
+                height,
+                char_offset,
+                ..
+            } => {
                 let force = anchor_offset == Some(*char_offset);
+                let content_width = config.content_width();
+                let intrinsic = config
+                    .image_sizes
+                    .get(src)
+                    .copied()
+                    .or_else(|| match (width, height) {
+                        (Some(w), Some(h)) if *w > 0 && *h > 0 => Some([*w, *h]),
+                        _ => None,
+                    });
+                let (image_width, image_height) = match intrinsic {
+                    Some([intrinsic_w, intrinsic_h]) => {
+                        let max_width = content_width;
+                        let max_height = (config.content_height() * 0.8).max(1.0);
+                        let scale = (max_width / intrinsic_w as f32)
+                            .min(max_height / intrinsic_h as f32)
+                            .max(0.0001);
+                        (
+                            (intrinsic_w as f32 * scale).min(max_width).max(1.0),
+                            (intrinsic_h as f32 * scale).min(max_height).max(1.0),
+                        )
+                    }
+                    None => (content_width, config.image_height.max(1.0)),
+                };
+                let image_x = ((content_width - image_width) * 0.5).max(0.0);
                 flow.push(FlowLine {
                     kind: LayoutLineKind::Image { src: src.clone() },
                     glyphs: Vec::new(),
-                    x: 0.0,
-                    width: config.content_width(),
-                    height: config.image_height.max(1.0),
+                    x: image_x,
+                    width: image_width,
+                    height: image_height,
                     font_size: base_size,
                     space_before: 0.0,
                     space_after: 0.0,
@@ -1199,18 +1280,22 @@ fn wrap_text_run(
         let mut fit_end = line_start;
         let mut width = 0.0f32;
         let mut prev: Option<char> = None;
+        let mut prev_style: Option<TextStyle> = None;
         while fit_end < count {
             let ch = chars[fit_end].ch;
             let base = chars[fit_end].width;
             let glyph_size = chars[fit_end].font_size;
             let (glyph_width, spacing) =
                 glyph_metrics(prev, ch, base, glyph_size, code_mode);
+            let spacing = spacing
+                + inline_code_spacing(prev_style, chars[fit_end].style, glyph_size, code_mode);
             let advance = glyph_width + spacing;
             if width + advance > avail + 0.001 && fit_end > line_start {
                 break;
             }
             width += advance;
             prev = Some(ch);
+            prev_style = Some(chars[fit_end].style);
             fit_end += 1;
         }
         if fit_end == line_start {
@@ -1271,10 +1356,13 @@ fn wrap_text_run(
         let mut glyphs = Vec::with_capacity(glyph_end - line_start);
         let mut x = 0.0f32;
         let mut prev: Option<char> = None;
+        let mut prev_style: Option<TextStyle> = None;
         let mut max_size = font_size;
         for item in chars.iter().take(glyph_end).skip(line_start) {
             let (glyph_width, spacing) =
                 glyph_metrics(prev, item.ch, item.width, item.font_size, code_mode);
+            let spacing = spacing
+                + inline_code_spacing(prev_style, item.style, item.font_size, code_mode);
             max_size = max_size.max(item.font_size);
             glyphs.push(LayoutGlyph {
                 ch: item.ch,
@@ -1286,6 +1374,7 @@ fn wrap_text_run(
             });
             x += spacing + glyph_width;
             prev = Some(item.ch);
+            prev_style = Some(item.style);
         }
         let line_height = max_size * config.line_height_multiplier;
         let char_offset_start = glyphs.first().map(|glyph| glyph.char_offset).unwrap_or(0);
@@ -1314,6 +1403,24 @@ fn wrap_text_run(
         first_line = false;
     }
     lines
+}
+
+/// Extra spacing (0.15em) where inline code meets normal prose.
+fn inline_code_spacing(
+    prev_style: Option<TextStyle>,
+    current_style: TextStyle,
+    font_size: f32,
+    code_mode: bool,
+) -> f32 {
+    if code_mode {
+        return 0.0;
+    }
+    match prev_style {
+        Some(previous) if previous.inline_code != current_style.inline_code => {
+            font_size.max(1.0) * 0.15
+        }
+        _ => 0.0,
+    }
 }
 
 fn glyph_metrics(
@@ -1975,5 +2082,154 @@ mod tests {
         // Blockquote text is indented past the left border and padding.
         let quote_line = page.lines.iter().find(|line| line.text().contains("引用")).unwrap();
         assert!(quote_line.x >= 17.0);
+    }
+
+    fn sample_list_item(text: &str, offset: u64, ordered: bool, index: usize) -> SemanticBlock {
+        SemanticBlock::ListItem {
+            ordered,
+            index,
+            spans: vec![TextSpan {
+                text: text.to_string(),
+                style: TextStyle::default(),
+                char_offset: offset,
+            }],
+            char_offset: offset,
+            char_len: text.chars().count() as u64,
+        }
+    }
+
+    #[test]
+    fn list_items_draw_markers_and_align_wrapped_lines() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(190.0, 400.0, 16.0);
+        let text = "列表项内容足够长以便自动折行到第二行并保持悬挂缩进对齐正文起始位置";
+
+        // Ordered list: marker is `1. `.
+        let ordered = sample_list_item(text, 10, true, 1);
+        let pages = paginate_chapter(0, &[ordered], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert!(lines.len() >= 2, "long list item must wrap");
+        assert!(lines[0].text().starts_with("1. "), "first line: {:?}", lines[0].text());
+        let marker_chars = "1. ".chars().count();
+        let body_x = lines[0].x + lines[0].glyphs[marker_chars].x;
+        assert!((lines[1].x - body_x).abs() < 0.6, "wrapped line {} vs body {}", lines[1].x, body_x);
+
+        // Unordered list: marker is `• `.
+        let unordered = sample_list_item(text, 100, false, 1);
+        let pages = paginate_chapter(0, &[unordered], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert!(lines[0].text().starts_with("\u{2022} "));
+        let body_x = lines[0].x + lines[0].glyphs[2].x;
+        assert!((lines[1].x - body_x).abs() < 0.6);
+    }
+
+    #[test]
+    fn images_keep_aspect_ratio_and_stay_whole_on_page() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(360.0, 400.0, 16.0).with_image_size("images/wide.png", 800, 400);
+        let wide = SemanticBlock::Image {
+            src: "images/wide.png".to_string(),
+            width: None,
+            height: None,
+            char_offset: 4,
+            char_len: 0,
+        };
+        let pages = paginate_chapter(0, &[wide], &config, &measurer, None);
+        let image_line = pages[0]
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+            .expect("image line");
+        assert!(image_line.width <= config.content_width() + 0.01);
+        assert!((image_line.width / image_line.height - 2.0).abs() < 0.01, "aspect must stay 2:1");
+
+        // Tall image is capped by page height and stays on one page.
+        let config = LayoutConfig::new(360.0, 400.0, 16.0).with_image_size("images/tall.png", 400, 1200);
+        let tall = SemanticBlock::Image {
+            src: "images/tall.png".to_string(),
+            width: None,
+            height: None,
+            char_offset: 20,
+            char_len: 0,
+        };
+        let pages = paginate_chapter(0, &[tall], &config, &measurer, None);
+        let image_count: usize = pages
+            .iter()
+            .map(|page| {
+                page.lines
+                    .iter()
+                    .filter(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+                    .count()
+            })
+            .sum();
+        assert_eq!(image_count, 1, "image must not be split across pages");
+        let image_line = pages[0]
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+            .unwrap();
+        assert!(image_line.height <= config.content_height());
+        assert!((image_line.width / image_line.height - 400.0 / 1200.0).abs() < 0.01);
+
+        // HTML width/height attributes work without config sizes.
+        let config = LayoutConfig::new(360.0, 400.0, 16.0);
+        let attr_image = SemanticBlock::Image {
+            src: "images/attr.png".to_string(),
+            width: Some(300),
+            height: Some(100),
+            char_offset: 30,
+            char_len: 0,
+        };
+        let pages = paginate_chapter(0, &[attr_image], &config, &measurer, None);
+        let image_line = pages[0]
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+            .unwrap();
+        assert!((image_line.width / image_line.height - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn inline_code_gets_horizontal_spacing() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(320.0, 400.0, 18.0);
+        let inline_style = TextStyle {
+            code: true,
+            inline_code: true,
+            font_kind: FontKind::Monospace,
+            ..TextStyle::default()
+        };
+        let block = SemanticBlock::Paragraph {
+            spans: vec![
+                TextSpan {
+                    text: "使用 ".to_string(),
+                    style: TextStyle::default(),
+                    char_offset: 0,
+                },
+                TextSpan {
+                    text: "fmt.Println()".to_string(),
+                    style: inline_style,
+                    char_offset: 3,
+                },
+                TextSpan {
+                    text: " 输出结果".to_string(),
+                    style: TextStyle::default(),
+                    char_offset: 16,
+                },
+            ],
+            char_offset: 0,
+            char_len: 23,
+        };
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let glyphs = &pages[0].lines[0].glyphs;
+        let mut checked = 0;
+        for pair in glyphs.windows(2) {
+            if pair[0].style.inline_code != pair[1].style.inline_code {
+                let gap = pair[1].x - (pair[0].x + pair[0].width);
+                assert!(gap > 16.0 * 0.1, "inline code gap too small: {gap}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "expected spacing on both sides of inline code");
     }
 }
