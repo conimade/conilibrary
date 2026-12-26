@@ -14,6 +14,7 @@
    - 阅读根目录下的 **[`AGENTS.md`](./AGENTS.md)**，严格遵守《用户数据绝对安全规范》与《技术栈铁律》（严禁引入 WebView/Electron/外部游戏引擎，严格执行原子写入、Tombstone 软删除与变更前强制确认机制）。
 3. **原子化开发任务清单**：
    - 阅读根目录下的 **[`TASKS.md`](./TASKS.md)**，每次仅领取 **1 个未完成的 `[ ]` 任务**（Android 端 T01–T34 / Windows 桌面端 T35–T44），完成编码与自动化验证后将其更新为 `[x]`，已经完成的任务移动到 archives 里面，然后从 TASKS.md 里面删除。
+   - 在修复代码库中的问题后，阅读根目录下的 **[`PROBLEMS_REPORTS_SPEC.md`](./PROBLEMS_REPORTS_SPEC.md)**, 标准化地记录问题分析与修复过程。所有修复的问题都必须在 `problems/` 目录下生成对应的分析报告，以便于知识沉淀、代码审查和后续回溯。
 
 
 # AGENTS.md — 虚拟3D个人图书馆（ConiLibrary）开发与安全宪章
