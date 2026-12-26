@@ -420,6 +420,10 @@ pub struct ReaderHud {
     settings_store: Option<ReaderSettingsStore>,
     /// GPU textures for decoded EPUB images keyed like `ReaderSession::image_sources`.
     image_textures: std::collections::HashMap<String, egui::TextureHandle>,
+    /// Pointer press origin and drag flag used to distinguish page-turn clicks
+    /// from text-selection drags in L3.
+    press_origin: Option<[f32; 2]>,
+    press_moved: bool,
 }
 
 impl Default for ReaderHud {
@@ -442,6 +446,8 @@ impl ReaderHud {
             settings: ReaderSettings::default(),
             settings_store: None,
             image_textures: std::collections::HashMap::new(),
+            press_origin: None,
+            press_moved: false,
         }
     }
 
@@ -645,6 +651,8 @@ impl ReaderHud {
         self.pending_clipboard = None;
         self.ui_regions.clear();
         self.session = None;
+        self.press_origin = None;
+        self.press_moved = false;
         match self.open_book_inner(book_id, books_dir, database) {
             Ok(mut session) => {
                 session.layout.set_code_layout(
@@ -720,9 +728,26 @@ impl ReaderHud {
                 book.title
             )));
         }
-        let chapter_index = (book.chapter_index.max(0) as usize)
+        let mut chapter_index = (book.chapter_index.max(0) as usize)
             .min(paginator_book.chapter_count().saturating_sub(1));
-        let char_offset = book.char_offset.max(0) as u64;
+        // Many EPUBs start with an empty cover/titlepage spine item. Opening
+        // there shows a blank page that looks like the reader failed, so skip
+        // contentless chapters (preferring forward) before paginating.
+        if !chapter_has_readable_content(&paginator_book.chapters[chapter_index]) {
+            let forward = (chapter_index + 1..paginator_book.chapter_count())
+                .find(|index| chapter_has_readable_content(&paginator_book.chapters[*index]));
+            let backward = (0..chapter_index)
+                .rev()
+                .find(|index| chapter_has_readable_content(&paginator_book.chapters[*index]));
+            if let Some(target) = forward.or(backward) {
+                chapter_index = target;
+            }
+        }
+        let char_offset = if chapter_index == book.chapter_index.max(0) as usize {
+            book.char_offset.max(0) as u64
+        } else {
+            paginator_book.chapters[chapter_index].start_char_offset
+        };
         let layout = AdaptiveSpreadLayout::new(
             self.viewport[0],
             self.viewport[1],
@@ -772,6 +797,8 @@ impl ReaderHud {
         self.exit_requested = false;
         self.ui_regions.clear();
         self.pending_clipboard = None;
+        self.press_origin = None;
+        self.press_moved = false;
     }
 
     /// Summary of the current reading position for persistence on L3 exit.
@@ -1153,6 +1180,11 @@ impl ReaderHud {
     /// Left mouse button pressed in L3 (logical viewport coordinates). Starts
     /// word selection/drag-selection on the page under the pointer.
     pub fn pointer_down(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.press_origin = Some([x, y]);
+        self.press_moved = false;
         let spread = self.spread_viewport();
         let side = if spread.mode.is_dual() {
             match spread.side_at_x(x) {
@@ -1261,6 +1293,13 @@ impl ReaderHud {
         {
             return;
         }
+        if let Some(origin) = self.press_origin {
+            let dx = x - origin[0];
+            let dy = y - origin[1];
+            if dx * dx + dy * dy > 36.0 {
+                self.press_moved = true;
+            }
+        }
         if let Some(drag) = self.session.as_ref().and_then(|session| session.code_pan_drag) {
             let max_pan = self
                 .session
@@ -1300,8 +1339,12 @@ impl ReaderHud {
         }
     }
 
-    /// Left mouse button released in L3; a finished drag opens the toolbar.
+    /// Left mouse button released in L3; a finished drag opens the toolbar,
+    /// while a non-drag click on the left/right quarter of the window turns the
+    /// page.
     pub fn pointer_up(&mut self, x: f32, y: f32) {
+        let press_origin = self.press_origin.take();
+        let moved = std::mem::take(&mut self.press_moved);
         if self
             .session
             .as_ref()
@@ -1317,26 +1360,41 @@ impl ReaderHud {
         {
             return;
         }
-        let Some(side) = self
+        if let Some(side) = self
             .session
             .as_ref()
             .and_then(|session| session.selection.as_ref().map(|selection| selection.side))
-        else {
-            return;
-        };
-        let [local_x, local_y] = self.point_in_page(side, x, y);
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        let mut remove = false;
-        if let Some(selection) = session.selection.as_mut() {
-            let state = selection.controller.on_touch_up(local_x, local_y);
-            if state == SelectionState::Idle || selection.controller.range().is_none() {
-                remove = true;
+        {
+            let [local_x, local_y] = self.point_in_page(side, x, y);
+            let mut remove = false;
+            if let Some(session) = self.session.as_mut() {
+                if let Some(selection) = session.selection.as_mut() {
+                    let state = selection.controller.on_touch_up(local_x, local_y);
+                    if state == SelectionState::Idle
+                        || selection.controller.range().is_none()
+                    {
+                        remove = true;
+                    }
+                }
+                if remove {
+                    session.selection = None;
+                }
             }
         }
-        if remove {
-            session.selection = None;
+        if moved {
+            return;
+        }
+        let Some(origin) = press_origin else {
+            return;
+        };
+        let click_x = if x.is_finite() { x } else { origin[0] };
+        let viewport_width = self.viewport[0].max(1.0);
+        if click_x <= viewport_width * 0.25 {
+            self.dismiss_selection();
+            self.prev_page();
+        } else if click_x >= viewport_width * 0.75 {
+            self.dismiss_selection();
+            self.next_page();
         }
     }
 
@@ -1664,6 +1722,26 @@ fn deterministic_id(prefix: &str, seed: &str) -> String {
     format!("{prefix}-{}", &hex[..32])
 }
 
+/// True when a chapter carries at least one visible text, code, table or
+/// image block. Empty cover/titlepage spine items have no blocks at all.
+fn chapter_has_readable_content(chapter: &vplib_reader::ChapterContent) -> bool {
+    chapter.blocks.iter().any(|block| match block {
+        vplib_reader::SemanticBlock::Image { .. } => true,
+        vplib_reader::SemanticBlock::Divider { .. } => false,
+        vplib_reader::SemanticBlock::TableRow { cells, .. } => cells
+            .iter()
+            .any(|cell| cell.iter().any(|span| !span.text.trim().is_empty())),
+        vplib_reader::SemanticBlock::CodeBlock { text, spans, .. } => {
+            !text.trim().is_empty()
+                || spans.iter().any(|span| !span.text.trim().is_empty())
+        }
+        other => other
+            .spans()
+            .iter()
+            .any(|span| !span.text.trim().is_empty()),
+    })
+}
+
 fn find_managed_book(books_dir: &Path, content_hash: &str) -> Option<(PathBuf, EbookFormat)> {
     if content_hash.trim().is_empty() {
         return None;
@@ -1957,16 +2035,29 @@ impl ReaderHud {
                     ))
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .corner_radius(10.0);
+                ui.set_max_width((viewport[0] - 24.0).max(320.0));
                 frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if snapshot.has_session {
+                            let title_chars: Vec<char> = snapshot.title.chars().collect();
+                            let title_label = if title_chars.len() > 24 {
+                                format!("{}…", title_chars[..24].iter().collect::<String>())
+                            } else {
+                                snapshot.title.clone()
+                            };
                             ui.label(
-                                egui::RichText::new(&snapshot.title)
+                                egui::RichText::new(title_label)
                                     .strong()
                                     .color(Color32::from_rgb(236, 222, 194)),
                             );
+                            let page_chars: Vec<char> = snapshot.page_label.chars().collect();
+                            let page_label = if page_chars.len() > 34 {
+                                format!("{}…", page_chars[..34].iter().collect::<String>())
+                            } else {
+                                snapshot.page_label.clone()
+                            };
                             ui.label(
-                                egui::RichText::new(&snapshot.page_label)
+                                egui::RichText::new(page_label)
                                     .color(Color32::from_rgb(196, 178, 150)),
                             );
                             ui.separator();
@@ -3505,4 +3596,101 @@ func main() {
         assert!(store.load().code_block_wrap);
         assert!(!store.load().show_code_line_numbers);
     }
-}
+
+    fn build_epub_with_blank_leading_cover() -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        fn write_zip_file<W: Write + std::io::Seek>(
+            zip: &mut zip::ZipWriter<W>,
+            name: &str,
+            data: &[u8],
+        ) {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file(name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let container = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+        let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>空封面测试</dc:title>
+    <dc:language>zh-CN</dc:language>
+  </metadata>
+  <manifest>
+    <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="body" href="body.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="cover"/>
+    <itemref idref="body"/>
+  </spine>
+</package>"#;
+        let cover = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>cover</title></head><body></body></html>"#;
+        let mut paragraphs = String::new();
+        for index in 0..40 {
+            paragraphs.push_str(&format!(
+                "<p>第{index}段正文内容，用来验证打开空封面章节后自动进入可阅读页面，并且点击页面边缘能够翻页。</p>"
+            ));
+        }
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>第一章</title></head><body>{paragraphs}</body></html>"#
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            write_zip_file(&mut zip, "mimetype", b"application/epub+zip");
+            write_zip_file(&mut zip, "META-INF/container.xml", container.as_bytes());
+            write_zip_file(&mut zip, "OEBPS/content.opf", opf.as_bytes());
+            write_zip_file(&mut zip, "OEBPS/cover.xhtml", cover.as_bytes());
+            write_zip_file(&mut zip, "OEBPS/body.xhtml", body.as_bytes());
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn opening_skips_blank_leading_cover_and_edge_click_turns_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        let mut database = Database::open(dir.path().join("blank-cover-test.db")).unwrap();
+        let epub = build_epub_with_blank_leading_cover();
+        let content_hash = blake3::hash(&epub).to_hex().to_string();
+        let path = managed_book_path(&books_dir, &content_hash, EbookFormat::Epub);
+        fs::write(&path, &epub).unwrap();
+        let book = test_book(1, &content_hash, "UNREAD", false, 100);
+        database.upsert_book(&book, "test-device", 100).unwrap();
+
+        let mut hud = ReaderHud::new();
+        hud.resize(1360.0, 910.0);
+        hud.open_book(1, &books_dir, &database).unwrap();
+        assert_eq!(hud.current_chapter_index(), Some(1));
+        let plan = hud.current_plan().expect("readable page plan");
+        assert!(plan
+            .text_lines
+            .iter()
+            .any(|line| line.text().contains("正文内容")));
+        let before = (hud.current_chapter_index(), hud.current_page_index());
+
+        // A plain click on the right quarter turns to the next page/spread.
+        hud.pointer_down(1360.0 * 0.9, 910.0 * 0.5);
+        hud.pointer_up(1360.0 * 0.9, 910.0 * 0.5);
+        let after_next = (hud.current_chapter_index(), hud.current_page_index());
+        assert_ne!(after_next, before);
+
+        // A plain click on the left quarter returns to the previous page/spread.
+        hud.pointer_down(1360.0 * 0.1, 910.0 * 0.5);
+        hud.pointer_up(1360.0 * 0.1, 910.0 * 0.5);
+        assert_eq!(
+            (hud.current_chapter_index(), hud.current_page_index()),
+            before
+        );
+    }
+}
