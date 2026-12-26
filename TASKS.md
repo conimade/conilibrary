@@ -157,6 +157,55 @@
 * **验收标准**：
   * 全工作区零编译警告、零测试失败，输出完整变更摘要。
 
+---
+
+
+# 阅读页面四向边距与坐标系统一修复（`T-MARGIN-01` ~ `T-MARGIN-03`）
+
+## [ ] T-MARGIN-01：升级 `LayoutConfig` 支持非对称四向安全边距并防止重建配置时边距丢失
+
+* **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`（及 `vplib-desktop` / `vplib-ffi` 中构造 `LayoutConfig` 的调用点）
+* **问题描述**：
+  1. 当前 `LayoutConfig` 仅支持对称的 `padding_x` / `padding_y`，无法分别为顶部页眉（状态栏/章名）与底部页脚（页码/进度条）预留独立安全区，导致顶部页眉压住正文第一行或底部留白失衡。
+  2. `LayoutConfig::new` 默认将 `padding_x` 和 `padding_y` 初始化为 `0.0`，宿主层在调整字号或缩放窗口时若重新调用 `LayoutConfig::new` 而未复制原边距，会导致页面边距瞬间清零贴边。
+* **具体修改要求**：
+  1. 在 `LayoutConfig` 中支持独立的四向边距（`padding_top`、`padding_bottom`、`padding_left`、`padding_right`），同时保留 `with_padding(x, y)` 作为同时设置左右为 `x`、上下为 `y` 的兼容方法，新增 `with_insets(top, right, bottom, left)` 方法。
+  2. 更新 `content_width()` 为 `(viewport_width - padding_left - padding_right).max(1.0)`，`content_height()` 为 `(viewport_height - padding_top - padding_bottom).max(1.0)`。
+  3. 检查 `vplib-desktop` 与 `vplib-ffi` 中所有修改字号、行距或窗口尺寸的逻辑，确保全部基于当前已生效的 `LayoutConfig` 克隆修改（如 `config.clone().with_font_size(...)`），严禁通过 `LayoutConfig::new` 覆盖用户边距设置。
+* **验收标准**：
+  * 新增单元测试验证：设置非对称四向边距（如 `top=44.0, bottom=28.0, left=24.0, right=24.0`）后，`content_width()` 与 `content_height()` 计算准确，且调整字号后边距配置完整保留。
+
+---
+
+## [ ] T-MARGIN-02：统一渲染层与手势交互层的“视口坐标 ↔ 内容框坐标”单向转换契约
+
+* **目标文件**：
+  * `rust-core/crates/vplib-reader/src/layout.rs`（提供标准坐标转换辅助方法）
+  * `rust-core/crates/vplib-reader/src/selection.rs`（或划词命中模块）
+  * `rust-core/crates/vplib-renderer/src/` 与 `rust-core/crates/vplib-desktop/src/`（页面渲染与鼠标/触摸拾取入口）
+* **问题描述**：
+  1. `PageLayout` 输出的所有 `LayoutLine` 和 `LayoutBlockBox` 均以内容框左上角 `(0, 0)` 为原点，若渲染层未平移 `(padding_left, padding_top)` 或在双页模式下错误叠加了整屏边距，会导致文字贴边或边距加倍。
+  2. 手势点击和长按划词（如 `GlyphHitBoxIndex::hit_test`、`PageLayout::code_block_at`）要求内容框相对坐标，若输入层直接传入屏幕触摸坐标而未减去 `(padding_left, padding_top)`，会导致点击与划词选字出现固定像素偏移。
+* **具体修改要求**：
+  1. 在 `LayoutConfig` 或 `PageLayout` 上封装标准转换方法 `viewport_to_content(&self, x: f32, y: f32) -> (f32, f32)` 与 `content_to_viewport(&self, x: f32, y: f32) -> (f32, f32)`。
+  2. 检查单页模式与双页对开模式（Spread Mode）下的坐标映射：
+     * 单页模式：内容框原点为 `(padding_left, padding_top)`。
+     * 双页模式：左页内容框原点为 `(outer_left, padding_top)`，右页内容框原点为 `(page_mid_x + gutter * 0.5, padding_top)`，避免两页各自应用完整左右边距导致中缝留白加倍。
+  3. 确保渲染管线绘制文字/装饰框与交互层拾取均统一调用上述转换接口，杜绝分散手动加减。
+* **验收标准**：
+  * 新增测试验证：在任意非零边距下，将第 1 行第 1 个字形的屏幕视口中心坐标传入拾取接口，能 100% 精确命中该字符 `char_offset`。
+
+---
+
+## [ ] T-MARGIN-03：限制跨页装饰背景框不越界侵入上下页眉/页脚安全区并全量验收
+
+* **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`
+* **问题描述**：当 `CodeBlock` 或 `Blockquote` 跨页切分时，`finish_page` 当前将前半截背景框底部直接延伸至 `content_height`、后半截顶部延伸至 `0.0`，在上下安全边距较小时容易与页眉/页脚视觉冲突。
+* **具体修改要求**：
+  1. 在 `finish_page` 中，保持跨页背景框严格约束在 `[0.0, content_height]` 内容框边界内（绝不向负方向或超出 `content_height` 溢出），并确保与 `T-MARGIN-01` 的 `padding_top` / `padding_bottom` 安全区配合留出干净的页眉页脚隔离带。
+  2. 运行 `cargo clippy --workspace --all-targets` 与 `cargo test --workspace` 完成全量回归验证。
+* **验收标准**：
+  * 全工作区零编译错误、零警告、所有单元测试 100% 通过。
 
 ---
 
