@@ -1,3 +1,17 @@
+
+## 🤖 AI Agent 工作区导航与必读指引（AI Agent Instructions）
+
+如果你是接手本项目的 AI Coding Agent（OpenCode / Claude Code / Cursor Agent 等），在编写或修改任何代码前，**必须按顺序读取以下核心文件**：
+
+1. **产品需求与全端技术方案（唯一真实来源 / Source of Truth）**：
+   - **核心总纲**：前往 **`D:\workspace\private\conilibrary\docs`**（相对路径 `./docs/`）完整阅读 **`PRD_V1.1.md`**（《虚拟3D个人图书馆 App 产品需求文档与技术开发方案 V1.1》）。
+   - **Windows 桌面端专项规范**：执行阶段九（T35–T44）前，必须先完整阅读 **`D:\workspace\private\conilibrary\docs\WINDOWS_DESKTOP_SPEC.md`**（相对路径 `./docs/WINDOWS_DESKTOP_SPEC.md`），掌握 `1360 × 910`（3:2 双页比例）默认窗口、`F11` 沉浸全屏、双页对开阅读排版及 `rusqlite` 跨端同构表结构规范。
+2. **数据安全与架构宪章**：
+   - 阅读根目录下的 **[`AGENTS.md`](./AGENTS.md)**，严格遵守《用户数据绝对安全规范》与《技术栈铁律》（严禁引入 WebView/Electron/外部游戏引擎，严格执行原子写入、Tombstone 软删除与变更前强制确认机制）。
+3. **原子化开发任务清单**：
+   - 阅读根目录下的 **[`TASKS.md`](./TASKS.md)**，每次仅领取 **1 个未完成的 `[ ]` 任务**（Android 端 T01–T34 / Windows 桌面端 T35–T44），完成编码与自动化验证后将其更新为 `[x]`，已经完成的任务移动到 archives 里面，然后从 TASKS.md 里面删除。
+
+
 # AGENTS.md — 虚拟3D个人图书馆（ConiLibrary）开发与安全宪章
 
 本文件是所有 AI Coding Agents（OpenCode / Claude Code / Cursor Agent 等）在本仓库工作的**最高优先级行为准则**。在修改任何代码、数据库 Schema、构建脚本或文件目录前，必须先核对并遵守以下条款。
