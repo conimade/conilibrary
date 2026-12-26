@@ -55,7 +55,7 @@ impl LayoutConfig {
             padding_x: 0.0,
             padding_y: 0.0,
             font_size: font_size.max(1.0),
-            line_height_multiplier: 1.6,
+            line_height_multiplier: 1.45,
             image_height: 160.0,
             divider_height: 24.0,
             image_sizes: HashMap::new(),
@@ -867,9 +867,10 @@ fn build_flow_lines(
                 }
                 SemanticBlock::Image { .. } => base_size * 0.7,
                 SemanticBlock::Divider { .. } => base_size * 0.5,
-                SemanticBlock::Paragraph { .. }
-                | SemanticBlock::ListItem { .. }
-                | SemanticBlock::TableRow { .. } => base_size * 0.35,
+                SemanticBlock::Paragraph { .. } => base_size * 0.65,
+                SemanticBlock::ListItem { .. } | SemanticBlock::TableRow { .. } => {
+                    base_size * 0.35
+                }
             }
         };
 
@@ -904,6 +905,18 @@ fn build_flow_lines(
                     .map(|span| f32::from(span.style.left_indent_em_x10) / 10.0 * base_size)
                     .unwrap_or(0.0);
                 let chars = collect_inline_chars(spans, base_style, base_size, measurer);
+                // A paragraph that already starts with an ideographic space
+                // (`\u{3000}`) carries its own visual indent; disable the CSS
+                // first-line indent so the two never stack into 4em.
+                let starts_with_fullwidth_space = chars
+                    .iter()
+                    .find(|item| item.ch != '\n' && item.ch != '\r')
+                    .is_some_and(|item| item.ch == '\u{3000}');
+                let first_line_indent = if first_line_indent && !starts_with_fullwidth_space {
+                    measurer.width('中', base_style, base_size) * 2.0
+                } else {
+                    0.0
+                };
                 let force = false;
                 append_inline_block(
                     &mut flow,
@@ -912,7 +925,7 @@ fn build_flow_lines(
                     base_size,
                     left_indent,
                     0.0,
-                    if first_line_indent { base_size * 2.0 } else { 0.0 },
+                    first_line_indent,
                     force,
                 );
             }
@@ -1220,11 +1233,10 @@ fn build_flow_lines(
                     (config.content_width() - style.padding_right()).max(left_indent + 1.0),
                 )
             }
-            SemanticBlock::CodeBlock { spans, style, .. } => (
-                spans
-                    .first()
-                    .map(|span| span.style.text_align)
-                    .unwrap_or(style.text_align),
+            SemanticBlock::CodeBlock { style, .. } => (
+                // Code blocks always stay left-aligned: inheriting center or
+                // right alignment would destroy the indentation structure.
+                TextAlign::Left,
                 style.padding_left(),
                 (config.content_width() - style.padding_right()).max(style.padding_left() + 1.0),
             ),
@@ -1407,6 +1419,7 @@ fn collect_code_chars(
 ) -> Vec<TextChar> {
     let mut out = Vec::new();
     let push_chars = |out: &mut Vec<TextChar>,
+                      col: &mut usize,
                       text: &str,
                       offset: u64,
                       mut style: TextStyle,
@@ -1421,12 +1434,43 @@ fn collect_code_chars(
         }
         let span_size = font_size * style.font_scale();
         let widths = measurer.measure_chars(text, style, span_size);
+        let space_width = measurer.width(' ', style, span_size);
         for (index, ch) in text.chars().enumerate() {
-            let width = if ch == '\n' || ch == '\r' {
-                0.0
-            } else {
-                widths.get(index).copied().unwrap_or(span_size * 0.6)
-            };
+            if ch == '\n' || ch == '\r' {
+                *col = 0;
+                out.push(TextChar {
+                    ch,
+                    style,
+                    char_offset: offset + index as u64,
+                    width: 0.0,
+                    font_size: span_size,
+                    is_marker: false,
+                });
+                continue;
+            }
+            if ch == '\t' {
+                // Expand tabs to the next 4-column tab stop. Every expanded
+                // space maps back to the tab's original char offset so
+                // selection and anchor mapping stay accurate.
+                let spaces = 4 - (*col % 4);
+                for _ in 0..spaces {
+                    out.push(TextChar {
+                        ch: ' ',
+                        style,
+                        char_offset: offset + index as u64,
+                        width: space_width,
+                        font_size: span_size,
+                        is_marker: false,
+                    });
+                }
+                *col += spaces;
+                continue;
+            }
+            *col += 1;
+            let width = widths
+                .get(index)
+                .copied()
+                .unwrap_or(span_size * 0.6);
             out.push(TextChar {
                 ch,
                 style,
@@ -1438,9 +1482,11 @@ fn collect_code_chars(
         }
     };
 
+    let mut col = 0usize;
     if spans.is_empty() {
         push_chars(
             &mut out,
+            &mut col,
             fallback_text,
             base_offset,
             base_style,
@@ -1455,6 +1501,7 @@ fn collect_code_chars(
         style.italic |= base_style.italic;
         push_chars(
             &mut out,
+            &mut col,
             &span.text,
             span.char_offset,
             style,
@@ -1491,6 +1538,12 @@ fn append_inline_block(
     );
 }
 
+fn is_cjk_prose_char(ch: char) -> bool {
+    cjk_rules::is_cjk(ch)
+        || cjk_rules::is_fullwidth_punctuation(ch)
+        || ch == '\u{3000}'
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_inline_run(
     flow: &mut Vec<FlowLine>,
@@ -1502,41 +1555,64 @@ fn append_inline_run(
     first_line_indent: f32,
     force_break_first: bool,
 ) {
-    let mut segment_start = 0usize;
-    let mut first_segment = true;
-    let mut pending_force = force_break_first;
-    let source = chars;
-    for index in 0..=source.len() {
-        let at_end = index == source.len();
-        let is_break = at_end || source[index].ch == '\n' || source[index].ch == '\r';
-        if !is_break {
+    if chars.is_empty() {
+        return;
+    }
+    // Normalize source line breaks inside a prose run (HTML pretty-printing
+    // wraps one `<p>` across several source lines): between CJK characters
+    // the break disappears entirely, between Latin tokens it becomes one
+    // space, and leading/trailing breaks are dropped.
+    let mut normalized: Vec<TextChar> = Vec::with_capacity(chars.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let item = &chars[index];
+        if item.ch != '\n' && item.ch != '\r' {
+            normalized.push(item.clone());
+            index += 1;
             continue;
         }
-        if index > segment_start {
-            let segment = &source[segment_start..index];
-            let indent = if first_segment {
-                first_line_indent
-            } else {
-                0.0
-            };
-            let lines = wrap_text_run(
-                segment,
-                config,
-                font_size,
-                left_indent,
-                right_indent,
-                indent,
-                pending_force,
-                false,
-            );
-            if !lines.is_empty() {
-                pending_force = false;
-                flow.extend(lines);
+        let mut next_index = index + 1;
+        while next_index < chars.len()
+            && (chars[next_index].ch == '\n' || chars[next_index].ch == '\r')
+        {
+            next_index += 1;
+        }
+        let prev = chars[..index]
+            .iter()
+            .rev()
+            .find(|candidate| candidate.ch != '\n' && candidate.ch != '\r');
+        let next = chars[next_index..]
+            .iter()
+            .find(|candidate| candidate.ch != '\n' && candidate.ch != '\r');
+        if let (Some(prev), Some(next)) = (prev, next) {
+            if !is_cjk_prose_char(prev.ch) || !is_cjk_prose_char(next.ch) {
+                let already_spaced = prev.ch == ' ' || next.ch == ' ';
+                if !already_spaced {
+                    let mut space = item.clone();
+                    space.ch = ' ';
+                    space.width = space.font_size.max(1.0) * 0.33;
+                    space.is_marker = false;
+                    normalized.push(space);
+                }
             }
         }
-        segment_start = index + 1;
-        first_segment = false;
+        index = next_index;
     }
+    if normalized.is_empty() {
+        return;
+    }
+    let lines = wrap_text_run(
+        &normalized,
+        config,
+        font_size,
+        left_indent,
+        right_indent,
+        first_line_indent,
+        force_break_first,
+        false,
+        0.0,
+    );
+    flow.extend(lines);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1549,6 +1625,7 @@ fn wrap_text_run(
     first_line_indent: f32,
     force_break_first: bool,
     code_mode: bool,
+    hanging_indent: f32,
 ) -> Vec<FlowLine> {
     if chars.is_empty() {
         return Vec::new();
@@ -1556,13 +1633,23 @@ fn wrap_text_run(
     let char_values: Vec<char> = chars.iter().map(|item| item.ch).collect();
     let count = chars.len();
     let content_width = config.content_width();
+    let leading_space_count = if code_mode {
+        chars.iter().take_while(|item| item.ch == ' ').count()
+    } else {
+        0
+    };
     let mut lines = Vec::new();
     let mut start = 0usize;
     let mut first_line = true;
     let mut pending_force = force_break_first;
 
     while start < count {
-        let indent = left_indent + if first_line { first_line_indent } else { 0.0 };
+        let indent = left_indent
+            + if first_line {
+                first_line_indent
+            } else {
+                hanging_indent
+            };
         if !code_mode {
             // Normal prose never starts a line with ASCII spaces.
             while start < count && chars[start].ch == ' ' {
@@ -1626,11 +1713,17 @@ fn wrap_text_run(
             // Prefer a word boundary (space) for code lines; fall back to a
             // plain character boundary on long tokens without spaces.
             if end < count {
-                if let Some(space_pos) =
-                    (line_start + 1..end).rev().find(|&pos| chars[pos].ch == ' ')
-                {
-                    if space_pos > line_start + 1 {
-                        end = space_pos + 1;
+                // Never break inside the leading indentation region: the
+                // indentation spaces must stay together on the first row.
+                let search_start = line_start.max(leading_space_count) + 1;
+                if search_start < end {
+                    if let Some(space_pos) = (search_start..end)
+                        .rev()
+                        .find(|&pos| chars[pos].ch == ' ')
+                    {
+                        if space_pos > line_start + 1 {
+                            end = space_pos + 1;
+                        }
                     }
                 }
             }
@@ -1679,7 +1772,16 @@ fn wrap_text_run(
             prev = Some(item.ch);
             prev_style = Some(item.style);
         }
-        let line_height = max_size * config.line_height_multiplier;
+        // Baseline line height stays locked to the block font size so mixed
+        // inline styles (e.g. sup/sub or slightly scaled spans) never make
+        // individual rows jump vertically; only genuinely larger inline glyphs
+        // (> 1.15x) expand the row proportionally to avoid overlap.
+        let base_line_height = font_size.max(1.0) * config.line_height_multiplier;
+        let line_height = if max_size > font_size * 1.15 {
+            max_size * config.line_height_multiplier
+        } else {
+            base_line_height
+        };
         let char_offset_start = glyphs.first().map(|glyph| glyph.char_offset).unwrap_or(0);
         let char_offset_end = glyphs
             .last()
@@ -1896,6 +1998,17 @@ fn append_code_run(
             let line_number =
                 make_line_number(next_line_number, config.show_code_line_numbers);
             if config.code_block_wrap {
+                let mut leading_indent = 0.0f32;
+                for item in segment {
+                    if item.ch == ' ' {
+                        leading_indent += item.width;
+                    } else {
+                        break;
+                    }
+                }
+                let max_hanging =
+                    ((content_width - code_indent - right_indent) * 0.4).max(0.0);
+                let leading_indent = leading_indent.min(max_hanging);
                 let mut lines = wrap_text_run(
                     segment,
                     config,
@@ -1905,6 +2018,7 @@ fn append_code_run(
                     0.0,
                     pending_force,
                     true,
+                    leading_indent,
                 );
                 if let Some(first) = lines.first_mut() {
                     first.code_line_number = line_number;
@@ -2240,6 +2354,7 @@ fn append_table_row(
             0.0,
             false,
             false,
+            0.0,
         );
         for line in &mut lines {
             // wrap_text_run keeps glyph x relative to line.x; table lines
@@ -2633,6 +2748,160 @@ mod tests {
     }
 
     #[test]
+    fn first_line_indent_aligns_with_glyph_width() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(220.0, 600.0, 18.0);
+        let text = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
+        let block = SemanticBlock::Paragraph {
+            spans: vec![TextSpan {
+                text: text.to_string(),
+                style: TextStyle {
+                    first_line_indent: true,
+                    ..TextStyle::default()
+                },
+                char_offset: 0,
+            }],
+            char_offset: 0,
+            char_len: text.chars().count() as u64,
+        };
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert!(lines.len() >= 2, "text must wrap to at least two lines");
+        let first_line_first_x = lines[0].x + lines[0].glyphs[0].x;
+        let second_line_third_x = lines[1].x + lines[1].glyphs[2].x;
+        assert!(
+            (first_line_first_x - second_line_third_x).abs() < 0.05,
+            "first-line indent must equal two CJK glyph advances: {} vs {}",
+            first_line_first_x,
+            second_line_third_x
+        );
+    }
+
+    #[test]
+    fn fullwidth_space_prefix_disables_extra_first_line_indent() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(220.0, 600.0, 18.0);
+        let text = "　　自带缩进的段落内容一二三四五六七八九十一二三四五六七八九十";
+        let block = SemanticBlock::Paragraph {
+            spans: vec![TextSpan {
+                text: text.to_string(),
+                style: TextStyle {
+                    first_line_indent: true,
+                    ..TextStyle::default()
+                },
+                char_offset: 0,
+            }],
+            char_offset: 0,
+            char_len: text.chars().count() as u64,
+        };
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let line = &pages[0].lines[0];
+        assert_eq!(line.glyphs[0].ch, '\u{3000}');
+        assert!(
+            line.x.abs() < 0.001,
+            "fullwidth prefix must suppress extra first-line indent, got {}",
+            line.x
+        );
+        let cjk_width = measurer.width('中', TextStyle::default(), 18.0);
+        assert!(
+            line.glyphs[0].width <= cjk_width + 0.05,
+            "no extra indent glyph width should be added"
+        );
+    }
+
+    #[test]
+    fn mixed_inline_styles_keep_uniform_line_spacing() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(200.0, 600.0, 18.0);
+        assert!((config.line_height_multiplier - 1.45).abs() < 0.001);
+        let base_style = TextStyle::default();
+        let large_style = TextStyle {
+            font_size_percent: 110,
+            ..TextStyle::default()
+        };
+        let block = SemanticBlock::Paragraph {
+            spans: vec![
+                TextSpan {
+                    text: "混合样式行距测试".to_string(),
+                    style: base_style,
+                    char_offset: 0,
+                },
+                TextSpan {
+                    text: "稍大字号强调内容".to_string(),
+                    style: large_style,
+                    char_offset: 8,
+                },
+                TextSpan {
+                    text: "后续普通正文一二三四五六七八九十".to_string(),
+                    style: base_style,
+                    char_offset: 16,
+                },
+            ],
+            char_offset: 0,
+            char_len: 34,
+        };
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let lines: Vec<&LayoutLine> = pages
+            .iter()
+            .flat_map(|page| page.lines.iter())
+            .filter(|line| matches!(line.kind, LayoutLineKind::Text))
+            .collect();
+        assert!(lines.len() >= 2, "mixed style paragraph must wrap");
+        // Only inspect lines on the same page where vertical steps apply.
+        let mut checked_steps = 0usize;
+        for page in &pages {
+            let text_lines: Vec<&LayoutLine> = page
+                .lines
+                .iter()
+                .filter(|line| matches!(line.kind, LayoutLineKind::Text))
+                .collect();
+            for pair in text_lines.windows(2) {
+                let step = pair[1].y - pair[0].y;
+                assert!(
+                    (step - 18.0 * 1.45).abs() < 0.05,
+                    "line step must stay uniform, got {step}"
+                );
+                checked_steps += 1;
+            }
+        }
+        assert!(checked_steps >= 1, "expected wrapped lines sharing a page");
+        for line in &lines {
+            assert!(
+                (line.height - 18.0 * 1.45).abs() < 0.05,
+                "mixed inline styles must not change row height: {}",
+                line.height
+            );
+        }
+    }
+
+    #[test]
+    fn paragraph_block_gap_uses_065_em() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(300.0, 600.0, 18.0);
+        let blocks = vec![paragraph_block("第一段", 0), paragraph_block("第二段", 4)];
+        let pages = paginate_chapter(0, &blocks, &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert_eq!(lines.len(), 2);
+        let first_bottom = lines[0].y + lines[0].height;
+        let gap = lines[1].y - first_bottom;
+        assert!(
+            (gap - 18.0 * 0.65).abs() < 0.05,
+            "paragraph gap should be 0.65em, got {gap}"
+        );
+    }
+
+    #[test]
+    fn prose_source_newlines_are_normalized_not_split_into_blocks() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(400.0, 400.0, 18.0);
+        let block = paragraph_block("中文\n继续hello\r\nworld", 0);
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert_eq!(lines.len(), 1, "source newline must not split one paragraph");
+        assert_eq!(lines[0].text(), "中文继续hello world");
+    }
+
+    #[test]
     fn consecutive_fullwidth_punctuation_is_squeezed() {
         let measurer = TextMeasurer::shared();
         let config = LayoutConfig::new(300.0, 600.0, 20.0);
@@ -2842,6 +3111,123 @@ mod tests {
         let layout = &pages[0];
         assert_eq!(layout.lines.len(), 4, "blank code line must occupy a row");
         assert!(layout.lines[2].text().starts_with("    y();"));
+    }
+
+    #[test]
+    fn code_block_expands_tabs_to_four_column_stops() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(320.0, 600.0, 18.0);
+        let text = "\tsecond\n    second\na\tb";
+        let block = sample_code_block(text, 0);
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert_eq!(lines.len(), 3, "each physical line must occupy one row");
+        let x_of = |line: &LayoutLine, ch: char| {
+            line.x + line.glyphs.iter().find(|g| g.ch == ch).unwrap().x
+        };
+        let tab_second = x_of(&lines[0], 's');
+        let space_second = x_of(&lines[1], 's');
+        assert!(
+            (tab_second - space_second).abs() < 0.05,
+            "tab and 4-space indent must align: {tab_second} vs {space_second}"
+        );
+        // `a\tb`: after 'a' (col 1) tab expands to 3 spaces => 'b' at col 4.
+        let a_x = x_of(&lines[2], 'a');
+        let b_x = x_of(&lines[2], 'b');
+        let space_width = measurer.width(
+            ' ',
+            TextStyle {
+                code: true,
+                font_kind: FontKind::Monospace,
+                font_size_percent: 100,
+                ..TextStyle::default()
+            },
+            lines[2].font_size,
+        );
+        assert!(
+            ((b_x - a_x) - space_width * 4.0).abs() < 0.1,
+            "tab stop must advance to next multiple of 4 columns"
+        );
+        // Expanded spaces keep the original tab char offset for mapping.
+        let line2 = &lines[2];
+        let tab_space = line2.glyphs.iter().find(|g| g.ch == ' ').unwrap();
+        assert_eq!(tab_space.char_offset, 20);
+        assert_eq!(tab_space.ch, ' ');
+    }
+
+    #[test]
+    fn wrapped_code_line_preserves_leading_indent() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(180.0, 600.0, 18.0);
+        let text = "    let alpha = beta + gamma + delta + epsilon;";
+        let block = sample_code_block(text, 0);
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert!(lines.len() >= 2, "long indented code line must wrap");
+        let first = &lines[0];
+        let first_nonspace = first
+            .glyphs
+            .iter()
+            .find(|g| g.ch != ' ')
+            .expect("indented line has code text");
+        let first_text_x = first.x + first_nonspace.x;
+        assert_eq!(first.glyphs[0].ch, ' ');
+        let second = &lines[1];
+        let second_first = second.glyphs.first().expect("continuation has glyphs");
+        let second_x = second.x + second_first.x;
+        assert!(
+            (first_text_x - second_x).abs() < 0.05,
+            "continuation line must align with first non-space char: {second_x} vs {first_text_x}"
+        );
+    }
+
+    #[test]
+    fn code_block_stays_left_aligned_when_style_requests_center() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(300.0, 600.0, 18.0);
+        let text = "fn main() {\n    let x = 1;\n}";
+        let style = BlockStyle {
+            preserve_whitespace: true,
+            font_size_percent: 90,
+            text_align: TextAlign::Center,
+            padding: [0, 0, 0, 12],
+            ..BlockStyle::default()
+        };
+        let block = SemanticBlock::CodeBlock {
+            text: text.to_string(),
+            spans: vec![TextSpan {
+                text: text.to_string(),
+                style: TextStyle {
+                    text_align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+                char_offset: 0,
+            }],
+            language: None,
+            style,
+            char_offset: 0,
+            char_len: text.chars().count() as u64,
+        };
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert_eq!(lines.len(), 3);
+        for line in lines {
+            assert!(
+                (line.x - 12.0).abs() < 0.01,
+                "code line must remain left-aligned at padding_left, got {}",
+                line.x
+            );
+        }
+        let indented = &lines[1];
+        assert!(indented.text().starts_with("    let"));
+        let first_nonspace_x = indented.x
+            + indented
+                .glyphs
+                .iter()
+                .find(|g| g.ch != ' ')
+                .unwrap()
+                .x;
+        assert!(first_nonspace_x > indented.x + 10.0, "indentation preserved");
     }
 
     #[test]

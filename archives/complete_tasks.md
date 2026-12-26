@@ -641,3 +641,25 @@
   - **目标文件**：整个 `rust-core` 工作区
   - **完成情况**：运行 `cargo test --workspace` 全部通过；安装 `clippy` 组件后执行 `cargo clippy --workspace --all-targets` 成功完成，修复了本次新增测试中的 `clone` 警告，剩余均为仓库既有告警。
   - **验收标准**：零编译错误、零测试失败。
+
+## 阶段二：段落缩进、段间距、行距与代码块对齐修复（`T-LAYOUT-01` ~ `T-LAYOUT-04`）
+
+- [x] **T-LAYOUT-01：修复段落首行缩进（2em 像素级对齐、防全角空格重复叠加及段内软回车误判）**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`
+  - **解决方式**：段落首行缩进改用 `measurer.width('中', base_style, base_size) * 2.0` 精确计算；段落以全角空格 `\u{3000}` 开头时自动禁用额外缩进；`append_inline_run` 将 prose 段内 `\n`/`\r` 规范化为空白（CJK 间直接连接、拉丁间保留单空格），不再拆分段落。
+  - **验收标准**：`cargo test -p vplib-reader` 全部 103 项测试通过，新增首行缩进对齐、全角空格去重与软回车规范化单元测试。
+
+- [x] **T-LAYOUT-02：优化段落间距（Block Gap）与行距（Line Height）稳定性**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`
+  - **解决方式**：默认行高倍率 `1.6 -> 1.45`；`Paragraph` 默认段间距 `0.35em -> 0.65em`（列表项与表格行保持 `0.35em`）；`wrap_text_run` 行高锁定为 `font_size * line_height_multiplier`，仅当行内最大字号超过基准字号 `1.15` 倍时才按比例扩展行高，避免混合内联样式导致行距跳变；prose 折行行首继续跳过半角空格、裁剪行尾空格。
+  - **验收标准**：`cargo test -p vplib-reader` 全绿（98 单元测试 + 7 集成测试），新增 `mixed_inline_styles_keep_uniform_line_spacing` 与 `paragraph_block_gap_uses_065_em` 测试。
+
+- [x] **T-LAYOUT-03：修复代码片段（`CodeBlock`）的 Tab 对齐、自动折行悬挂缩进与强制左对齐**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`
+  - **解决方式**：`build_flow_lines` 中 `CodeBlock` 固定为 `(TextAlign::Left, style.padding_left(), ...)`，不再继承外层居中/右对齐；`collect_code_chars` 按物理行维护列计数器并将 `\t` 展开为 `4 - col % 4` 个空格字符（宽度取空格宽度、`char_offset` 绑定原 `\t` 偏移）；`append_code_run` 计算前导缩进并按可用宽度的 40% 钳制后传给 `wrap_text_run`，折行后的第 2..N 行按悬挂缩进对齐，断行空格搜索跳过前导缩进区。
+  - **验收标准**：`cargo test --workspace` 全部通过，新增 Tab 展开对齐、折行保留前导缩进、居中样式下强制左对齐 3 项单元测试。
+
+- [x] **T-LAYOUT-04：排版修复全量回归与现有测试适配**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs` 及工作区内引用默认行高的测试
+  - **解决方式**：核查全工作区受默认行高（`1.6 -> 1.45`）与段间距（`0.35 -> 0.65`）影响的既有断言（`mixed_inline_styles_keep_uniform_line_spacing` 等已按 1.45 / 0.65 更新并通过），无需额外改动；执行 `cargo test --workspace` 全量通过，`cargo clippy --workspace --all-targets` 无新增警告（`layout.rs` 零告警）。
+  - **验收标准**：全工作区测试 100% 通过，无新增编译 / clippy 警告。
