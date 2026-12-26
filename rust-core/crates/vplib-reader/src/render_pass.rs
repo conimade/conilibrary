@@ -1512,7 +1512,9 @@ pub fn build_page_plan(
                 color: theme.chrome_foreground,
             }],
             x: page_w * 0.5,
-            y: page_h - FOOTER_BAR_HEIGHT + 7.0,
+            // Keep the footer inside the bottom inset instead of pinning it
+            // a few pixels from the window edge.
+            y: (page_h - FOOTER_BAR_HEIGHT).max(0.0),
             font_size: 11.0,
             line_height: 16.0,
             role: TextRole::Footer,

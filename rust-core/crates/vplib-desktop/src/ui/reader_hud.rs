@@ -3345,7 +3345,9 @@ mod tests {
         assert!(footers.iter().any(|line| (line.x - 340.0).abs() < 0.01));
         assert!(footers.iter().any(|line| (line.x - 1020.0).abs() < 0.01));
         assert!(footers.iter().all(|line| line.align == TextAlign::Center));
-        assert!(footers.iter().all(|line| line.y > 910.0 - 32.0));
+        assert!(footers
+            .iter()
+            .all(|line| line.y <= 910.0 - 32.0 + 0.01 && line.y + line.line_height < 910.0 - 8.0));
     }
 
     #[test]

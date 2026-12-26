@@ -112,16 +112,25 @@ fn horizontal_page_insets(
     mode: PageSpreadMode,
 ) -> (f32, f32) {
     let page_width = mode.page_width(viewport_width);
-    let padding_x = if mode.is_dual() {
-        (page_width * 0.055).clamp(18.0, 42.0)
-    } else {
-        (viewport_width * 0.06).clamp(16.0, 36.0)
-    };
     if mode.is_dual() {
-        (padding_x, padding_x * 0.5)
+        let outer = (page_width * 0.09).clamp(40.0, 84.0);
+        let half_gutter = (page_width * 0.055).clamp(28.0, 56.0);
+        (outer, half_gutter)
     } else {
+        let padding_x = (viewport_width * 0.09).clamp(24.0, 72.0);
         (padding_x, padding_x)
     }
+}
+
+/// Vertical safe-area insets `(top, bottom)` scaled to the viewport height so
+/// reading text never crowds the top or bottom window edge.
+fn vertical_page_insets(viewport_height: f32) -> (f32, f32) {
+    let vertical = if viewport_height.is_finite() && viewport_height > 0.0 {
+        (viewport_height * 0.065).clamp(36.0, 72.0)
+    } else {
+        36.0
+    };
+    (vertical, vertical)
 }
 
 /// Typography/layout configuration adapted to the viewport: in dual-page mode
@@ -141,8 +150,9 @@ pub fn dual_page_layout_config(width: f32, height: f32, font_size: f32) -> Layou
     let mode = spread_mode_for_viewport(viewport_w, viewport_h);
     let page_width = mode.page_width(viewport_w);
     let (left, right) = horizontal_page_insets(viewport_w, mode);
+    let (top, bottom) = vertical_page_insets(viewport_h);
     LayoutConfig::new(page_width, viewport_h, font_size)
-        .with_insets(32.0, right, 32.0, left)
+        .with_insets(top, right, bottom, left)
         .with_dual_page(mode.is_dual())
 }
 
@@ -861,8 +871,11 @@ impl AdaptiveSpreadLayout {
         config.viewport_width = mode.page_width(width).max(1.0);
         config.viewport_height = height.max(1.0);
         let (left, right) = horizontal_page_insets(width, mode);
+        let (top, bottom) = vertical_page_insets(height);
         config.padding_left = left;
         config.padding_right = right;
+        config.padding_top = top;
+        config.padding_bottom = bottom;
         config.dual_page = mode.is_dual();
         let mut config = config.with_font_size(font_size);
         config.code_block_wrap = code_block_wrap;
@@ -1027,6 +1040,29 @@ mod tests {
         assert_eq!(dual_cfg.viewport_width, 680.0);
         let single_cfg = dual_page_layout_config(720.0, 1280.0, 18.0);
         assert_eq!(single_cfg.viewport_width, 720.0);
+    }
+
+    #[test]
+    fn reading_margins_are_generous_on_all_four_sides() {
+        let cfg = dual_page_layout_config(1360.0, 910.0, 18.0);
+        assert!(cfg.padding_top >= 50.0, "top margin too tight: {}", cfg.padding_top);
+        assert!(cfg.padding_bottom >= 50.0, "bottom margin too tight: {}", cfg.padding_bottom);
+        assert!(cfg.padding_left >= 50.0, "outer margin too tight: {}", cfg.padding_left);
+        assert!(cfg.padding_right >= 30.0, "spine gutter too tight: {}", cfg.padding_right);
+        assert!(cfg.padding_right < cfg.padding_left);
+        assert!(cfg.content_width() <= 600.0);
+        assert!(cfg.content_height() <= 800.0);
+
+        let single = dual_page_layout_config(720.0, 1280.0, 18.0);
+        assert!(single.padding_left >= 50.0);
+        assert!(single.padding_top >= 50.0);
+        assert!(single.content_height() <= 1140.0);
+
+        // Resizing the viewport reflow must also refresh vertical insets.
+        let adaptive = AdaptiveSpreadLayout::new(1360.0, 910.0, 18.0);
+        let resized = AdaptiveSpreadLayout::new(1360.0, 1400.0, 18.0);
+        assert!(resized.layout_config().padding_top > adaptive.layout_config().padding_top);
+        assert!(resized.layout_config().padding_bottom > adaptive.layout_config().padding_bottom);
     }
 
     #[test]
