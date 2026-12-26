@@ -52,6 +52,12 @@ data class ReaderBlock(
     val paddingBottomPx: Float = 0f,
     val paddingLeftPx: Float = 0f,
     val borderLeftPx: Float = 0f,
+    // Image blocks (`kind == "image"`): encoded bytes carried from the EPUB
+    // archive and the fitted display box computed by the Rust layout engine.
+    val imageSrc: String = "",
+    val imageData: ByteArray = ByteArray(0),
+    val imageWidthPx: Float = 0f,
+    val imageHeightPx: Float = 0f,
 ) {
     val text: String
         get() = spans.joinToString("") { it.text }
@@ -145,6 +151,10 @@ private fun ReaderBlockDto.toReaderBlock(): ReaderBlock = ReaderBlock(
     paddingBottomPx = paddingBottomPx.toFloat(),
     paddingLeftPx = paddingLeftPx.toFloat(),
     borderLeftPx = borderLeftPx.toFloat(),
+    imageSrc = imageSrc,
+    imageData = imageData,
+    imageWidthPx = imageWidthPx.toFloat(),
+    imageHeightPx = imageHeightPx.toFloat(),
 )
 
 private fun ReaderInlineSpanDto.toReaderSpan(): ReaderInlineSpan = ReaderInlineSpan(

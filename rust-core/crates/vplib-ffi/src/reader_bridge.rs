@@ -6,11 +6,14 @@
 //! `SemanticBlock` → `paginate_chapter`) and converts each laid-out page into
 //! styled blocks for the Compose renderer.
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use vplib_reader::epub_loader::load_epub;
+use vplib_reader::epub_loader::{
+    load_epub, read_epub_resource, resolve_chapter_resource,
+};
 use vplib_reader::layout::{
-    paginate_chapter, LayoutConfig, TextMeasurer, CODE_BADGE_TOP_RESERVE,
+    paginate_chapter, LayoutConfig, LayoutLineKind, TextMeasurer, CODE_BADGE_TOP_RESERVE,
 };
 use vplib_reader::sanitizer::{SemanticBlock, StyleColor, TextSpan, TextStyle};
 use vplib_reader::style::{FontKind, TextAlign};
@@ -23,6 +26,10 @@ use crate::dto::{
 struct ChapterSource {
     title: String,
     blocks: Vec<SemanticBlock>,
+    /// Intrinsic image sizes keyed by the raw `<img src>` in blocks.
+    image_sizes: HashMap<String, [u32; 2]>,
+    /// Raw encoded image bytes keyed by the raw `<img src>` in blocks.
+    image_bytes: HashMap<String, Vec<u8>>,
 }
 
 struct LoadedBook {
@@ -83,14 +90,31 @@ fn load_book(
     let loaded = match extension.as_str() {
         "epub" => {
             let epub = load_epub(&bytes).map_err(|error| format!("EPUB 解析失败：{error}"))?;
-            let chapters = epub
-                .chapters
-                .into_iter()
-                .map(|chapter| ChapterSource {
+            let mut chapters = Vec::with_capacity(epub.chapters.len());
+            for chapter in epub.chapters {
+                let mut image_sizes = HashMap::new();
+                let mut image_bytes = HashMap::new();
+                for block in &chapter.blocks {
+                    let SemanticBlock::Image { src, .. } = block else {
+                        continue;
+                    };
+                    let archive_path = resolve_chapter_resource(&chapter.href, src);
+                    if let Some(dimensions) = epub.image_sizes.get(&archive_path) {
+                        image_sizes.insert(src.clone(), *dimensions);
+                    }
+                    if !image_bytes.contains_key(src) {
+                        if let Some(resource) = read_epub_resource(&bytes, &archive_path) {
+                            image_bytes.insert(src.clone(), resource);
+                        }
+                    }
+                }
+                chapters.push(ChapterSource {
                     title: chapter.title,
                     blocks: chapter.blocks,
-                })
-                .collect();
+                    image_sizes,
+                    image_bytes,
+                });
+            }
             LoadedBook {
                 title: epub.title.unwrap_or_else(|| fallback_title.clone()),
                 author: epub.author.unwrap_or_default(),
@@ -106,6 +130,8 @@ fn load_book(
                 .map(|chapter| ChapterSource {
                     title: chapter.title,
                     blocks: chapter.blocks,
+                    image_sizes: HashMap::new(),
+                    image_bytes: HashMap::new(),
                 })
                 .collect();
             LoadedBook {
@@ -134,12 +160,34 @@ fn load_book(
 
     let mut pages = Vec::new();
     for (chapter_index, chapter) in loaded.chapters.iter().enumerate() {
-        let chapter_pages = paginate_chapter(chapter_index, &chapter.blocks, &config, &measurer, None);
+        // Inject intrinsic image sizes per chapter exactly like
+        // `PaginatorBook::from_epub`, so pagination reserves the real image box.
+        let mut chapter_config = config.clone();
+        for (src, dimensions) in &chapter.image_sizes {
+            chapter_config.image_sizes.insert(src.clone(), *dimensions);
+        }
+        let chapter_pages =
+            paginate_chapter(chapter_index, &chapter.blocks, &chapter_config, &measurer, None);
         for layout in chapter_pages {
             let page_start = layout.char_offset_start;
             let page_end = layout.char_offset_end.max(page_start + 1);
-            let mut blocks =
-                blocks_for_page(&chapter.blocks, page_start, page_end, config.font_size);
+            let mut image_boxes: HashMap<u64, [f32; 2]> = HashMap::new();
+            for line in &layout.lines {
+                if let LayoutLineKind::Image { .. } = line.kind {
+                    image_boxes.insert(
+                        line.char_offset_start,
+                        [line.width.max(1.0), line.height.max(1.0)],
+                    );
+                }
+            }
+            let mut blocks = blocks_for_page(
+                &chapter.blocks,
+                page_start,
+                page_end,
+                config.font_size,
+                &chapter.image_bytes,
+                &image_boxes,
+            );
             if blocks.is_empty() && !layout.lines.is_empty() {
                 let text = layout.text();
                 if !text.trim().is_empty() {
@@ -173,6 +221,10 @@ fn load_book(
                         padding_bottom_px: 0.0,
                         padding_left_px: 0.0,
                         border_left_px: 0.0,
+                        image_src: String::new(),
+                        image_data: Vec::new(),
+                        image_width_px: 0.0,
+                        image_height_px: 0.0,
                     });
                 }
             }
@@ -207,6 +259,8 @@ fn blocks_for_page(
     page_start: u64,
     page_end: u64,
     base_font_size: f32,
+    image_bytes: &HashMap<String, Vec<u8>>,
+    image_boxes: &HashMap<u64, [f32; 2]>,
 ) -> Vec<ReaderBlockDto> {
     let mut out = Vec::new();
     for block in blocks {
@@ -217,7 +271,14 @@ fn blocks_for_page(
         if !intersects {
             continue;
         }
-        let mut dto = convert_block(block, page_start, page_end, base_font_size);
+        let mut dto = convert_block(
+            block,
+            page_start,
+            page_end,
+            base_font_size,
+            image_bytes,
+            image_boxes,
+        );
         // A block split across a page boundary only carries box padding on the
         // edge where the block actually starts/ends, matching Rust's
         // LayoutBlockBox rounding flags.
@@ -244,6 +305,8 @@ fn convert_block(
     page_start: u64,
     page_end: u64,
     base_font_size: f32,
+    image_bytes: &HashMap<String, Vec<u8>>,
+    image_boxes: &HashMap<u64, [f32; 2]>,
 ) -> ReaderBlockDto {
     let original_spans = block.spans();
     let first_style = original_spans
@@ -277,6 +340,10 @@ fn convert_block(
     let mut padding_left_px = 0.0;
     let mut border_left_px = 0.0;
     let mut spans: Vec<ReaderInlineSpanDto>;
+    let mut image_src = String::new();
+    let mut image_data = Vec::new();
+    let mut image_width_px = 0.0;
+    let mut image_height_px = 0.0;
     let char_offset = block.char_offset();
 
     match block {
@@ -372,9 +439,17 @@ fn convert_block(
                 cell_index += 1;
             }
         }
-        SemanticBlock::Image { .. } => {
+        SemanticBlock::Image { src, .. } => {
             kind = "image";
             margin_top_em = 0.7;
+            image_src = src.clone();
+            if let Some(bytes) = image_bytes.get(src) {
+                image_data = bytes.clone();
+            }
+            if let Some([width, height]) = image_boxes.get(&char_offset) {
+                image_width_px = f64::from(*width);
+                image_height_px = f64::from(*height);
+            }
             spans = vec![ReaderInlineSpanDto {
                 text: "[图片]".to_string(),
                 bold: false,
@@ -424,6 +499,10 @@ fn convert_block(
         padding_bottom_px,
         padding_left_px,
         border_left_px,
+        image_src,
+        image_data,
+        image_width_px,
+        image_height_px,
     }
 }
 
@@ -592,6 +671,40 @@ mod tests {
             assert!(block.padding_left_px > 0.0);
             assert!(block.border_left_px > 0.0);
         }
+    }
+
+    #[test]
+    fn embeds_epub_image_bytes_and_fitted_display_box() {
+        let book = load_reader_book(
+            &fixture("sample_tech.epub"),
+            360.0,
+            600.0,
+            18.0,
+            1.55,
+            true,
+            false,
+        );
+        assert!(book.error.is_empty(), "unexpected error: {}", book.error);
+        let images: Vec<&ReaderBlockDto> = book
+            .pages
+            .iter()
+            .flat_map(|page| page.blocks.iter())
+            .filter(|block| block.kind == "image")
+            .collect();
+        assert!(!images.is_empty(), "fixture should contain an image block");
+        let image = images[0];
+        assert_eq!(image.image_src, "../images/diagram.png");
+        assert!(
+            image.image_data.starts_with(&[0x89, b'P', b'N', b'G']),
+            "image bytes must be carried from the EPUB archive"
+        );
+        assert!(image.image_width_px > 0.0 && image.image_height_px > 0.0);
+        assert!(
+            (image.image_width_px / image.image_height_px - 2.0).abs() < 0.01,
+            "image must keep its 2:1 intrinsic aspect ratio: {}x{}",
+            image.image_width_px,
+            image.image_height_px
+        );
     }
 
     #[test]

@@ -29,7 +29,10 @@ pub use dual_page::{
     SPREAD_CURL_SHADER_MODE, SPINE_GUTTER_HALF_WIDTH_FRACTION, SPINE_GUTTER_STRENGTH,
     SPREAD_GUTTER_STRIPS, SPINE_X_FRACTION,
 };
-pub use epub_loader::{load_epub, load_epub_reader, EpubBook, EpubChapter, ReaderError};
+pub use epub_loader::{
+    load_epub, load_epub_reader, read_epub_resource, resolve_chapter_resource, EpubBook,
+    EpubChapter, ReaderError, MAX_EMBEDDED_RESOURCE_BYTES,
+};
 pub use layout::{
     code_block_at, code_block_badge_label, code_block_badge_width, find_page_for_offset,
     paginate_chapter, paginate_chapter_cancellable, CodeBlockHit, LayoutBlockBox, LayoutConfig,

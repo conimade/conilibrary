@@ -27,11 +27,12 @@ use thiserror::Error;
 
 use vplib_reader::{
     build_page_plan, code_block_at as query_code_block_at, code_block_badge_label,
-    compose_spread_plan, expand_wavy_stroke, load_epub, load_txt, AdaptiveSpreadLayout,
-    CodeBlockHit, GlyphHitBoxIndex, HighlightRange, PageContent, PageLayout, PageRenderPlan,
-    PageSpreadMode, Paginator, PaginatorBook, ReaderChrome, ReaderTextSelection, ReaderTheme,
-    ReadingAnchor, Rect, RgbaColor, SelectionController, SelectionHandle, SelectionRange,
-    SelectionState, SelectionVisual, SpreadSide, SpreadViewport, TextRole, WavyUnderlineRange,
+    compose_spread_plan, expand_wavy_stroke, load_epub, load_txt, read_epub_resource,
+    resolve_chapter_resource, AdaptiveSpreadLayout, CodeBlockHit, GlyphHitBoxIndex,
+    HighlightRange, PageContent, PageLayout, PageRenderPlan, PageSpreadMode, Paginator,
+    PaginatorBook, ReaderChrome, ReaderTextSelection, ReaderTheme, ReadingAnchor, Rect,
+    RgbaColor, SelectionController, SelectionHandle, SelectionRange, SelectionState,
+    SelectionVisual, SpreadSide, SpreadViewport, TextRole, WavyUnderlineRange,
     spread_pair_for_page,
 };
 
@@ -205,6 +206,14 @@ struct ReaderSession {
     code_pan_x: f32,
     /// Active horizontal drag on an overflowing code row (never selection).
     code_pan_drag: Option<CodePanDrag>,
+    /// Encoded image resources from the EPUB archive keyed by
+    /// `image_texture_key(chapter_index, src)`; decoded lazily on first paint.
+    image_sources: std::collections::HashMap<String, Vec<u8>>,
+}
+
+/// Stable key for an image referenced by a chapter's raw `<img src>`.
+fn image_texture_key(chapter_index: usize, src: &str) -> String {
+    format!("{chapter_index}:{src}")
 }
 
 impl ReaderSession {
@@ -409,6 +418,8 @@ pub struct ReaderHud {
     settings: ReaderSettings,
     /// Optional atomic JSON store; when attached every toggle persists there.
     settings_store: Option<ReaderSettingsStore>,
+    /// GPU textures for decoded EPUB images keyed like `ReaderSession::image_sources`.
+    image_textures: std::collections::HashMap<String, egui::TextureHandle>,
 }
 
 impl Default for ReaderHud {
@@ -430,6 +441,7 @@ impl ReaderHud {
             pending_clipboard: None,
             settings: ReaderSettings::default(),
             settings_store: None,
+            image_textures: std::collections::HashMap::new(),
         }
     }
 
@@ -640,6 +652,7 @@ impl ReaderHud {
                     self.settings.code_block_wrap,
                     self.settings.show_code_line_numbers,
                 );
+                self.image_textures.clear();
                 self.session = Some(session);
                 Ok(())
             }
@@ -669,6 +682,7 @@ impl ReaderHud {
             ))
         })?;
         let bytes = fs::read(&path)?;
+        let mut image_sources = std::collections::HashMap::new();
         let paginator_book = match format {
             EbookFormat::Txt => {
                 let txt = load_txt(&bytes);
@@ -677,6 +691,21 @@ impl ReaderHud {
             EbookFormat::Epub => {
                 let epub = load_epub(&bytes)
                     .map_err(|error| ReaderError::Message(format!("EPUB 解析失败：{error}")))?;
+                for (chapter_index, chapter) in epub.chapters.iter().enumerate() {
+                    for block in &chapter.blocks {
+                        let vplib_reader::SemanticBlock::Image { src, .. } = block else {
+                            continue;
+                        };
+                        let key = image_texture_key(chapter_index, src);
+                        if image_sources.contains_key(&key) {
+                            continue;
+                        }
+                        let archive_path = resolve_chapter_resource(&chapter.href, src);
+                        if let Some(resource) = read_epub_resource(&bytes, &archive_path) {
+                            image_sources.insert(key, resource);
+                        }
+                    }
+                }
                 PaginatorBook::from_epub(&epub)
             }
             EbookFormat::Pdf => {
@@ -729,11 +758,13 @@ impl ReaderHud {
             notice: None,
             code_pan_x: 0.0,
             code_pan_drag: None,
+            image_sources,
         })
     }
 
     /// Drops the active session (called when leaving L3 or on fatal errors).
     pub fn close_session(&mut self) {
+        self.image_textures.clear();
         self.session = None;
         self.last_open_book_id = None;
         self.error = None;
@@ -1857,6 +1888,29 @@ impl ReaderHud {
         let viewport = snapshot.viewport;
         let viewport_size = Vec2::new(viewport[0].max(1.0), viewport[1].max(1.0));
 
+        // Upload textures for the images referenced by the visible page(s) on
+        // first paint; entries stay cached until the session changes.
+        let visible_chapter = self
+            .session
+            .as_ref()
+            .map(|session| session.current_chapter())
+            .unwrap_or(0);
+        if let (Some(plan), Some(session)) = (snapshot.plan.as_ref(), self.session.as_ref()) {
+            for placement in &plan.image_rects {
+                let key = image_texture_key(visible_chapter, &placement.src);
+                if self.image_textures.contains_key(&key) {
+                    continue;
+                }
+                let Some(encoded) = session.image_sources.get(&key) else {
+                    continue;
+                };
+                let Some(texture) = decode_epub_image_texture(ctx, &key, encoded) else {
+                    continue;
+                };
+                self.image_textures.insert(key, texture);
+            }
+        }
+
         egui::Area::new(Id::new("conilibrary_reader_canvas"))
             .fixed_pos(Pos2::ZERO)
             .order(egui::Order::Background)
@@ -1868,7 +1922,7 @@ impl ReaderHud {
                     Color32::from_rgb(20, 14, 10),
                 );
                 if let Some(plan) = snapshot.plan.as_ref() {
-                    paint_page_plan(&painter, plan);
+                    paint_page_plan(&painter, plan, &self.image_textures, visible_chapter);
                 }
                 if let Some(selection) = snapshot.selection.as_ref() {
                     paint_selection_overlay(&painter, selection);
@@ -2212,7 +2266,34 @@ impl ReaderHud {
     }
 }
 
-fn paint_page_plan(painter: &egui::Painter, plan: &PageRenderPlan) {
+/// Decodes a PNG/JPEG/GIF/WebP image from EPUB bytes into an egui texture.
+fn decode_epub_image_texture(
+    ctx: &Context,
+    key: &str,
+    encoded: &[u8],
+) -> Option<egui::TextureHandle> {
+    let decoded = image::load_from_memory(encoded).ok()?.to_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        decoded.as_raw(),
+    );
+    Some(ctx.load_texture(
+        format!("conilibrary-reader-image:{key}"),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+fn paint_page_plan(
+    painter: &egui::Painter,
+    plan: &PageRenderPlan,
+    image_textures: &std::collections::HashMap<String, egui::TextureHandle>,
+    chapter_index: usize,
+) {
     let page_rect = egui::Rect::from_min_size(
         Pos2::ZERO,
         Vec2::new(plan.size[0].max(1.0), plan.size[1].max(1.0)),
@@ -2247,6 +2328,17 @@ fn paint_page_plan(painter: &egui::Painter, plan: &PageRenderPlan) {
     }
     for rect in &plan.image_placeholder_rects {
         painter.rect_filled(rect_from_reader(&rect.rect), 0.0, egui_color(rect.color));
+    }
+    for placement in &plan.image_rects {
+        let key = image_texture_key(chapter_index, &placement.src);
+        if let Some(texture) = image_textures.get(&key) {
+            painter.image(
+                texture.id(),
+                rect_from_reader(&placement.rect),
+                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
     for rect in &plan.divider_rects {
         painter.rect_filled(rect_from_reader(&rect.rect), 0.0, egui_color(rect.color));

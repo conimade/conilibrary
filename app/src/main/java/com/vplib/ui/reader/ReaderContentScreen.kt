@@ -3,12 +3,14 @@ package com.vplib.ui.reader
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
 import android.view.View
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -59,6 +61,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
@@ -1425,6 +1428,13 @@ private fun ReaderBlocksContent(
                         .background(Color(0x557A5230)),
                 )
             }
+            "image" -> {
+                ReaderImageBlock(
+                    block = block,
+                    fontSizeSp = fontSizeSp,
+                    fontFamily = fontFamily,
+                )
+            }
             else -> {
                 val blockScale = (block.fontSizePercent / 100f).coerceIn(0.5f, 4f)
                 val blockFontSizeSp = (fontSizeSp * blockScale).coerceAtLeast(6f)
@@ -1554,6 +1564,60 @@ private fun ReaderBlocksContent(
                 )
             }
         }
+    }
+}
+
+/**
+ * Renders one EPUB image block: decodes the raw bytes carried by the Rust
+ * layout DTO and draws it in the fitted display box computed by Rust, falling
+ * back to the `[图片]` placeholder when the resource is missing or undecodable.
+ */
+@Composable
+private fun ReaderImageBlock(
+    block: ReaderBlock,
+    fontSizeSp: Float,
+    fontFamily: FontFamily,
+) {
+    val density = LocalDensity.current
+    val topPadding = with(density) { (fontSizeSp * block.marginTopEm).sp.toDp() }
+    val bottomPadding = with(density) { (fontSizeSp * block.marginBottomEm).sp.toDp() }
+    val bitmap = remember(block.imageData) {
+        if (block.imageData.isEmpty()) {
+            null
+        } else {
+            runCatching { BitmapFactory.decodeByteArray(block.imageData, 0, block.imageData.size) }
+                .getOrNull()
+        }
+    }
+    if (bitmap != null) {
+        val widthDp = with(density) { block.imageWidthPx.coerceAtLeast(1f).toDp() }
+        val heightDp = with(density) { block.imageHeightPx.coerceAtLeast(1f).toDp() }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = topPadding, bottom = bottomPadding),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = block.imageSrc.takeIf { it.isNotBlank() },
+                modifier = Modifier
+                    .size(widthDp, heightDp)
+                    .testTag("reader_page_image"),
+            )
+        }
+    } else {
+        Text(
+            text = block.text,
+            color = READER_INK,
+            fontFamily = fontFamily,
+            fontSize = fontSizeSp.sp,
+            lineHeight = (fontSizeSp * READER_LINE_HEIGHT_MULTIPLIER).sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = topPadding, bottom = bottomPadding)
+                .testTag("reader_page_prose"),
+        )
     }
 }
 

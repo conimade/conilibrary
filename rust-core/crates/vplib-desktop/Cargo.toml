@@ -29,6 +29,7 @@ rmp-serde.workspace = true
 blake3.workspace = true
 zip.workspace = true
 roxmltree.workspace = true
+image.workspace = true
 tokio.workspace = true
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 

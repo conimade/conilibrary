@@ -2129,6 +2129,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5135,6 +5137,7 @@ dependencies = [
  "egui-winit",
  "fontdb",
  "glam",
+ "image",
  "pollster",
  "qrcode",
  "rfd",

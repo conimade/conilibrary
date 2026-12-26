@@ -566,9 +566,26 @@ fn collect_manifest_image_sizes<R: Read + Seek>(
 }
 
 /// Resolves a chapter-local resource `src` (e.g. an image) to an archive path.
-pub(crate) fn resolve_chapter_resource(chapter_href: &str, src: &str) -> String {
+pub fn resolve_chapter_resource(chapter_href: &str, src: &str) -> String {
     resolve_href(&parent_dir(chapter_href), src)
 }
+
+/// Reads one packaged resource (e.g. a style or image) from raw EPUB bytes.
+///
+/// Returns `None` when the archive is invalid, the entry is missing, or the
+/// resource is larger than `MAX_EMBEDDED_RESOURCE_BYTES` so host renderers can
+/// safely embed images without unbounded memory growth.
+pub fn read_epub_resource(bytes: &[u8], archive_path: &str) -> Option<Vec<u8>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let resource = read_entry(&mut archive, archive_path).ok().flatten()?;
+    if resource.len() > MAX_EMBEDDED_RESOURCE_BYTES {
+        return None;
+    }
+    Some(resource)
+}
+
+/// Upper bound for a single image/resource embedded into a reader DTO.
+pub const MAX_EMBEDDED_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parses intrinsic pixel dimensions from PNG / JPEG / GIF / WebP headers.
 pub fn image_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {

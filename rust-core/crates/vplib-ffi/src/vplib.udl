@@ -107,6 +107,12 @@ dictionary ReaderBlockDto {
     double padding_bottom_px;
     double padding_left_px;
     double border_left_px;
+    // Image blocks (`kind == "image"`): raw encoded bytes read from the EPUB
+    // archive plus the display box computed by the Rust layout engine.
+    string image_src;
+    bytes image_data;
+    double image_width_px;
+    double image_height_px;
 };
 
 dictionary ReaderPageDto {

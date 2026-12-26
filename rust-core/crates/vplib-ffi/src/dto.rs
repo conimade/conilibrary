@@ -118,6 +118,12 @@ pub struct ReaderBlockDto {
     pub padding_bottom_px: f64,
     pub padding_left_px: f64,
     pub border_left_px: f64,
+    /// Image blocks: archive resource `src`, raw encoded image bytes (PNG/JPEG/
+    /// GIF/WebP) and the fitted display box in layout pixels.
+    pub image_src: String,
+    pub image_data: Vec<u8>,
+    pub image_width_px: f64,
+    pub image_height_px: f64,
 }
 
 /// One paginated page produced by the Rust layout engine.
