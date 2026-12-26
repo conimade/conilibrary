@@ -120,6 +120,9 @@ impl Default for LayoutConfig {
 pub struct LayoutGlyph {
     pub ch: char,
     pub char_offset: u64,
+    /// True for list markers rendered as decoration; they share the list
+    /// block's first character offset and are excluded from selection mapping.
+    pub is_marker: bool,
     /// Horizontal offset from the start of the page content box.
     pub x: f32,
     /// Advance width allocated to this glyph (after punctuation squeezing).
@@ -710,6 +713,7 @@ struct TextChar {
     char_offset: u64,
     width: f32,
     font_size: f32,
+    is_marker: bool,
 }
 
 /// Whole-block metadata carried by every fragment of a code block.
@@ -963,6 +967,7 @@ fn build_flow_lines(
                         char_offset: *char_offset,
                         width,
                         font_size: marker_size,
+                        is_marker: true,
                     });
                 }
                 chars.extend(collect_inline_chars(spans, base_style, base_size, measurer));
@@ -1393,13 +1398,14 @@ fn collect_inline_chars(
             } else {
                 widths.get(index).copied().unwrap_or(span_size)
             };
-            out.push(TextChar {
-                ch,
-                style,
-                char_offset: span.char_offset + index as u64,
-                width,
-                font_size: span_size,
-            });
+out.push(TextChar {
+                    ch,
+                    style,
+                    char_offset: span.char_offset + index as u64,
+                    width,
+                    font_size: span_size,
+                    is_marker: false,
+                });
         }
     }
     out
@@ -1441,6 +1447,7 @@ fn collect_code_chars(
                 char_offset: offset + index as u64,
                 width,
                 font_size: span_size,
+                is_marker: false,
             });
         }
     };
@@ -1701,6 +1708,7 @@ fn wrap_text_run(
             glyphs.push(LayoutGlyph {
                 ch: item.ch,
                 char_offset: item.char_offset,
+                is_marker: item.is_marker,
                 x: x + spacing,
                 width: glyph_width,
                 style: item.style,
@@ -1884,6 +1892,7 @@ fn layout_code_single_line(
         glyphs.push(LayoutGlyph {
             ch: item.ch,
             char_offset: item.char_offset,
+            is_marker: item.is_marker,
             x: x + spacing,
             width: glyph_width,
             style: item.style,

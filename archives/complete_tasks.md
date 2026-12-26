@@ -590,3 +590,25 @@
     2. 提供查询 API（如 `code_block_at(page, x, y)`，返回语言与整段代码文本），文本与清洗后的 `CodeBlock.text` 逐字符一致，供宿主实现“复制整段代码”到系统剪贴板。
     3. 桌面端悬停/右键与移动端长按菜单调用该 API 复制代码；不引入 WebView，不改数据库结构。
   - **验收标准（DoD）**：单元测试断言含 `language` 的代码块渲染计划出现角标矩形、查询 API 返回正确语言与文本；`cargo check/test --workspace` 通过（Android 侧另行 `./gradlew testDebugUnitTest` 通过）。
+
+---
+
+## T78-T79 收尾与 golden 集成测试
+
+- [x] **T78：代码块折行/横向滚动与行号显示开关**
+  - **前置依赖**：T68
+  - **目标路径**：`rust-core/crates/vplib-reader/src/{layout.rs,dual_page.rs,render_pass.rs}`、`rust-core/crates/vplib-desktop/src/ui/{reader_hud.rs,mod.rs}`、`app/src/main/java/com/vplib/ui/reader/`
+  - **实现要求**：
+    1. 阅读设置新增“代码块折行 / 横向滚动”与“显示代码行号”两个开关（默认折行、默认不显示行号）；设置持久化复用现有无损迁移机制，不改已有字段含义，禁止破坏性迁移。
+    2. 关闭折行时代码行按字符级单行排版，超出部分标记为横向溢出并由交互层支持横向平移；开启时保持现有字符级折行。
+    3. 开启行号时在代码块左侧绘制右对齐行号（不计入选区、不改变 `char_offset` 与 `CodeBlock.text`），代码正文相应缩进。
+  - **验收标准（DoD）**：单元测试验证两种模式的行数与溢出标记、行号字形不参与选区映射、原有 `char_offset` 定位不变；`cargo check/test --workspace` 通过。
+
+- [x] **T79：真实 EPUB 全链路黄金测试与跨端 `char_offset` 零偏差校验**
+  - **前置依赖**：T63, T64, T65, T66, T67, T68
+  - **目标路径**：`rust-core/crates/vplib-reader/tests/{golden_tech_book.rs,fixtures/}`（现有 `tech_code.epub`、`tech_long_line.epub` 为真实 ZIP 样本，可在其基础上扩充或新增完整样本）
+  - **实现要求**：
+    1. 新增或扩充测试样本（如 `tests/fixtures/sample_tech.epub`）：`container.xml → content.opf → 多个 CSS（含 @import）→ 多章 XHTML`，覆盖制表符缩进代码、超长无空格单行、行内代码、无序/有序列表、表格、带真实文件头的图片、`<dl>`、`<sup>`。
+    2. 集成测试走 `load_epub → Paginator` 与双页布局，断言 CSS 样式生效、代码字体族为等宽、语法颜色存在、列表/表格/图片排版成功。
+    3. 全链路字符校验：各章 span 文本拼接与源文本关键片段一致、`char_offset` 严格递增且连续；对每个字形 `char_offset` 调用 `glyph_at_offset` / `hit_test` 往返一致；单页与双页模式下锚定同一 `char_offset` 可见且偏移值不变。
+  - **验收标准（DoD）**：`cd rust-core && cargo test -p vplib-reader --test golden_tech_book` 通过；`cargo check --workspace && cargo test --workspace` 通过。

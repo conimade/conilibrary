@@ -3072,6 +3072,7 @@ mod tests {
                 LayoutGlyph {
                     ch: '你',
                     char_offset: 0,
+                    is_marker: false,
                     x: 0.0,
                     width: 18.0,
                     style,
@@ -3080,6 +3081,7 @@ mod tests {
                 LayoutGlyph {
                     ch: '好',
                     char_offset: 1,
+                    is_marker: false,
                     x: 18.0,
                     width: 18.0,
                     style,
@@ -3088,6 +3090,7 @@ mod tests {
                 LayoutGlyph {
                     ch: '!',
                     char_offset: 2,
+                    is_marker: false,
                     x: 36.0,
                     width: 9.0,
                     style: bold,
@@ -3110,6 +3113,7 @@ mod tests {
                 LayoutGlyph {
                     ch: '世',
                     char_offset: 3,
+                    is_marker: false,
                     x: 0.0,
                     width: 18.0,
                     style,
@@ -3118,6 +3122,7 @@ mod tests {
                 LayoutGlyph {
                     ch: '界',
                     char_offset: 4,
+                    is_marker: false,
                     x: 18.0,
                     width: 18.0,
                     style,
@@ -3488,6 +3493,7 @@ mod tests {
             glyphs: vec![LayoutGlyph {
                 ch: 'f',
                 char_offset: 0,
+                    is_marker: false,
                 x: 0.0,
                 width: 10.0,
                 style: TextStyle {
@@ -3580,6 +3586,7 @@ mod tests {
                 LayoutGlyph {
                     ch: 'a',
                     char_offset: 0,
+                    is_marker: false,
                     x: 0.0,
                     width: 10.0,
                     style: inline_code,
@@ -3588,6 +3595,7 @@ mod tests {
                 LayoutGlyph {
                     ch: 'b',
                     char_offset: 1,
+                    is_marker: false,
                     x: 10.0,
                     width: 10.0,
                     style: inline_code,
@@ -3760,6 +3768,7 @@ mod tests {
         let mut glyphs = vec![LayoutGlyph {
             ch: 'x',
             char_offset: 0,
+                    is_marker: false,
             x: 0.0,
             width: 18.0,
             style: TextStyle::default(),
@@ -3770,6 +3779,7 @@ mod tests {
         glyphs.push(LayoutGlyph {
             ch: '2',
             char_offset: 1,
+                    is_marker: false,
             x: 18.0,
             width: 12.6,
             style: sup,
@@ -3778,6 +3788,7 @@ mod tests {
         glyphs.push(LayoutGlyph {
             ch: 'y',
             char_offset: 2,
+                    is_marker: false,
             x: 30.6,
             width: 18.0,
             style: TextStyle::default(),
@@ -3788,6 +3799,7 @@ mod tests {
         glyphs.push(LayoutGlyph {
             ch: '1',
             char_offset: 3,
+                    is_marker: false,
             x: 48.6,
             width: 12.6,
             style: sub,

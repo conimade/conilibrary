@@ -893,6 +893,7 @@ mod tests {
             glyphs.push(LayoutGlyph {
                 ch,
                 char_offset: offset + index as u64,
+                    is_marker: false,
                 x: index as f32 * 18.0,
                 width: 18.0,
                 style: TextStyle::default(),

@@ -187,6 +187,12 @@ impl GlyphHitBoxIndex {
             let base_x = padding_x + line.x;
             let mut glyphs = Vec::with_capacity(line.glyphs.len());
             for (glyph_index, glyph) in line.glyphs.iter().enumerate() {
+                // List markers are decoration prepended to the block and share
+                // its first source offset, so they are excluded from the
+                // selectable hit boxes.
+                if glyph.is_marker {
+                    continue;
+                }
                 let width = glyph.width.max(1.0);
                 // Superscript / subscript glyphs sit on a shifted, smaller box
                 // that still stays inside the line bounds.
@@ -1119,6 +1125,7 @@ mod tests {
         LayoutGlyph {
             ch,
             char_offset: offset,
+            is_marker: false,
             x,
             width,
             style: TextStyle::default(),
