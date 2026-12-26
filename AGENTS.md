@@ -3,6 +3,12 @@
 - **No Analysis Paralysis**: If you encounter an ambiguous design choice, pick the simplest working solution, implement it, and verify via compiler/tests rather than debating options in thought.
 - **Strict Loop Limit**: Never repeat the same reasoning step or re-read the same file without making a concrete state change.
 
+## Windows Shell Rules
+- Current OS is Windows , You can use ( `pwsh.exe`), if failed, then `powershell.exe`. Never generate Linux/POSIX commands (`grep`, `sed`, `awk`, `cat`, `head`, `tail`, `ls -la`, `rm -rf`, `export`, `which`).
+- Prefer OpenCode built-in tools (`read`, `edit`, `write`, `glob`, `grep`) for file reading and searching instead of shell commands.
+- When shell commands are needed, use native PowerShell cmdlets (`Get-Content`, `Select-String`, `Get-ChildItem`, `Remove-Item -Recurse -Force`, `$env:VAR=...`).
+
+
 ## 🤖 AI Agent 工作区导航与必读指引（AI Agent Instructions）
 
 如果你是接手本项目的 AI Coding Agent（OpenCode / Claude Code / Cursor Agent 等），在编写或修改任何代码前，**必须按顺序读取以下核心文件**：
