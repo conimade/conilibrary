@@ -424,6 +424,12 @@ pub struct ReaderHud {
     /// from text-selection drags in L3.
     press_origin: Option<[f32; 2]>,
     press_moved: bool,
+    /// True after tapping the central 30% band; reveals the top toolbar and
+    /// the table-of-contents panel. Hidden by default so the toolbar never
+    /// covers the reading page.
+    menu_visible: bool,
+    /// True while the TOC panel is showing the reading-settings page.
+    settings_visible: bool,
 }
 
 impl Default for ReaderHud {
@@ -448,6 +454,8 @@ impl ReaderHud {
             image_textures: std::collections::HashMap::new(),
             press_origin: None,
             press_moved: false,
+            menu_visible: false,
+            settings_visible: false,
         }
     }
 
@@ -653,6 +661,8 @@ impl ReaderHud {
         self.session = None;
         self.press_origin = None;
         self.press_moved = false;
+        self.menu_visible = false;
+        self.settings_visible = false;
         match self.open_book_inner(book_id, books_dir, database) {
             Ok(mut session) => {
                 session.layout.set_code_layout(
@@ -799,6 +809,8 @@ impl ReaderHud {
         self.pending_clipboard = None;
         self.press_origin = None;
         self.press_moved = false;
+        self.menu_visible = false;
+        self.settings_visible = false;
     }
 
     /// Summary of the current reading position for persistence on L3 exit.
@@ -904,6 +916,52 @@ impl ReaderHud {
         session.code_pan_x = 0.0;
         session.code_pan_drag = None;
         true
+    }
+
+    /// Jumps to the first page of `chapter_index` from the TOC panel and
+    /// closes the reader menu. Returns true when the chapter exists.
+    pub fn jump_to_chapter(&mut self, chapter_index: usize) -> bool {
+        let Some(offset) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.book.chapters.get(chapter_index))
+            .map(|chapter| chapter.start_char_offset)
+        else {
+            return false;
+        };
+        if self.go_to_anchor(chapter_index, offset) {
+            self.menu_visible = false;
+            self.settings_visible = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True while the top toolbar and TOC panel are shown (center tap).
+    pub fn menu_visible(&self) -> bool {
+        self.menu_visible
+    }
+
+    /// True while the TOC panel is showing the reading-settings page.
+    pub fn settings_visible(&self) -> bool {
+        self.settings_visible
+    }
+
+    /// Opens the reading-settings page inside the TOC panel.
+    pub fn open_reader_settings(&mut self) {
+        if self.session.is_some() {
+            self.menu_visible = true;
+            self.settings_visible = true;
+        }
+    }
+
+    /// Closes the toolbar/TOC/settings overlay; returns true when it was open.
+    pub fn dismiss_reader_menu(&mut self) -> bool {
+        let was_open = self.menu_visible || self.settings_visible;
+        self.menu_visible = false;
+        self.settings_visible = false;
+        was_open
     }
 
     /// Moves to the next page (single) or next spread pair (dual). Returns
@@ -1185,6 +1243,10 @@ impl ReaderHud {
         }
         self.press_origin = Some([x, y]);
         self.press_moved = false;
+        if self.menu_visible {
+            // The menu overlay scrim swallows the press; pointer_up closes it.
+            return;
+        }
         let spread = self.spread_viewport();
         let side = if spread.mode.is_dual() {
             match spread.side_at_x(x) {
@@ -1360,6 +1422,12 @@ impl ReaderHud {
         {
             return;
         }
+        if self.menu_visible {
+            // Tapping the scrim outside the panel closes the menu without
+            // turning pages or starting a selection.
+            self.dismiss_reader_menu();
+            return;
+        }
         if let Some(side) = self
             .session
             .as_ref()
@@ -1388,8 +1456,18 @@ impl ReaderHud {
             return;
         };
         let click_x = if x.is_finite() { x } else { origin[0] };
+        let click_y = if y.is_finite() { y } else { origin[1] };
         let viewport_width = self.viewport[0].max(1.0);
-        if click_x <= viewport_width * 0.25 {
+        let viewport_height = self.viewport[1].max(1.0);
+        let fx = click_x / viewport_width;
+        let fy = click_y / viewport_height;
+        // Central 30% band (mirrors the Android reader): opens the toolbar and
+        // the table-of-contents panel instead of turning pages.
+        if (0.35..=0.65).contains(&fx) && (0.15..=0.85).contains(&fy) {
+            self.dismiss_selection();
+            self.menu_visible = true;
+            self.settings_visible = false;
+        } else if click_x <= viewport_width * 0.25 {
             self.dismiss_selection();
             self.prev_page();
         } else if click_x >= viewport_width * 0.75 {
@@ -1812,12 +1890,27 @@ enum ReaderToolbarAction {
 }
 
 #[derive(Debug, Clone)]
+enum ReaderPanelAction {
+    OpenSettings,
+    CloseSettings,
+    CloseMenu,
+    JumpToChapter(usize),
+}
+
+#[derive(Debug, Clone)]
 enum SelectionToolbarAction {
     Copy(String),
     Highlight,
     Underline,
     WriteNote,
     ToggleBookmark,
+}
+
+#[derive(Debug, Clone)]
+struct TocEntry {
+    chapter_index: usize,
+    title: String,
+    page_label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1834,6 +1927,10 @@ struct ReaderFrameSnapshot {
     show_code_line_numbers: bool,
     bookmarked: bool,
     has_session: bool,
+    menu_visible: bool,
+    settings_visible: bool,
+    current_chapter: usize,
+    toc_entries: Vec<TocEntry>,
     error: Option<String>,
     status: Option<String>,
 }
@@ -1855,6 +1952,10 @@ impl ReaderHud {
             show_code_line_numbers: self.settings.show_code_line_numbers,
             bookmarked: false,
             has_session: false,
+            menu_visible: self.menu_visible,
+            settings_visible: self.settings_visible,
+            current_chapter: 0,
+            toc_entries: Vec::new(),
             error: self.error.clone(),
             status: self.status.clone(),
         };
@@ -1871,6 +1972,30 @@ impl ReaderHud {
         );
         snapshot.status = session.notice.clone().or_else(|| self.status.clone());
         let chapter = session.current_chapter();
+        snapshot.current_chapter = chapter;
+        snapshot.toc_entries = session
+            .book
+            .chapters
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let title = if item.title.trim().is_empty() {
+                    format!("第 {} 章", index + 1)
+                } else {
+                    item.title.clone()
+                };
+                let page_label = if index == chapter {
+                    format!("第 {} 页", session.current_page_index() + 1)
+                } else {
+                    String::new()
+                };
+                TocEntry {
+                    chapter_index: index,
+                    title,
+                    page_label,
+                }
+            })
+            .collect();
         let chapter_pages = session
             .paginator
             .pages_for_chapter(chapter)
@@ -2005,6 +2130,15 @@ impl ReaderHud {
                 if let Some(selection) = snapshot.selection.as_ref() {
                     paint_selection_overlay(&painter, selection);
                 }
+                if snapshot.menu_visible {
+                    // Scrim behind the TOC/settings panel (mirrors Android);
+                    // clicking it closes the menu without turning pages.
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(Pos2::ZERO, viewport_size),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+                    );
+                }
                 if !snapshot.has_session {
                     let message = snapshot
                         .error
@@ -2020,25 +2154,27 @@ impl ReaderHud {
                 }
             });
 
-        // Top reader toolbar.
+        // Top reader toolbar and TOC/settings panel. Both stay hidden by
+        // default and are revealed only after tapping the central 30% band.
         let mut toolbar_actions: Vec<ReaderToolbarAction> = Vec::new();
+        let mut panel_actions: Vec<ReaderPanelAction> = Vec::new();
         let button_fill = Color32::from_rgba_unmultiplied(70, 48, 30, 210);
-        let toolbar_response = egui::Area::new(Id::new("conilibrary_reader_toolbar"))
-            .anchor(Align2::CENTER_TOP, [0.0, 10.0])
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let frame = egui::Frame::window(&ctx.style())
-                    .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 232))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(210, 165, 110, 110),
-                    ))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .corner_radius(10.0);
-                ui.set_max_width((viewport[0] - 24.0).max(320.0));
-                frame.show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if snapshot.has_session {
+        if snapshot.menu_visible && snapshot.has_session {
+            let toolbar_response = egui::Area::new(Id::new("conilibrary_reader_toolbar"))
+                .anchor(Align2::CENTER_TOP, [0.0, 10.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let frame = egui::Frame::window(&ctx.style())
+                        .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 232))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(210, 165, 110, 110),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .corner_radius(10.0);
+                    ui.set_max_width((viewport[0] - 24.0).max(320.0));
+                    frame.show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let title_chars: Vec<char> = snapshot.title.chars().collect();
                             let title_label = if title_chars.len() > 24 {
                                 format!("{}…", title_chars[..24].iter().collect::<String>())
@@ -2074,38 +2210,6 @@ impl ReaderHud {
                                 toolbar_actions.push(ReaderToolbarAction::NextPage);
                             }
                             ui.separator();
-                            ui.label(format!("排版：{}", snapshot.mode_label));
-                            if ui.add(egui::Button::new("A-").fill(button_fill)).clicked() {
-                                toolbar_actions.push(ReaderToolbarAction::FontDown);
-                            }
-                            ui.label(format!("{:.0} 号", snapshot.font_size));
-                            if ui.add(egui::Button::new("A+").fill(button_fill)).clicked() {
-                                toolbar_actions.push(ReaderToolbarAction::FontUp);
-                            }
-                            ui.separator();
-                            let wrap_label = if snapshot.code_block_wrap {
-                                "代码：折行"
-                            } else {
-                                "代码：横向滚动"
-                            };
-                            if ui
-                                .add(egui::Button::new(wrap_label).fill(button_fill))
-                                .clicked()
-                            {
-                                toolbar_actions.push(ReaderToolbarAction::ToggleCodeWrap);
-                            }
-                            let numbers_label = if snapshot.show_code_line_numbers {
-                                "行号：开"
-                            } else {
-                                "行号：关"
-                            };
-                            if ui
-                                .add(egui::Button::new(numbers_label).fill(button_fill))
-                                .clicked()
-                            {
-                                toolbar_actions.push(ReaderToolbarAction::ToggleCodeLineNumbers);
-                            }
-                            ui.separator();
                             let bookmark_label = if snapshot.bookmarked {
                                 "★ 书签 Ctrl+B"
                             } else {
@@ -2117,21 +2221,236 @@ impl ReaderHud {
                             {
                                 toolbar_actions.push(ReaderToolbarAction::ToggleBookmark);
                             }
+                            if ui
+                                .add(egui::Button::new("目录 / 设置").fill(button_fill))
+                                .clicked()
+                            {
+                                panel_actions.push(ReaderPanelAction::OpenSettings);
+                            }
+                            ui.separator();
+                            if ui
+                                .add(egui::Button::new("返回 L2  Esc").fill(button_fill))
+                                .clicked()
+                            {
+                                toolbar_actions.push(ReaderToolbarAction::Exit);
+                            }
+                        });
+                    });
+                });
+            self.ui_regions
+                .push(region_from_egui(toolbar_response.response.rect));
+
+            // TOC panel (index page first, gear/"设置" opens reading settings),
+            // mirroring the Android reader's bottom-sheet menu structure.
+            let panel_response = egui::Area::new(Id::new("conilibrary_reader_toc"))
+                .anchor(Align2::RIGHT_CENTER, [-24.0, 16.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let frame = egui::Frame::window(&ctx.style())
+                        .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 240))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(210, 165, 110, 130),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .corner_radius(12.0);
+                    ui.set_max_width((viewport[0] * 0.34).clamp(300.0, 430.0));
+                    frame.show(ui, |ui| {
+                        let panel_width = ui.available_width();
+                        if !snapshot.settings_visible {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("目录索引")
+                                        .strong()
+                                        .size(18.0)
+                                        .color(Color32::from_rgb(236, 222, 194)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(egui::Button::new("关闭").fill(button_fill))
+                                            .clicked()
+                                        {
+                                            panel_actions.push(ReaderPanelAction::CloseMenu);
+                                        }
+                                        if ui
+                                            .add(egui::Button::new("设置").fill(button_fill))
+                                            .clicked()
+                                        {
+                                            panel_actions.push(ReaderPanelAction::OpenSettings);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .max_height((viewport[1] - 230.0).max(220.0))
+                                .show(ui, |ui| {
+                                    if snapshot.toc_entries.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("暂无目录").color(Color32::from_rgb(
+                                                154, 132, 104,
+                                            )),
+                                        );
+                                    }
+                                    for entry in &snapshot.toc_entries {
+                                        let selected =
+                                            entry.chapter_index == snapshot.current_chapter;
+                                        let fill = if selected {
+                                            Color32::from_rgba_unmultiplied(98, 68, 40, 235)
+                                        } else {
+                                            button_fill
+                                        };
+                                        let title_chars: Vec<char> =
+                                            entry.title.chars().collect();
+                                        let title = if title_chars.len() > 28 {
+                                            format!(
+                                                "{}…",
+                                                title_chars[..28].iter().collect::<String>()
+                                            )
+                                        } else {
+                                            entry.title.clone()
+                                        };
+                                        let text_color = if selected {
+                                            Color32::from_rgb(255, 238, 208)
+                                        } else {
+                                            Color32::from_rgb(226, 210, 184)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            let row_width = ui.available_width();
+                                            let label_width = if entry.page_label.is_empty() {
+                                                0.0
+                                            } else {
+                                                78.0
+                                            };
+                                            let button_width =
+                                                (row_width - label_width).max(120.0);
+                                            if ui
+                                                .add_sized(
+                                                    [button_width, 30.0],
+                                                    egui::Button::new(
+                                                        egui::RichText::new(title)
+                                                            .color(text_color),
+                                                    )
+                                                    .fill(fill),
+                                                )
+                                                .clicked()
+                                            {
+                                                panel_actions.push(
+                                                    ReaderPanelAction::JumpToChapter(
+                                                        entry.chapter_index,
+                                                    ),
+                                                );
+                                            }
+                                            if !entry.page_label.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(&entry.page_label)
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(196, 160, 112)),
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
                         } else {
-                            ui.label("阅读视图");
-                        }
-                        ui.separator();
-                        if ui
-                            .add(egui::Button::new("返回 L2  Esc").fill(button_fill))
-                            .clicked()
-                        {
-                            toolbar_actions.push(ReaderToolbarAction::Exit);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::Button::new("← 目录").fill(button_fill))
+                                    .clicked()
+                                {
+                                    panel_actions.push(ReaderPanelAction::CloseSettings);
+                                }
+                                ui.label(
+                                    egui::RichText::new("阅读设置")
+                                        .strong()
+                                        .size(18.0)
+                                        .color(Color32::from_rgb(236, 222, 194)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(egui::Button::new("完成").fill(button_fill))
+                                            .clicked()
+                                        {
+                                            panel_actions.push(ReaderPanelAction::CloseMenu);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("字号")
+                                        .strong()
+                                        .color(Color32::from_rgb(236, 222, 194)),
+                                );
+                                if ui.add(egui::Button::new("A-").fill(button_fill)).clicked() {
+                                    toolbar_actions.push(ReaderToolbarAction::FontDown);
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("{:.0}", snapshot.font_size))
+                                        .color(Color32::from_rgb(236, 222, 194)),
+                                );
+                                if ui.add(egui::Button::new("A+").fill(button_fill)).clicked() {
+                                    toolbar_actions.push(ReaderToolbarAction::FontUp);
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("排版：{}", snapshot.mode_label))
+                                        .color(Color32::from_rgb(196, 178, 150)),
+                                );
+                            });
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("代码显示")
+                                    .strong()
+                                    .color(Color32::from_rgb(236, 222, 194)),
+                            );
+                            ui.add_space(4.0);
+                            let wrap_label = if snapshot.code_block_wrap {
+                                "代码块：折行"
+                            } else {
+                                "代码块：横向滚动"
+                            };
+                            if ui
+                                .add_sized(
+                                    [panel_width, 32.0],
+                                    egui::Button::new(wrap_label).fill(button_fill),
+                                )
+                                .clicked()
+                            {
+                                toolbar_actions.push(ReaderToolbarAction::ToggleCodeWrap);
+                            }
+                            let numbers_label = if snapshot.show_code_line_numbers {
+                                "显示代码行号：开"
+                            } else {
+                                "显示代码行号：关"
+                            };
+                            if ui
+                                .add_sized(
+                                    [panel_width, 32.0],
+                                    egui::Button::new(numbers_label).fill(button_fill),
+                                )
+                                .clicked()
+                            {
+                                toolbar_actions
+                                    .push(ReaderToolbarAction::ToggleCodeLineNumbers);
+                            }
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "点击中部 30% 区域打开菜单，点击页面边缘翻页；Esc 关闭菜单。",
+                                )
+                                .size(11.0)
+                                .color(Color32::from_rgb(154, 132, 104)),
+                            );
                         }
                     });
                 });
-            });
-        self.ui_regions
-            .push(region_from_egui(toolbar_response.response.rect));
+            self.ui_regions
+                .push(region_from_egui(panel_response.response.rect));
+        }
 
         // Floating selection toolbar anchored above the selected range.
         let mut selection_actions: Vec<SelectionToolbarAction> = Vec::new();
@@ -2259,6 +2578,25 @@ impl ReaderHud {
                     }
                 }
                 ReaderToolbarAction::Exit => self.exit_requested = true,
+            }
+        }
+
+        // Apply TOC/settings panel actions collected this frame.
+        for action in panel_actions {
+            match action {
+                ReaderPanelAction::OpenSettings => {
+                    if self.session.is_some() {
+                        self.menu_visible = true;
+                        self.settings_visible = true;
+                    }
+                }
+                ReaderPanelAction::CloseSettings => self.settings_visible = false,
+                ReaderPanelAction::CloseMenu => {
+                    self.dismiss_reader_menu();
+                }
+                ReaderPanelAction::JumpToChapter(chapter_index) => {
+                    self.jump_to_chapter(chapter_index);
+                }
             }
         }
 
@@ -3692,5 +4030,58 @@ func main() {
             (hud.current_chapter_index(), hud.current_page_index()),
             before
         );
+    }
+
+    #[test]
+    fn center_tap_shows_toolbar_and_toc_while_edges_still_turn_pages() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        let hud = &mut fixture.hud;
+        assert!(!hud.menu_visible());
+        assert!(!hud.settings_visible());
+
+        // Edge clicks keep paging while the menu is hidden.
+        let page_before_edge = (hud.current_chapter_index(), hud.current_page_index());
+        hud.pointer_down(1360.0 * 0.9, 910.0 * 0.5);
+        hud.pointer_up(1360.0 * 0.9, 910.0 * 0.5);
+        assert_ne!(
+            (hud.current_chapter_index(), hud.current_page_index()),
+            page_before_edge
+        );
+
+        // Center tap opens toolbar + TOC panel and does not turn the page.
+        let before = (hud.current_chapter_index(), hud.current_page_index());
+        hud.pointer_down(1360.0 * 0.5, 910.0 * 0.5);
+        hud.pointer_up(1360.0 * 0.5, 910.0 * 0.5);
+        assert!(hud.menu_visible());
+        assert!(!hud.settings_visible());
+        assert_eq!(
+            (hud.current_chapter_index(), hud.current_page_index()),
+            before
+        );
+
+        // Tapping outside the panel closes the scrim without turning pages.
+        hud.pointer_down(1360.0 * 0.9, 910.0 * 0.5);
+        hud.pointer_up(1360.0 * 0.9, 910.0 * 0.5);
+        assert!(!hud.menu_visible());
+        assert_eq!(
+            (hud.current_chapter_index(), hud.current_page_index()),
+            before
+        );
+
+        // Settings page is reached from the TOC panel and closes on "完成".
+        hud.pointer_down(1360.0 * 0.5, 910.0 * 0.5);
+        hud.pointer_up(1360.0 * 0.5, 910.0 * 0.5);
+        hud.open_reader_settings();
+        assert!(hud.menu_visible());
+        assert!(hud.settings_visible());
+        assert!(hud.dismiss_reader_menu());
+        assert!(!hud.menu_visible());
+        assert!(!hud.settings_visible());
+
+        // Jumping from the TOC closes the overlay and lands on the chapter.
+        assert!(hud.jump_to_chapter(2));
+        assert_eq!(hud.current_chapter_index(), Some(2));
+        assert!(!hud.menu_visible());
+        assert!(!hud.settings_visible());
     }
 }

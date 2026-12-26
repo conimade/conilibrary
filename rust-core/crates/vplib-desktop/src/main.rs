@@ -793,6 +793,10 @@ impl DesktopApp {
                             window.request_redraw();
                             return;
                         }
+                        MappedKey::Escape if self.reader.dismiss_reader_menu() => {
+                            window.request_redraw();
+                            return;
+                        }
                         MappedKey::Escape if self.reader.dismiss_selection() => {
                             window.request_redraw();
                             return;
