@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,6 +34,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -346,6 +349,30 @@ private fun DrawScope.drawFillerSpines(fillers: List<FillerSpine>) {
         topLeft = Offset(wPx - sideShadow, 0f),
         size = Size(sideShadow, hPx),
     )
+}
+
+/**
+ * True when [title] is an English/Latin-only title: it contains at least one
+ * Latin letter and no CJK ideographs, kana or Hangul. Such titles are rotated
+ * 90 degrees clockwise on the spine so they read top-to-bottom like real
+ * English-language book spines, while Chinese titles keep stacked glyphs.
+ */
+internal fun isEnglishSpineTitle(title: String): Boolean {
+    var hasLatinLetter = false
+    for (ch in title) {
+        if (ch in 'A'..'Z' || ch in 'a'..'z') {
+            hasLatinLetter = true
+            continue
+        }
+        if (ch in '\u4E00'..'\u9FFF' ||
+            ch in '\u3400'..'\u4DBF' ||
+            ch in '\u3040'..'\u30FF' ||
+            ch in '\uAC00'..'\uD7AF'
+        ) {
+            return false
+        }
+    }
+    return hasLatinLetter
 }
 
 /** Per-book spine color: category hue with deterministic saturation/lightness variation. */
@@ -900,7 +927,9 @@ private fun ShelfSpine(
         book.hasSpineRibbon -> Color(0xFFD64C3E)
         else -> null
     }
+    val englishTitle = isEnglishSpineTitle(book.title)
     val titleChars = book.title.take(12)
+    val englishTitleText = book.title.trim().take(24)
     val progressChars = "$progressPct%"
     val density = LocalDensity.current
 
@@ -971,19 +1000,48 @@ private fun ShelfSpine(
                     .padding(top = 6.dp, bottom = 5.dp, start = 1.dp, end = 1.5.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    for (ch in titleChars) {
+                if (englishTitle) {
+                    // English titles read top-to-bottom along the spine: rotate
+                    // the single line 90 degrees clockwise inside the title slot.
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .clipToBounds()
+                            .testTag("l2_book_title_rotated_${book.id}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(
-                            text = ch.toString(),
+                            text = englishTitleText,
                             color = Color(0xFFF6EBDC),
                             fontSize = 8.sp,
                             lineHeight = 9.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .width(maxHeight)
+                                .rotate(90f),
                         )
                     }
+                } else {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        for (ch in titleChars) {
+                            Text(
+                                text = ch.toString(),
+                                color = Color(0xFFF6EBDC),
+                                fontSize = 8.sp,
+                                lineHeight = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
-                Spacer(Modifier.weight(1f))
+                if (!englishTitle) {
+                    Spacer(Modifier.weight(1f))
+                }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     for (ch in progressChars) {
                         Text(
