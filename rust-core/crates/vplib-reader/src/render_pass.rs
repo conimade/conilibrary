@@ -1187,6 +1187,14 @@ pub fn build_page_plan(
                     color: theme.foreground.with_alpha(90),
                 });
             }
+            LayoutLineKind::TableDivider => {
+                let width = line.width.max(1.0);
+                let y = line_base_y + line.height * 0.5 - 0.5;
+                divider_rects.push(ColoredRect {
+                    rect: Rect::new(line_base_x, y, width, 1.0),
+                    color: theme.foreground.with_alpha(70),
+                });
+            }
         }
     }
 

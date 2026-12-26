@@ -527,3 +527,21 @@
     2. `PaginatorBook::from_epub` 保留该尺寸表，`Paginator` / `AdaptiveSpreadLayout` 排版时把尺寸写入 `LayoutConfig.image_sizes`，不再依赖调用方或渲染层回传尺寸。
     3. HTML `width`/`height` 属性保留为回退；缺失图片或文件头解析失败时回退到当前默认占位高度。
   - **验收标准（DoD）**：单元测试用带真实 PNG/JPEG 文件头的 EPUB 断言 `PageLayout` 中图片矩形保持原始宽高比，且每次排版结果一致、无首帧重排跳页；`cargo check/test --workspace` 通过。
+
+- [x] **T71：表格自适应列宽与按行跨页重复表头**
+  - **前置依赖**：T66
+  - **目标路径**：`rust-core/crates/vplib-reader/src/{sanitizer.rs,layout.rs,render_pass.rs}`
+  - **实现要求**：
+    1. 表格行携带列结构（单元格文本、是否表头、列数），不再只用 4 个空格把整行拼成一个段落；`char_offset` 连续且逐字符可映射。
+    2. 按各列内容长度权重分配列宽，限制单列在版心宽度的 15%~60%，单元格内独立折行，文字不溢出右边界、列与列不重叠。
+    3. 按行分页：一行尽量不拆，超出一页高度时才拆；长表跨页时在新页顶部重绘最近一次表头行（`<thead>` / `<th>` 行），每行底部保留分隔线。
+  - **验收标准（DoD）**：单元测试验证 4 列不同长度内容不越界、30 行表格跨页且后续页顶部有表头行、行内文字 `char_offset` 连续；`cargo check/test --workspace` 通过。
+
+- [x] **T72：跨页代码块/引用块视觉连续性收尾**
+  - **前置依赖**：T65
+  - **目标路径**：`rust-core/crates/vplib-reader/src/{layout.rs,render_pass.rs}`
+  - **实现要求**：
+    1. 现状：布局层已有 `starts_block` / `ends_block`、`rounded_top` / `rounded_bottom` 与首末段 padding 逻辑，渲染层已按 `rounded_top` / `rounded_bottom` 决定圆角；本任务补齐断缝。
+    2. 跨页上半块背景盒底边延伸到页面版心底边，下半块背景盒顶边延伸到版心顶边，避免两段之间出现空白缝隙；仍只在起始段保留顶部圆角、结尾段保留底部圆角，中间段无上下 padding。
+    3. 不改变行坐标、跨页分页点与选区映射。
+  - **验收标准（DoD）**：单元测试断言跨页代码块两段盒矩形分别贴合版心底边与顶边、圆角标志正确；`cargo check/test --workspace` 通过。

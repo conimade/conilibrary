@@ -66,11 +66,15 @@ fn tech_code_epub_keeps_code_style_inline_capsule_and_lists() {
         .filter(|block| matches!(block, SemanticBlock::ListItem { .. }))
         .count();
     assert_eq!(list_items, 4);
-    assert!(blocks
+    let table_rows = blocks
         .iter()
-        .filter(|block| matches!(block, SemanticBlock::Divider { .. }))
-        .count()
-        >= 2);
+        .filter(|block| matches!(block, SemanticBlock::TableRow { .. }))
+        .count();
+    assert_eq!(table_rows, 2, "table must keep one block per row");
+    let all_table_rows = blocks.iter().filter_map(|block| block.table_cells());
+    for cells in all_table_rows {
+        assert_eq!(cells.len(), 2, "two-column table keeps columns");
+    }
 
     let measurer = TextMeasurer::shared();
     let config = LayoutConfig::new(360.0, 640.0, 18.0).with_padding(24.0, 32.0);

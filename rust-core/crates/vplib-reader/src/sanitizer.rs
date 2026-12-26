@@ -173,6 +173,9 @@ pub enum BlockKind {
         ordered: bool,
         index: usize,
     },
+    TableRow {
+        header: bool,
+    },
     Divider,
 }
 
@@ -218,6 +221,14 @@ pub enum SemanticBlock {
         char_offset: u64,
         char_len: u64,
     },
+    /// One table row. Each cell holds its own spans; `char_offset` values run
+    /// continuously across cells (left to right, then next row).
+    TableRow {
+        cells: Vec<Vec<TextSpan>>,
+        header: bool,
+        char_offset: u64,
+        char_len: u64,
+    },
     Divider {
         char_offset: u64,
         char_len: u64,
@@ -233,6 +244,7 @@ impl SemanticBlock {
             | SemanticBlock::CodeBlock { char_offset, .. }
             | SemanticBlock::ListItem { char_offset, .. }
             | SemanticBlock::Image { char_offset, .. }
+            | SemanticBlock::TableRow { char_offset, .. }
             | SemanticBlock::Divider { char_offset, .. } => *char_offset,
         }
     }
@@ -245,7 +257,16 @@ impl SemanticBlock {
             | SemanticBlock::CodeBlock { char_len, .. }
             | SemanticBlock::ListItem { char_len, .. }
             | SemanticBlock::Image { char_len, .. }
+            | SemanticBlock::TableRow { char_len, .. }
             | SemanticBlock::Divider { char_len, .. } => *char_len,
+        }
+    }
+
+    /// Cells of a table row; `None` for other block kinds.
+    pub fn table_cells(&self) -> Option<&[Vec<TextSpan>]> {
+        match self {
+            SemanticBlock::TableRow { cells, .. } => Some(cells),
+            _ => None,
         }
     }
 
@@ -274,6 +295,7 @@ impl SemanticBlock {
                 ordered: *ordered,
                 index: *index,
             }),
+            SemanticBlock::TableRow { header, .. } => Some(BlockKind::TableRow { header: *header }),
             SemanticBlock::Divider { .. } => Some(BlockKind::Divider),
             SemanticBlock::Image { .. } => None,
         }
@@ -635,12 +657,12 @@ impl Sanitizer {
         cs: &ComputedStyle,
         out: &mut Vec<SemanticBlock>,
     ) {
-        let row_style = block_text_style(cs);
-        let mut rows: Vec<usize> = Vec::new();
-        collect_table_rows(arena, node, &mut rows);
-        for row in rows {
-            let mut row_raw: Vec<RawSpan> = Vec::new();
-            let mut first_cell = true;
+        let mut rows: Vec<(usize, bool)> = Vec::new();
+        collect_table_rows(arena, node, false, &mut rows);
+        for (row, in_thead) in rows {
+            let mut raw_cells: Vec<Vec<RawSpan>> = Vec::new();
+            let mut has_cell = false;
+            let mut all_header_cells = true;
             for &child in &arena.nodes[row].children {
                 let NodeData::Element { name, .. } = &arena.nodes[child].data else {
                     continue;
@@ -648,6 +670,10 @@ impl Sanitizer {
                 let cell_tag = local_tag(name);
                 if cell_tag != "td" && cell_tag != "th" {
                     continue;
+                }
+                has_cell = true;
+                if cell_tag != "th" {
+                    all_header_cells = false;
                 }
                 let cell_cs = compute_element_style(arena, rules, child, Some(cs));
                 let mut items = Vec::new();
@@ -667,56 +693,50 @@ impl Sanitizer {
                     }
                 }
                 let mut normalized = normalize_raw_spans(&cell_raw, false, false);
-                if normalized.is_empty() {
-                    continue;
-                }
                 if cell_tag == "th" {
                     for span in &mut normalized {
                         span.style.bold = true;
                     }
                 }
-                if !first_cell {
-                    row_raw.push(RawSpan {
-                        text: "    ".to_string(),
-                        style: row_style,
-                    });
-                }
-                row_raw.extend(normalized);
-                first_cell = false;
+                raw_cells.push(normalized);
             }
-            if row_raw.is_empty() {
+            if !has_cell {
                 continue;
             }
-            self.push_raw_paragraph(row_raw, out);
-            out.push(self.make_divider());
-        }
-    }
-
-    /// Emits an already-normalized raw span list as a paragraph, keeping
-    /// literal separator spaces intact.
-    fn push_raw_paragraph(&mut self, raw: Vec<RawSpan>, out: &mut Vec<SemanticBlock>) {
-        if raw.is_empty() {
-            return;
-        }
-        let start = self.next_char_offset;
-        let mut cursor = start;
-        let mut spans = Vec::with_capacity(raw.len());
-        for span in raw {
-            let len = span.text.chars().count() as u64;
-            spans.push(TextSpan {
-                text: span.text,
-                style: span.style,
-                char_offset: cursor,
+            let header = in_thead || (all_header_cells && raw_cells.iter().any(|cell| !cell.is_empty()));
+            let total_chars: usize = raw_cells
+                .iter()
+                .flat_map(|cell| cell.iter())
+                .map(|span| span.text.chars().count())
+                .sum();
+            if total_chars == 0 {
+                continue;
+            }
+            let start = self.next_char_offset;
+            let mut cursor = start;
+            let mut cells = Vec::with_capacity(raw_cells.len());
+            for cell in raw_cells {
+                let mut spans = Vec::with_capacity(cell.len());
+                for raw in cell {
+                    let len = raw.text.chars().count() as u64;
+                    spans.push(TextSpan {
+                        text: raw.text,
+                        style: raw.style,
+                        char_offset: cursor,
+                    });
+                    cursor += len;
+                }
+                cells.push(spans);
+            }
+            let char_len = cursor - start;
+            self.next_char_offset = cursor + 1;
+            out.push(SemanticBlock::TableRow {
+                cells,
+                header,
+                char_offset: start,
+                char_len,
             });
-            cursor += len;
         }
-        let char_len = cursor - start;
-        self.next_char_offset = cursor + 1;
-        out.push(SemanticBlock::Paragraph {
-            spans,
-            char_offset: start,
-            char_len,
-        });
     }
 
     fn collect_code_block(
@@ -1254,14 +1274,19 @@ fn image_dimension_attr(arena: &DomArena, node: usize, attr: &str) -> Option<u32
     digits.parse::<u32>().ok().filter(|value| *value > 0)
 }
 
-fn collect_table_rows(arena: &DomArena, node: usize, out: &mut Vec<usize>) {
+fn collect_table_rows(
+    arena: &DomArena,
+    node: usize,
+    in_thead: bool,
+    out: &mut Vec<(usize, bool)>,
+) {
     for &child in &arena.nodes[node].children {
         if let NodeData::Element { name, .. } = &arena.nodes[child].data {
             let tag = local_tag(name);
             if tag == "tr" {
-                out.push(child);
+                out.push((child, in_thead));
             } else if tag != "table" {
-                collect_table_rows(arena, child, out);
+                collect_table_rows(arena, child, in_thead || tag == "thead", out);
             }
         }
     }
@@ -2254,32 +2279,51 @@ func main() {
     }
 
     #[test]
-    fn tables_emit_spaced_rows_and_dividers() {
+    fn tables_emit_structured_rows_with_header_flag() {
         let xhtml = r#"<html><body><table>
-<tr><th>名称</th><th>说明</th></tr>
-<tr><td>--port</td><td>端口</td></tr>
+<thead><tr><th>名称</th><th>说明</th></tr></thead>
+<tbody><tr><td>--port</td><td>端口</td></tr></tbody>
 </table></body></html>"#;
         let blocks = sanitize_xhtml(xhtml);
-        let paragraphs: Vec<&Vec<TextSpan>> = blocks
+        let rows: Vec<&SemanticBlock> = blocks
             .iter()
-            .filter_map(|block| match block {
-                SemanticBlock::Paragraph { spans, .. } => Some(spans),
-                _ => None,
-            })
+            .filter(|block| matches!(block, SemanticBlock::TableRow { .. }))
             .collect();
-        assert_eq!(paragraphs.len(), 2, "one paragraph per table row");
-        let first_text: String = paragraphs[0].iter().map(|span| span.text.as_str()).collect();
-        let second_text: String = paragraphs[1].iter().map(|span| span.text.as_str()).collect();
-        assert!(first_text.contains("名称    说明"), "row text: {first_text:?}");
-        assert!(second_text.contains("--port    端口"), "row text: {second_text:?}");
-        assert!(paragraphs[0]
+        assert_eq!(rows.len(), 2, "one block per table row");
+        let (header_cells, header) = match rows[0] {
+            SemanticBlock::TableRow { cells, header, .. } => (cells, *header),
+            _ => unreachable!(),
+        };
+        assert!(header);
+        assert_eq!(header_cells.len(), 2);
+        assert_eq!(header_cells[0][0].text, "名称");
+        assert!(header_cells[0][0].style.bold);
+        let (body_cells, body_header) = match rows[1] {
+            SemanticBlock::TableRow { cells, header, .. } => (cells, *header),
+            _ => unreachable!(),
+        };
+        assert!(!body_header);
+        assert_eq!(body_cells.len(), 2);
+        assert_eq!(body_cells[0][0].text, "--port");
+        assert_eq!(body_cells[1][0].text, "端口");
+
+        // char_offsets run continuously across cells and rows.
+        let first_end = header_cells
             .iter()
-            .find(|span| span.text.contains("名称"))
-            .is_some_and(|span| span.style.bold));
-        let dividers = blocks
-            .iter()
-            .filter(|block| matches!(block, SemanticBlock::Divider { .. }))
-            .count();
-        assert!(dividers >= 2, "each row gets a separator line");
+            .flat_map(|cell| cell.iter())
+            .map(|span| span.char_offset + span.text.chars().count() as u64)
+            .max()
+            .unwrap();
+        assert_eq!(body_cells[0][0].char_offset, first_end + 1);
+        assert_eq!(
+            body_cells[1][0].char_offset,
+            body_cells[0][0].char_offset + body_cells[0][0].text.chars().count() as u64
+        );
+        // Rows are no longer flattened into paragraph text.
+        assert!(blocks.iter().all(|block| !matches!(
+            block,
+            SemanticBlock::Paragraph { spans, .. }
+                if spans.iter().any(|span| span.text.contains("名称"))
+        )));
     }
 }
