@@ -1561,6 +1561,57 @@ mod tests {
     }
 
     #[test]
+    fn book_detail_window_stays_compact_instead_of_filling_the_screen() {
+        let catalog = LibraryCatalog::from_records(
+            vec![test_book(
+                501,
+                "股票魔法师",
+                "作者",
+                2,
+                "B",
+                "#2563EB",
+                "UNREAD",
+                10,
+            )],
+            vec![],
+        );
+        let book = catalog.book(501).unwrap();
+        let ctx = egui::Context::default();
+        let mut state = BookDetailState::default();
+        let mut actions = Vec::new();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1360.0, 910.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let window_id = egui::Id::new("conilibrary_book_detail");
+        let mut rect = egui::Rect::NOTHING;
+        for _ in 0..4 {
+            actions.clear();
+            let _ = ctx.run(input(), |ctx| {
+                book_detail::draw(ctx, &mut state, Some(book), true, &mut actions);
+            });
+            rect = ctx
+                .memory(|memory| memory.area_rect(window_id))
+                .expect("detail window must be laid out");
+        }
+        assert!(
+            rect.height() < 620.0,
+            "detail window grew to {} px tall (rect {rect:?})",
+            rect.height()
+        );
+        assert!(
+            (rect.width() - 450.0).abs() < 90.0,
+            "detail window width {} px (rect {rect:?})",
+            rect.width()
+        );
+        assert!(rect.center().y < 560.0, "detail window drifted to {rect:?}");
+        assert!(actions.is_empty());
+    }
+
+    #[test]
     fn unknown_reclassification_is_rejected_without_touching_database() {
         let (_dir, mut database) = open_temp_db();
         let book = test_book(88, "保持原位", "甲", 1, "A", "#D97706", "UNREAD", 20);

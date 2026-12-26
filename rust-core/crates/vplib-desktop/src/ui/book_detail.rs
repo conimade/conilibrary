@@ -101,10 +101,12 @@ pub fn draw(
         .default_width(450.0)
         .show(ctx, |ui| {
             ui.set_width(450.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("关闭  Esc").clicked() {
-                    actions.push(WorkspaceAction::CloseBookDetail);
-                }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("关闭  Esc").clicked() {
+                        actions.push(WorkspaceAction::CloseBookDetail);
+                    }
+                });
             });
             let (stripe_rect, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
