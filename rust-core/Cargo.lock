@@ -5150,6 +5150,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "vplib-reader",
+ "vplib-renderer",
  "vplib-scene",
  "vplib-sync",
  "wgpu",

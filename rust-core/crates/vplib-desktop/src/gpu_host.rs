@@ -20,6 +20,7 @@ pub const BACKEND_PRIORITY: [wgpu::Backends; 3] = [
 ];
 
 /// Warm wood background shown behind the 3D library and egui toolbar.
+#[allow(dead_code)]
 pub const WARM_WOOD_BACKGROUND: [f32; 4] = [0.24, 0.145, 0.08, 1.0];
 
 #[derive(Debug, Error)]

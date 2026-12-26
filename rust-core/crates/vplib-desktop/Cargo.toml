@@ -22,6 +22,7 @@ windows.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+vplib-renderer.workspace = true
 vplib-scene.workspace = true
 vplib-sync.workspace = true
 vplib-reader.workspace = true

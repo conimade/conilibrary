@@ -16,6 +16,7 @@ mod importer;
 mod input_mapper;
 #[allow(dead_code)]
 mod platform;
+mod scene_pass;
 mod sync;
 mod ui;
 mod ui_overlay;
@@ -721,9 +722,21 @@ impl DesktopApp {
         let scale = window.scale_factor().max(f64::EPSILON) as f64;
         let logical = [(x / scale) as f32, (y / scale) as f32];
         self.cursor_logical = Some(logical);
+        // L2 spine picking works in shelf-bay frame pixels; convert the
+        // window position through the same fit transform used by the painter.
+        let (input_x, input_y) = if self.controller.scene.state() == SceneState::ShelfViewL2 {
+            ui::l2_shelf::viewport_to_frame(
+                logical[0],
+                logical[1],
+                self.logical_viewport[0],
+                self.logical_viewport[1],
+            )
+        } else {
+            (x as f32, y as f32)
+        };
         self.input.on_cursor_moved(
-            x as f32,
-            y as f32,
+            input_x,
+            input_y,
             &self.controller.scene,
             &self.controller.deck,
         );
@@ -837,7 +850,16 @@ impl ApplicationHandler<()> for DesktopApp {
                             gpu.backend(),
                             gpu.adapter_name()
                         );
-                        let ui = UiOverlay::new(gpu.device(), &window, gpu.surface_format());
+                        let config = gpu.config();
+                        let ui = UiOverlay::new(
+                            gpu.device(),
+                            gpu.queue(),
+                            &window,
+                            gpu.surface_format(),
+                            &self.controller.topology,
+                            config.width,
+                            config.height,
+                        );
                         self.gpu = Some(gpu);
                         self.ui = Some(ui);
                         self.overlay_state.fullscreen = self.state.fullscreen;

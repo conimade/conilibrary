@@ -14,6 +14,7 @@
 
 pub mod book_detail;
 pub mod category_panel;
+pub mod l2_shelf;
 pub mod reader_hud;
 pub mod service_desk;
 pub mod sync_dialog;

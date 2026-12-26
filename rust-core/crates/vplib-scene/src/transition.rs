@@ -494,7 +494,10 @@ impl SceneTransition {
         shelf_id: u64,
         viewport_aspect: f32,
     ) -> Result<(), TransitionError> {
-        if !matches!(self.state, SceneState::OverviewL1 | SceneState::ShelfViewL2) {
+        if !matches!(
+            self.state,
+            SceneState::OverviewL1 | SceneState::ShelfViewL2 | SceneState::FlyingToShelf
+        ) {
             return Err(TransitionError::InvalidState {
                 state: self.state,
                 action: "fly to shelf",

@@ -12,12 +12,14 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 use crate::db::Database;
-use crate::gpu_host::{GpuHost, WARM_WOOD_BACKGROUND};
+use crate::gpu_host::GpuHost;
+use crate::scene_pass::ScenePass;
 use crate::ui::{
     BookDetailState, CategoryPanelState, ReaderHud, ServiceDeskState, SyncDialogAction,
     SyncDialogState, WorkspaceAction, WorkspaceController,
 };
-use vplib_scene::SceneState;
+use vplib_renderer::RenderMode;
+use vplib_scene::{HitTarget, LibraryTopology, SceneState};
 
 /// Actions emitted by the overlay or global shortcut router.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,10 +151,20 @@ pub struct UiOverlay {
     context: Context,
     winit_state: egui_winit::State,
     renderer: egui_wgpu::Renderer,
+    scene: ScenePass,
 }
 
 impl UiOverlay {
-    pub fn new(device: &wgpu::Device, window: &Window, surface_format: wgpu::TextureFormat) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        window: &Window,
+        surface_format: wgpu::TextureFormat,
+        topology: &LibraryTopology,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let context = Context::default();
         context.set_visuals(egui::Visuals::dark());
         install_system_cjk_font(&context);
@@ -165,10 +177,19 @@ impl UiOverlay {
             None,
         );
         let renderer = egui_wgpu::Renderer::new(device, surface_format, None, 1, true);
+        let scene = ScenePass::new(
+            device,
+            queue,
+            surface_format,
+            topology,
+            width,
+            height,
+        );
         Self {
             context,
             winit_state,
             renderer,
+            scene,
         }
     }
 
@@ -214,6 +235,37 @@ impl UiOverlay {
             pixels_per_point,
         };
 
+        let scene_state = controller.scene.state();
+        let mode = if scene_state == SceneState::ReadingL3 {
+            RenderMode::ReaderL3
+        } else {
+            RenderMode::Library3D
+        };
+        // The L1 3D overview is only shown in L1 and during the fly-to-shelf
+        // camera flight; L2 and the pulled-book/reader states use the frontal
+        // 2D bookshelf screen drawn by egui.
+        let draw_l1 = matches!(
+            scene_state,
+            SceneState::OverviewL1 | SceneState::FlyingToShelf
+        );
+        let config = gpu.config();
+        self.scene.resize(gpu.device(), config.width, config.height);
+        let aspect = config.width as f32 / config.height.max(1) as f32;
+        if draw_l1 {
+            let highlight = controller
+                .highlighted_category_id
+                .and_then(|category_id| u32::try_from(category_id).ok())
+                .and_then(|category_id| controller.topology.shelf_for_category(category_id))
+                .map(|group| HitTarget::Shelf(group.id))
+                .or_else(|| controller.scene.shelf_id().map(HitTarget::Shelf));
+            self.scene.prepare(
+                gpu.queue(),
+                &controller.topology,
+                controller.scene.camera_pose().view_projection(aspect),
+                highlight,
+            );
+        }
+
         let output_frame = gpu
             .surface()
             .get_current_texture()
@@ -240,18 +292,41 @@ impl UiOverlay {
         );
 
         {
-            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("conilibrary-desktop-surface-pass"),
+            let clear_color = mode.clear_color(config.format.is_srgb());
+            let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("conilibrary-desktop-scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: WARM_WOOD_BACKGROUND[0] as f64,
-                            g: WARM_WOOD_BACKGROUND[1] as f64,
-                            b: WARM_WOOD_BACKGROUND[2] as f64,
-                            a: WARM_WOOD_BACKGROUND[3] as f64,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.scene.depth_view(),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if draw_l1 {
+                self.scene.render(&mut scene_pass);
+            }
+        }
+
+        {
+            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("conilibrary-desktop-overlay-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -304,6 +379,13 @@ fn draw_overlay_static(
         reader.draw(ctx, database, device_id);
         return;
     }
+    if matches!(
+        controller.scene.state(),
+        SceneState::ShelfViewL2 | SceneState::BookPulledOut | SceneState::OpeningBook
+    ) {
+        crate::ui::l2_shelf::draw(ctx, controller);
+    }
+
     let frame = Frame::window(&ctx.style())
         .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 224))
         .stroke(Stroke::new(
