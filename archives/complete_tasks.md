@@ -687,3 +687,6 @@
   - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`
   - **完成方式**：`finish_page` 中将跨页/普通背景框的 `box_top` 与 `box_bottom` 统一钳制在 `[0.0, content_height]` 内容框边界内（先钳制 `max_box_y = content_height.max(0.0)`，再保证 `box_top <= box_bottom`），前半截底部停在内容框下沿、后半截顶部从内容框上沿开始；内容框已由 `padding_top` / `padding_bottom` 安全区内缩，背景框不再向负方向或超出 `content_height` 溢出，页眉/页脚隔离带保持干净。新增 `split_block_boxes_stay_inside_content_box_and_clear_header_footer_insets` 单元测试覆盖非对称四向边距下的跨页代码块背景框。
   - **验收标准**：`cargo clippy --workspace --all-targets` 执行成功（无新增告警）；`cargo test --workspace` 全部测试 100% 通过。
+
+- [x] ./build.cmd 构建完成后，打开目标文件夹，应打开所有的目标文件夹
+  - **修复**：	ools/build_gui.ps1 的 Open-TargetFolders 改为对每个目标文件夹以 xplorer.exe /n, 强制在新窗口打开，并规范化路径与去重，确保 Windows（release + dist）与 Android（apk + jniLibs）的所有目标文件夹都会被打开。

@@ -387,10 +387,12 @@ function Show-ProgressFailure {
 function Open-TargetFolders {
     param([string[]]$Folders)
     $opened = 0
-    foreach ($folder in @($Folders | Select-Object -Unique)) {
-        if ([string]::IsNullOrWhiteSpace($folder)) { continue }
-        if (-not (Test-Path -LiteralPath $folder)) { continue }
-        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $folder + '"')
+    foreach ($folder in @($Folders | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
+        $full = [System.IO.Path]::GetFullPath($folder)
+        # 每个目标文件夹都用 /n 强制在新 Explorer 窗口中打开，避免连续调用
+        # explorer.exe 时被合并/激活到已有窗口而只看到其中一个目录。
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('/n,"' + $full + '"')
         $opened++
     }
     return $opened
