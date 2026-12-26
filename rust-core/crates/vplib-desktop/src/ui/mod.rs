@@ -82,6 +82,7 @@ pub enum WorkspaceAction {
     ReclassifyBook { book_id: i64, category_id: i32 },
     TogglePinnedBook { book_id: i64 },
     ReshelveSelectedBook,
+    CloseBookDetail,
 }
 
 /// One persisted annotation attached to a catalog book (used for search).
@@ -925,7 +926,9 @@ impl WorkspaceController {
                 )?;
                 Ok(())
             }
-            WorkspaceAction::ReshelveSelectedBook => self.reshelve_selected(overlay),
+            WorkspaceAction::ReshelveSelectedBook | WorkspaceAction::CloseBookDetail => {
+                self.reshelve_selected(overlay)
+            }
         }
     }
 
@@ -1449,6 +1452,46 @@ mod tests {
             .pinned_books()
             .iter()
             .all(|book| book.book_id != 501));
+    }
+
+    #[test]
+    fn close_book_detail_action_reshelves_pulled_book_and_dismisses_card() {
+        let (_dir, mut database) = open_temp_db();
+        let book = test_book(66, "关闭详情测试", "甲", 1, "A", "#D97706", "UNREAD", 50);
+        database.upsert_book(&book, "desktop-test", 50).unwrap();
+        let catalog = LibraryCatalog::from_database(&database).unwrap();
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::SelectSearchHit { book_id: 66 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        controller.advance(FLY_TO_SHELF_DURATION);
+        let (x, y) = controller.spine_center_px(66).unwrap();
+        let pick = controller.deck.select_current_at(x, y).unwrap();
+        controller.scene.pull_book(pick.book_id).unwrap();
+        controller.advance(BOOK_PULL_DURATION);
+        assert_eq!(controller.detail_book_id(), Some(66));
+
+        overlay.book_detail.open_reclassify();
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::CloseBookDetail,
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        assert_eq!(controller.scene.direction(), TransitionDirection::Reverse);
+        assert_eq!(controller.detail_book_id(), None);
+        assert!(!overlay.book_detail.reclassify_open);
+        controller.advance(BOOK_PULL_DURATION);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
     }
 
     #[test]

@@ -76,6 +76,22 @@ pub fn draw(
     let hash_preview = preview(book.content_hash.trim(), 18);
     let status_label = book.status_label();
 
+    // Clicking anywhere on the bookshelf outside the card closes the detail
+    // window and returns the book to its shelf. The Background-order area sits
+    // under the card and every other overlay, so clicks on the card, the top
+    // bar or the side panels are handled by those widgets instead.
+    let screen = ctx.screen_rect();
+    let backdrop = egui::Area::new(Id::new("conilibrary_book_detail_backdrop"))
+        .order(egui::Order::Background)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.allocate_response(screen.size(), egui::Sense::click())
+        });
+    if backdrop.inner.clicked() {
+        actions.push(WorkspaceAction::CloseBookDetail);
+    }
+
     egui::Window::new("图书详情")
         .id(Id::new("conilibrary_book_detail"))
         .collapsible(false)
@@ -85,6 +101,11 @@ pub fn draw(
         .default_width(450.0)
         .show(ctx, |ui| {
             ui.set_width(450.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("关闭  Esc").clicked() {
+                    actions.push(WorkspaceAction::CloseBookDetail);
+                }
+            });
             let (stripe_rect, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
             ui.painter().rect_filled(stripe_rect, 2.0, color);
