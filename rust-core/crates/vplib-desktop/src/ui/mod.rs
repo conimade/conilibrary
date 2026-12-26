@@ -26,8 +26,9 @@ use thiserror::Error;
 
 use vplib_scene::{
     category_spec, L1Camera, L2ShelfDeck, L2ShelfError, LibraryTopology, SceneState, SceneTransition,
-    ShelfLayoutConfig, SpineBook, TransitionDirection, TransitionError, Zone, L2_SHELF_HEIGHT_MM,
-    L2_SHELF_TIERS, SPINE_MAX_WIDTH_MM, SPINE_MIN_WIDTH_MM,
+    ShelfBayGeometry, ShelfBayLayout, ShelfLayoutConfig, SpineBook, TransitionDirection,
+    TransitionError, Zone, L2_SHELF_COLUMNS, L2_SHELF_HEIGHT_MM, L2_SHELF_TIERS,
+    SPINE_MAX_WIDTH_MM, SPINE_MIN_WIDTH_MM,
 };
 
 use crate::db::{BookEntity, Database, DbError, NoteEntity};
@@ -369,6 +370,89 @@ impl LibraryCatalog {
     }
 }
 
+/// Largest shelf column count whose cells can still hold the widest possible
+/// spine (55 mm). More columns narrow the cells below the spine width and make
+/// `ShelfBayLayout` reject every book that lands alone in a cell.
+fn max_shelf_columns() -> usize {
+    let mut max_columns = L2_SHELF_COLUMNS;
+    for columns in L2_SHELF_COLUMNS..=32 {
+        let config = ShelfLayoutConfig {
+            columns,
+            tiers: L2_SHELF_TIERS,
+            ..ShelfLayoutConfig::default()
+        };
+        match ShelfBayGeometry::from_config(&config) {
+            Ok(geometry) if geometry.cell_width_px + 1.0e-4 >= SPINE_MAX_WIDTH_MM => {
+                max_columns = columns;
+            }
+            _ => break,
+        }
+    }
+    max_columns
+}
+
+/// Collects one category's books as display spines in shelf order.
+fn shelf_spines(catalog: &LibraryCatalog, category_id: u32) -> Vec<SpineBook> {
+    let mut books: Vec<&LibraryBook> = catalog
+        .books()
+        .iter()
+        .filter(|book| book.category_id as u32 == category_id)
+        .collect();
+    books.sort_by(|a, b| {
+        a.imported_at
+            .cmp(&b.imported_at)
+            .then_with(|| a.book_id.cmp(&b.book_id))
+    });
+    let mut spines = Vec::with_capacity(books.len());
+    for book in books {
+        let Ok(book_id) = u64::try_from(book.book_id) else {
+            continue;
+        };
+        if book_id == 0 {
+            continue;
+        }
+        let width = (book.spine_width_mm as f32).clamp(SPINE_MIN_WIDTH_MM, SPINE_MAX_WIDTH_MM);
+        let height = (book.spine_height_mm as f32).clamp(80.0, L2_SHELF_HEIGHT_MM);
+        spines.push(SpineBook::new(book_id, width, height));
+    }
+    spines
+}
+
+/// Picks the shelf grid that keeps the most columns (closest to the one-book-
+/// per-slot spread) while still packing every category's books without
+/// overflow. Falls back to the canonical 5-column grid, which has the widest
+/// cells and the largest total capacity.
+fn choose_shelf_config(topology: &LibraryTopology, catalog: &LibraryCatalog) -> ShelfLayoutConfig {
+    let shelves: Vec<(u64, Vec<SpineBook>)> = topology
+        .shelf_groups
+        .iter()
+        .map(|group| (group.id, shelf_spines(catalog, group.category_id)))
+        .collect();
+    let max_books = shelves
+        .iter()
+        .map(|(_, spines)| spines.len())
+        .max()
+        .unwrap_or(0);
+    let desired = max_books
+        .div_ceil(L2_SHELF_TIERS)
+        .clamp(L2_SHELF_COLUMNS, max_shelf_columns());
+    let config_for = |columns: usize| ShelfLayoutConfig {
+        columns,
+        tiers: L2_SHELF_TIERS,
+        ..ShelfLayoutConfig::default()
+    };
+    for columns in (L2_SHELF_COLUMNS..=desired).rev() {
+        let config = config_for(columns);
+        if shelves
+            .iter()
+            .all(|(shelf_id, spines)| ShelfBayLayout::new(*shelf_id, spines, config).is_ok())
+        {
+            return config;
+        }
+    }
+    config_for(L2_SHELF_COLUMNS)
+}
+
 /// Errors returned by desktop workspace navigation and classification.
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
@@ -423,25 +507,7 @@ impl WorkspaceController {
         camera.fit_overview(&topology.bounds, viewport_width / viewport_height);
         let scene = SceneTransition::from_l1_camera(&camera);
 
-        let max_books = vplib_scene::CATEGORIES
-            .iter()
-            .map(|spec| {
-                catalog
-                    .books()
-                    .iter()
-                    .filter(|book| book.category_id as u32 == spec.id)
-                    .count()
-            })
-            .max()
-            .unwrap_or(0);
-        let columns = max_books
-            .div_ceil(L2_SHELF_TIERS)
-            .clamp(vplib_scene::L2_SHELF_COLUMNS, 32);
-        let config = ShelfLayoutConfig {
-            columns,
-            tiers: L2_SHELF_TIERS,
-            ..ShelfLayoutConfig::default()
-        };
+        let config = choose_shelf_config(&topology, &catalog);
         let deck = L2ShelfDeck::new(&topology, config)?;
         let mut controller = Self {
             topology,
@@ -475,6 +541,13 @@ impl WorkspaceController {
 
     /// Rebuilds every category-zone shelf layout from the current catalog.
     pub fn reload_deck(&mut self) -> Result<(), WorkspaceError> {
+        let config = choose_shelf_config(&self.topology, &self.catalog);
+        if config != self.deck.config() {
+            let current_shelf = self.deck.current_shelf_id();
+            let mut deck = L2ShelfDeck::new(&self.topology, config)?;
+            let _ = deck.set_current_shelf(current_shelf);
+            self.deck = deck;
+        }
         let groups: Vec<(u64, u32)> = self
             .topology
             .shelf_groups
@@ -489,34 +562,27 @@ impl WorkspaceController {
 
     /// Rebuilds a single category shelf from the current catalog, leaving all
     /// other shelves untouched (used after incremental sync / import updates).
+    /// Spines that no longer fit in the bay stay in the catalog and are still
+    /// reachable from search and pinned shelves instead of failing the reload.
     fn reload_shelf(&mut self, shelf_id: u64, category_id: u32) -> Result<(), WorkspaceError> {
-        let config = self.deck.config();
-        let capacity = config.columns * config.tiers;
-        let mut books: Vec<&LibraryBook> = self
-            .catalog
-            .books()
-            .iter()
-            .filter(|book| book.category_id as u32 == category_id)
-            .collect();
-        books.sort_by(|a, b| {
-            a.imported_at
-                .cmp(&b.imported_at)
-                .then_with(|| a.book_id.cmp(&b.book_id))
-        });
-        let mut spines = Vec::with_capacity(books.len().min(capacity));
-        for book in books.into_iter().take(capacity) {
-            let Ok(book_id) = u64::try_from(book.book_id) else {
-                continue;
-            };
-            if book_id == 0 {
-                continue;
-            }
-            let width =
-                (book.spine_width_mm as f32).clamp(SPINE_MIN_WIDTH_MM, SPINE_MAX_WIDTH_MM);
-            let height = (book.spine_height_mm as f32).clamp(80.0, L2_SHELF_HEIGHT_MM);
-            spines.push(SpineBook::new(book_id, width, height));
+        let spines = shelf_spines(&self.catalog, category_id);
+        match self.deck.load_books(shelf_id, &spines) {
+            Ok(()) => return Ok(()),
+            Err(L2ShelfError::ShelfOverflow { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
-        self.deck.load_books(shelf_id, &spines)?;
+        // Overflow: binary-search the longest prefix of spines that fits.
+        let mut lo = 0_usize;
+        let mut hi = spines.len();
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.deck.load_books(shelf_id, &spines[..mid]) {
+                Ok(()) => lo = mid,
+                Err(L2ShelfError::ShelfOverflow { .. }) => hi = mid,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.deck.load_books(shelf_id, &spines[..lo])?;
         Ok(())
     }
 
@@ -1578,5 +1644,57 @@ mod tests {
 
         controller.reload_deck().unwrap();
         assert!(controller.shelf_contains_book(shelf_a, 303));
+    }
+
+    #[test]
+    fn startup_layout_fits_hundreds_of_books_in_one_category() {
+        let widths = [21, 54, 30, 47, 18, 55, 25, 38];
+        let books: Vec<BookEntity> = (0..386)
+            .map(|index| {
+                let mut book = test_book(
+                    1000 + index,
+                    &format!("书 {index}"),
+                    "作者",
+                    1,
+                    "A",
+                    "#D97706",
+                    "UNREAD",
+                    index,
+                );
+                book.spine_width_mm = widths[index as usize % widths.len()];
+                book
+            })
+            .collect();
+        let catalog = LibraryCatalog::from_records(books, Vec::new());
+        let controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let shelf = controller.topology.shelf_for_category(1).unwrap().id;
+        let layout = controller.deck.shelf_layout(shelf).unwrap();
+        assert_eq!(layout.total_books(), 386);
+        assert!(layout.geometry.cell_width_px >= SPINE_MAX_WIDTH_MM);
+        assert!(layout.geometry.columns < 32);
+
+        // Oversized categories degrade to the spines that physically fit
+        // instead of failing workspace startup.
+        let crowded: Vec<BookEntity> = (0..600)
+            .map(|index| {
+                let mut book = test_book(
+                    5000 + index,
+                    &format!("挤满 {index}"),
+                    "作者",
+                    1,
+                    "A",
+                    "#D97706",
+                    "UNREAD",
+                    index,
+                );
+                book.spine_width_mm = 55;
+                book
+            })
+            .collect();
+        let catalog = LibraryCatalog::from_records(crowded, Vec::new());
+        let controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let layout = controller.deck.shelf_layout(shelf).unwrap();
+        assert!(layout.total_books() > 0);
+        assert!(layout.total_books() < 600);
     }
 }
