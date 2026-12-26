@@ -308,6 +308,7 @@ fun ReaderContentScreen(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
+            .clipToBounds()
             .background(READER_PARCHMENT)
             .testTag("reader_content_page")
             .pointerInput(safeIndex, pages.size, showMenu, placements) {
@@ -507,7 +508,6 @@ fun ReaderContentScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .clipToBounds()
                     .onGloballyPositioned { coordinates ->
                         pageAreaOriginInRoot = coordinates.positionInRoot()
                         pageAreaSize = coordinates.size
@@ -710,16 +710,20 @@ fun ReaderContentScreen(
             val chapterPosition = chapterPageIndices.indexOf(safeIndex)
             val chapterPageNumber = if (chapterPosition >= 0) chapterPosition + 1 else 1
             val chapterPageTotal = chapterPageIndices.size.coerceAtLeast(1)
+            val zoomed = zoom > MIN_READER_ZOOM + READER_ZOOM_EPSILON
+            // Keep the footer row in the layout (so the page canvas keeps its
+            // paginated size) but hide it while zoomed, letting the magnified
+            // page use the full screen width and bottom area.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .alpha(if (page != null) 1f else 0f),
+                    .alpha(if (page != null && !zoomed) 1f else 0f),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ReaderFooterAction(
                     label = "上一页",
-                    enabled = page != null && safeIndex > 0,
+                    enabled = !zoomed && page != null && safeIndex > 0,
                     onClick = { changePage(-1) },
                     modifier = Modifier.testTag("reader_prev_page"),
                 )
@@ -733,7 +737,7 @@ fun ReaderContentScreen(
                 )
                 ReaderFooterAction(
                     label = "下一页",
-                    enabled = page != null && safeIndex < pages.size - 1,
+                    enabled = !zoomed && page != null && safeIndex < pages.size - 1,
                     onClick = { changePage(1) },
                     modifier = Modifier.testTag("reader_next_page"),
                 )
