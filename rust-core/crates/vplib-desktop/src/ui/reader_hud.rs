@@ -2250,9 +2250,12 @@ impl ReaderHud {
                         .inner_margin(egui::Margin::symmetric(14, 12))
                         .corner_radius(12.0);
                     ui.set_max_width((viewport[0] * 0.34).clamp(300.0, 430.0));
+                    let panel_height = (viewport[1] * 0.62).max(240.0);
                     frame.show(ui, |ui| {
                         let panel_width = ui.available_width();
                         if !snapshot.settings_visible {
+                            ui.set_min_height(panel_height);
+                            ui.set_max_height(panel_height);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("目录索引")
@@ -2280,7 +2283,7 @@ impl ReaderHud {
                             });
                             ui.separator();
                             egui::ScrollArea::vertical()
-                                .max_height((viewport[1] - 230.0).max(220.0))
+                                .max_height((panel_height - 64.0).max(160.0))
                                 .show(ui, |ui| {
                                     if snapshot.toc_entries.is_empty() {
                                         ui.label(
@@ -2321,17 +2324,26 @@ impl ReaderHud {
                                             };
                                             let button_width =
                                                 (row_width - label_width).max(120.0);
-                                            if ui
-                                                .add_sized(
-                                                    [button_width, 30.0],
-                                                    egui::Button::new(
-                                                        egui::RichText::new(title)
-                                                            .color(text_color),
-                                                    )
-                                                    .fill(fill),
-                                                )
-                                                .clicked()
-                                            {
+                                            let (row_rect, row_response) = ui.allocate_exact_size(
+                                                egui::vec2(button_width, 30.0),
+                                                egui::Sense::click(),
+                                            );
+                                            let row_fill = if selected {
+                                                fill
+                                            } else if row_response.hovered() {
+                                                Color32::from_rgba_unmultiplied(88, 62, 38, 235)
+                                            } else {
+                                                fill
+                                            };
+                                            ui.painter().rect_filled(row_rect, 4.0, row_fill);
+                                            ui.painter().text(
+                                                Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                title,
+                                                FontId::new(14.0, FontFamily::Proportional),
+                                                text_color,
+                                            );
+                                            if row_response.clicked() {
                                                 panel_actions.push(
                                                     ReaderPanelAction::JumpToChapter(
                                                         entry.chapter_index,
