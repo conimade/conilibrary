@@ -13,6 +13,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +44,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,11 +53,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -102,6 +111,27 @@ private const val READER_LOG_TAG = "VplibReader"
 
 /** Shared line-height multiplier used by both Rust pagination and Compose. */
 private const val READER_LINE_HEIGHT_MULTIPLIER = 1.55f
+
+/** Reader page canvas zoom limits (1.0 = normal paginated page). */
+internal const val MIN_READER_ZOOM = 1f
+internal const val MAX_READER_ZOOM = 4f
+private const val READER_DOUBLE_TAP_ZOOM = 2f
+private const val READER_ZOOM_EPSILON = 0.01f
+
+/**
+ * Clamps a canvas pan offset so the zoomed page always covers the viewport:
+ * at zoom 1 the offset is zero, at zoom z the content can pan by
+ * `viewport * (z - 1)` in each axis.
+ */
+internal fun clampReaderPan(pan: Offset, zoom: Float, width: Float, height: Float): Offset {
+    if (zoom <= MIN_READER_ZOOM) return Offset.Zero
+    val maxX = (width.coerceAtLeast(0f) * (zoom - 1f)).coerceAtLeast(0f)
+    val maxY = (height.coerceAtLeast(0f) * (zoom - 1f)).coerceAtLeast(0f)
+    return Offset(
+        pan.x.coerceIn(-maxX, 0f) + 0f,
+        pan.y.coerceIn(-maxY, 0f) + 0f,
+    )
+}
 
 /** One chapter entry in the reader's expandable index (table of contents). */
 private data class ReaderIndexEntry(
@@ -196,6 +226,17 @@ fun ReaderContentScreen(
             segmentReaderPage(current.text, ReaderCodeBlockApi.findCodeBlocks(current))
         }
     }
+    // Page-canvas zoom state: content point p maps to screen p * zoom + pan.
+    // `zoom == 1` is the normal paginated page; pinch/double-tap zoom in and
+    // double-tap returns to normal.
+    var zoom by remember { mutableFloatStateOf(MIN_READER_ZOOM) }
+    var pan by remember { mutableStateOf(Offset.Zero) }
+    var pageAreaOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var pageAreaSize by remember { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(safeIndex, fontSizeSp, selectedFontId, codeBlockWrap, showCodeLineNumbers) {
+        zoom = MIN_READER_ZOOM
+        pan = Offset.Zero
+    }
 
     val fontPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -269,6 +310,10 @@ fun ReaderContentScreen(
             .pointerInput(safeIndex, pages.size, showMenu, placements) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    if (zoom > MIN_READER_ZOOM + READER_ZOOM_EPSILON) {
+                        // Zoomed canvas: single-finger drags pan the page canvas.
+                        return@awaitEachGesture
+                    }
                     if (placements.isInCodePanArea(down.position + boxOriginInRoot)) {
                         // Let the code block's horizontal scroll/pan handle this
                         // drag instead of turning the page.
@@ -289,7 +334,16 @@ fun ReaderContentScreen(
                     val touchSlop = viewConfiguration.touchSlop
                     while (true) {
                         val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } > 1) {
+                            // A second finger starts a pinch: never turn pages.
+                            aborted = true
+                            break
+                        }
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.isConsumed) {
+                            aborted = true
+                            break
+                        }
                         val dx = change.position.x - startX
                         val dy = change.position.y - startY
                         if (!horizontalDrag) {
@@ -332,9 +386,46 @@ fun ReaderContentScreen(
             .onGloballyPositioned { boxOriginInRoot = it.positionInRoot() }
             .pointerInput(safeIndex, pages.size, showMenu, page?.text, placements) {
                 detectTapGestures(
+                    onDoubleTap = { offset ->
+                        LibrarySurfaceView.notifyActiveUserActivity()
+                        if (showMenu) return@detectTapGestures
+                        if (zoom > MIN_READER_ZOOM + READER_ZOOM_EPSILON) {
+                            zoom = MIN_READER_ZOOM
+                            pan = Offset.Zero
+                            Log.i(READER_LOG_TAG, "VplibReader: zoom reset to 1.00 via double tap")
+                        } else {
+                            // Zoom into the tapped detail (like a canvas double-tap).
+                            val local = offset - pageAreaOriginInRoot
+                            val width = pageAreaSize.width.toFloat().coerceAtLeast(1f)
+                            val height = pageAreaSize.height.toFloat().coerceAtLeast(1f)
+                            val target = READER_DOUBLE_TAP_ZOOM.coerceIn(
+                                MIN_READER_ZOOM,
+                                MAX_READER_ZOOM,
+                            )
+                            zoom = target
+                            pan = clampReaderPan(
+                                Offset(
+                                    local.x - local.x * target,
+                                    local.y - local.y * target,
+                                ),
+                                target,
+                                width,
+                                height,
+                            )
+                            Log.i(
+                                READER_LOG_TAG,
+                                "VplibReader: zoom=%.2f via double tap at x=%.0f y=%.0f"
+                                    .format(target, local.x, local.y),
+                            )
+                        }
+                    },
                     onTap = { offset ->
                         LibrarySurfaceView.notifyActiveUserActivity()
                         if (showMenu) return@detectTapGestures
+                        if (zoom > MIN_READER_ZOOM + READER_ZOOM_EPSILON) {
+                            // While zoomed, taps must not turn pages or open the menu.
+                            return@detectTapGestures
+                        }
                         val width = size.width.toFloat().coerceAtLeast(1f)
                         val height = size.height.toFloat().coerceAtLeast(1f)
                         val fx = offset.x / width
@@ -355,7 +446,7 @@ fun ReaderContentScreen(
                         }
                     },
                     onLongPress = { offset ->
-                        if (!showMenu) {
+                        if (!showMenu && zoom <= MIN_READER_ZOOM + READER_ZOOM_EPSILON) {
                             val text = page?.text
                             if (text != null && text.isNotEmpty()) {
                                 val hit = placements.locate(offset + boxOriginInRoot)
@@ -413,6 +504,74 @@ fun ReaderContentScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .clipToBounds()
+                    .onGloballyPositioned { coordinates ->
+                        pageAreaOriginInRoot = coordinates.positionInRoot()
+                        pageAreaSize = coordinates.size
+                    }
+                    .pointerInput(Unit) {
+                        // Two-finger pinch zooms the page canvas around the
+                        // gesture centroid; while zoomed, a single finger pans.
+                        awaitEachGesture {
+                            awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial,
+                            )
+                            var pinchActive = false
+                            var event: PointerEvent
+                            do {
+                                event = awaitPointerEvent(PointerEventPass.Initial)
+                                val pressed = event.changes.filter { it.pressed }
+                                val viewportWidth = size.width.toFloat().coerceAtLeast(1f)
+                                val viewportHeight = size.height.toFloat().coerceAtLeast(1f)
+                                if (pressed.size >= 2) {
+                                    pinchActive = true
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+                                    if (centroid != Offset.Unspecified && zoomChange > 0f) {
+                                        val oldZoom = zoom
+                                        val newZoom = (oldZoom * zoomChange)
+                                            .coerceIn(MIN_READER_ZOOM, MAX_READER_ZOOM)
+                                        val ratio = if (oldZoom > 0f) newZoom / oldZoom else 1f
+                                        val previousCentroid = centroid - panChange
+                                        val proposed = centroid -
+                                            (previousCentroid - pan) * ratio
+                                        zoom = newZoom
+                                        pan = clampReaderPan(
+                                            proposed,
+                                            newZoom,
+                                            viewportWidth,
+                                            viewportHeight,
+                                        )
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                } else if (
+                                    pressed.size == 1 &&
+                                    zoom > MIN_READER_ZOOM + READER_ZOOM_EPSILON
+                                ) {
+                                    val change = pressed.first()
+                                    val delta = change.position - change.previousPosition
+                                    if (delta != Offset.Zero) {
+                                        pan = clampReaderPan(
+                                            pan + delta,
+                                            zoom,
+                                            viewportWidth,
+                                            viewportHeight,
+                                        )
+                                        change.consume()
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
+                    .graphicsLayer {
+                        scaleX = zoom
+                        scaleY = zoom
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        translationX = pan.x
+                        translationY = pan.y
+                    }
                     .testTag("reader_page_text"),
             ) {
                 val availableWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
@@ -574,6 +733,23 @@ fun ReaderContentScreen(
                     enabled = page != null && safeIndex < pages.size - 1,
                     onClick = { changePage(1) },
                     modifier = Modifier.testTag("reader_next_page"),
+                )
+            }
+        }
+
+        if (zoom > MIN_READER_ZOOM + READER_ZOOM_EPSILON && page != null && !showMenu) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp)
+                    .background(Color(0xE6FBF3E4), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("reader_zoom_hint"),
+            ) {
+                Text(
+                    text = "已放大 %.1fx · 双击复位".format(zoom),
+                    color = Color(0xFF7A5230),
+                    fontSize = 12.sp,
                 )
             }
         }

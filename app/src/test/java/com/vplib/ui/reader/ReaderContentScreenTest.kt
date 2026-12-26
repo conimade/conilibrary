@@ -11,6 +11,7 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.test.core.app.ApplicationProvider
@@ -127,6 +129,71 @@ class ReaderContentScreenTest {
         composeRule.onAllNodesWithTag("reader_settings_menu").fetchSemanticsNodes().let {
             assertTrue(it.isEmpty())
         }
+    }
+
+    @Test
+    fun pinchZoomsReaderCanvasAndDoubleTapResets() {
+        var pageIndex by mutableStateOf(0)
+        composeRule.setContent {
+            MaterialTheme {
+                ReaderContentScreen(
+                    bookTitle = "测试书",
+                    pages = samplePages,
+                    pageIndex = pageIndex,
+                    loading = false,
+                    error = null,
+                    onPageChange = { delta ->
+                        pageIndex = (pageIndex + delta).coerceIn(0, samplePages.lastIndex)
+                    },
+                )
+            }
+        }
+        composeRule.onNodeWithTag("reader_zoom_hint").assertDoesNotExist()
+
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            pinch(
+                start0 = Offset(width * 0.4f, height * 0.5f),
+                end0 = Offset(width * 0.2f, height * 0.5f),
+                start1 = Offset(width * 0.6f, height * 0.5f),
+                end1 = Offset(width * 0.8f, height * 0.5f),
+                durationMillis = 300,
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("reader_zoom_hint").assertIsDisplayed()
+
+        // While zoomed, a single-finger horizontal drag pans the canvas
+        // instead of turning the page.
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            swipeLeft(startX = width * 0.6f, endX = width * 0.2f, durationMillis = 200)
+        }
+        composeRule.waitForIdle()
+        assertEquals(0, pageIndex)
+
+        // Double tap returns the zoomed page canvas to normal.
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            doubleClick(Offset(width * 0.5f, height * 0.5f))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("reader_zoom_hint").assertDoesNotExist()
+
+        // Normal page swipe still turns pages after resetting zoom.
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            swipeLeft(startX = width * 0.5f, endX = width * 0.2f, durationMillis = 200)
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, pageIndex)
+    }
+
+    @Test
+    fun clampReaderPanKeepsZoomedCanvasCoveringViewport() {
+        val clamped = clampReaderPan(Offset(120f, -50f), 2f, 400f, 300f)
+        assertEquals(0f, clamped.x, 0.001f)
+        assertEquals(-50f, clamped.y, 0.001f)
+        val far = clampReaderPan(Offset(-2000f, 2000f), 2f, 400f, 300f)
+        assertEquals(-400f, far.x, 0.001f)
+        assertEquals(0f, far.y, 0.001f)
+        assertEquals(Offset.Zero, clampReaderPan(Offset(-20f, 30f), 1f, 400f, 300f))
     }
 
     @Test
