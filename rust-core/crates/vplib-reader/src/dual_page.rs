@@ -1278,9 +1278,15 @@ mod tests {
             .filter(|line| line.text().contains('右') || line.text().contains('奇'))
             .all(|line| line.x >= 680.0));
         assert!(plan.header_bar.is_some());
-        assert!(plan.footer_bar.is_some());
+        assert!(plan.footer_bar.is_none());
         assert!(plan.progress_track.is_some());
         assert!(plan.progress_fill.is_some());
+        let left_footer = footers.iter().find(|line| line.text() == "1 / 8").unwrap();
+        let right_footer = footers.iter().find(|line| line.text() == "2 / 8").unwrap();
+        assert!((left_footer.x - 340.0).abs() < 0.01);
+        assert!((right_footer.x - 1020.0).abs() < 0.01);
+        assert_eq!(left_footer.align, crate::style::TextAlign::Center);
+        assert_eq!(right_footer.align, crate::style::TextAlign::Center);
 
         // Missing right leaf (last even page) still renders on the left only.
         let lonely = compose_spread_plan(Some(&left_content), None, &theme, [1360.0, 910.0]);

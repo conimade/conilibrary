@@ -29,6 +29,7 @@ use crate::layout::{
     CODE_BADGE_FONT_SIZE, CODE_BADGE_HEIGHT, CODE_BADGE_HORIZONTAL_PADDING, CODE_BADGE_MARGIN,
 };
 use crate::sanitizer::StyleColor;
+use crate::style::TextAlign;
 
 /// Embedded WGSL shader for the two-page curl / cover / scroll composite.
 pub const PAGE_CURL_WGSL: &str = include_str!("../shaders/page_curl.wgsl");
@@ -700,6 +701,9 @@ pub struct TextLinePlan {
     pub font_size: f32,
     pub line_height: f32,
     pub role: TextRole,
+    /// Horizontal alignment anchor: `x` is the left edge for `Left`, the
+    /// center for `Center`, and the right edge for `Right`.
+    pub align: TextAlign,
     pub max_width: Option<f32>,
 }
 
@@ -994,6 +998,7 @@ fn script_text_line(
         font_size: font_size.max(1.0),
         line_height: line_height.max(font_size.max(1.0) * 1.05),
         role: TextRole::Body,
+        align: TextAlign::Left,
         max_width: None,
     }
 }
@@ -1197,6 +1202,7 @@ pub fn build_page_plan(
                             font_size: CODE_BADGE_FONT_SIZE,
                             line_height: CODE_BADGE_HEIGHT,
                             role: TextRole::CodeBadge,
+                            align: TextAlign::Left,
                             max_width: Some(badge_rect.width.max(1.0)),
                         });
                         code_badges.push(CodeBlockBadgePlan {
@@ -1239,6 +1245,7 @@ pub fn build_page_plan(
                         font_size: number_font_size,
                         line_height: line.height.max(number_font_size * 1.05),
                         role: TextRole::CodeLineNumber,
+                        align: TextAlign::Left,
                         max_width: Some(label_width),
                     });
                 }
@@ -1421,6 +1428,7 @@ pub fn build_page_plan(
                         font_size: line.font_size.max(1.0),
                         line_height: line.height.max(line.font_size.max(1.0) * 1.05),
                         role: TextRole::Body,
+                        align: TextAlign::Left,
                         max_width: Some((content_w - line.x).max(1.0)),
                     });
                 }
@@ -1486,17 +1494,15 @@ pub fn build_page_plan(
             font_size: 11.0,
             line_height: 16.0,
             role: TextRole::Header,
+            align: TextAlign::Left,
             max_width: Some((page_w - chrome_px * 2.0).max(1.0)),
         });
     }
 
-    let mut footer_bar = None;
+    // Footer page numbers sit directly on the paper (no background bar) and
+    // are anchored to the horizontal center of each page/leaf.
+    let footer_bar = None;
     if content.chrome.show_footer && !content.chrome.footer.is_empty() {
-        let rect = Rect::new(0.0, page_h - FOOTER_BAR_HEIGHT, page_w, FOOTER_BAR_HEIGHT);
-        footer_bar = Some(ColoredRect {
-            rect,
-            color: theme.chrome_bar,
-        });
         text_lines.push(TextLinePlan {
             spans: vec![TextSpanPlan {
                 text: content.chrome.footer.clone(),
@@ -1505,11 +1511,12 @@ pub fn build_page_plan(
                 code: false,
                 color: theme.chrome_foreground,
             }],
-            x: chrome_px,
+            x: page_w * 0.5,
             y: page_h - FOOTER_BAR_HEIGHT + 7.0,
             font_size: 11.0,
             line_height: 16.0,
             role: TextRole::Footer,
+            align: TextAlign::Center,
             max_width: Some((page_w - chrome_px * 2.0).max(1.0)),
         });
     }
@@ -2829,9 +2836,19 @@ impl ReaderRenderPass {
                     .first()
                     .map(|span| span.color)
                     .unwrap_or(self.theme.foreground);
+                let width = buffer
+                    .layout_runs()
+                    .next()
+                    .map(|run| run.line_w.max(0.0))
+                    .unwrap_or(0.0);
+                let left = match line.align {
+                    TextAlign::Center => line.x - width * 0.5,
+                    TextAlign::Right => line.x - width,
+                    TextAlign::Left | TextAlign::Justify => line.x,
+                };
                 TextArea {
                     buffer,
-                    left: line.x,
+                    left,
                     top: line.y,
                     scale: 1.0,
                     bounds: TextBounds::default(),
@@ -3374,22 +3391,23 @@ mod tests {
         assert_eq!(plan.divider_rects.len(), 1);
         assert!(plan.divider_rects[0].rect.width <= 312.0 * 0.63);
 
-        // Header/footer bars + chrome text + progress.
+        // Header/footer bars + chrome text + progress. The footer has no
+        // background bar and its text is centered on the page.
         let header = plan.header_bar.unwrap();
         assert_eq!(header.rect, Rect::new(0.0, 0.0, 360.0, HEADER_BAR_HEIGHT));
-        let footer = plan.footer_bar.unwrap();
-        assert_eq!(
-            footer.rect,
-            Rect::new(0.0, 640.0 - FOOTER_BAR_HEIGHT, 360.0, FOOTER_BAR_HEIGHT)
-        );
+        assert!(plan.footer_bar.is_none());
         assert!(plan
             .text_lines
             .iter()
             .any(|line| line.role == TextRole::Header && line.text() == "第二章 测试"));
-        assert!(plan
+        let footer = plan
             .text_lines
             .iter()
-            .any(|line| line.role == TextRole::Footer && line.text() == "7 / 42"));
+            .find(|line| line.role == TextRole::Footer)
+            .unwrap();
+        assert_eq!(footer.text(), "7 / 42");
+        assert_eq!(footer.x, 180.0);
+        assert_eq!(footer.align, TextAlign::Center);
         assert_eq!(plan.progress_track.unwrap().rect.width, 360.0);
         assert!((plan.progress_fill.unwrap().rect.width - 90.0).abs() < 0.01);
     }

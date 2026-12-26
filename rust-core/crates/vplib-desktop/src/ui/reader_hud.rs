@@ -32,7 +32,7 @@ use vplib_reader::{
     HighlightRange, PageContent, PageLayout, PageRenderPlan, PageSpreadMode, Paginator,
     PaginatorBook, ReaderChrome, ReaderTextSelection, ReaderTheme, ReadingAnchor, Rect,
     RgbaColor, SelectionController, SelectionHandle, SelectionRange, SelectionState,
-    SelectionVisual, SpreadSide, SpreadViewport, TextRole, WavyUnderlineRange,
+    SelectionVisual, SpreadSide, SpreadViewport, TextAlign, TextRole, WavyUnderlineRange,
     spread_pair_for_page,
 };
 
@@ -342,21 +342,16 @@ impl ReaderSession {
         page: &PageLayout,
         chapter_page_count: usize,
     ) -> PageContent {
-        let chapter_title = self
-            .book
-            .chapters
-            .get(chapter_index)
-            .map(|chapter| chapter.title.as_str())
-            .unwrap_or("正文");
         let progress = self.page_progress(chapter_index, page.page_index, chapter_page_count);
-        let header = format!("{} · {}", self.title, chapter_title);
         let footer = format!(
             "第 {} / {} 页 · {:.0}%",
             page.page_index + 1,
             chapter_page_count.max(1),
             progress * 100.0
         );
-        let chrome = ReaderChrome::new(header, footer).with_progress(progress as f32);
+        // Reading pages intentionally omit the top title bar; only the centered
+        // page-number footer remains.
+        let chrome = ReaderChrome::new("", footer).with_progress(progress as f32);
         let layout = if self.code_pan_x > 0.0 {
             page.with_code_pan(self.code_pan_x)
         } else {
@@ -2828,9 +2823,14 @@ fn paint_page_plan(
                 color,
             );
         } else {
+            let align = match line.align {
+                TextAlign::Center => Align2::CENTER_TOP,
+                TextAlign::Right => Align2::RIGHT_TOP,
+                TextAlign::Left | TextAlign::Justify => Align2::LEFT_TOP,
+            };
             painter.text(
                 Pos2::new(line.x, line.y),
-                Align2::LEFT_TOP,
+                align,
                 text,
                 FontId::new(line.font_size.max(1.0), family),
                 color,
@@ -3312,6 +3312,28 @@ mod tests {
         assert_eq!(updated.created_at, highlight.created_at);
         assert_eq!(updated.sync_version, highlight.sync_version + 1);
         assert_eq!(fixture.database.load_notes().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn reading_pages_omit_header_and_center_footer_without_background_bar() {
+        let fixture = setup_reader([1360.0, 910.0]);
+        let plan = fixture.hud.current_plan().expect("dual-page plan");
+        assert!(plan.header_bar.is_none());
+        assert!(plan.footer_bar.is_none());
+        assert!(plan
+            .text_lines
+            .iter()
+            .all(|line| line.role != TextRole::Header));
+        let footers: Vec<_> = plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::Footer)
+            .collect();
+        assert_eq!(footers.len(), 2, "one centered footer per visible page");
+        assert!(footers.iter().any(|line| (line.x - 340.0).abs() < 0.01));
+        assert!(footers.iter().any(|line| (line.x - 1020.0).abs() < 0.01));
+        assert!(footers.iter().all(|line| line.align == TextAlign::Center));
+        assert!(footers.iter().all(|line| line.y > 910.0 - 32.0));
     }
 
     #[test]
