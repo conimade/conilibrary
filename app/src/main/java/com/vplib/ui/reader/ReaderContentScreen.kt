@@ -389,18 +389,8 @@ fun ReaderContentScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = 78.dp, start = 24.dp, end = 24.dp, bottom = 4.dp),
+                        .padding(start = 24.dp, end = 24.dp, bottom = 4.dp),
                 ) {
-                    Text(
-                        text = page.chapterTitle.ifBlank { bookTitle },
-                        color = Color(0xFF7A5230),
-                        fontFamily = fontFamily,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        modifier = Modifier.testTag("reader_chapter_title"),
-                    )
-                    Spacer(Modifier.height(10.dp))
                     BoxWithConstraints(
                         modifier = Modifier
                             .weight(1f)

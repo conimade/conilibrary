@@ -46,6 +46,28 @@ class ReaderContentScreenTest {
     )
 
     @Test
+    fun chapterTitleAndTopPaddingAreRemovedFromReaderPage() {
+        composeRule.setContent {
+            MaterialTheme {
+                ReaderContentScreen(
+                    bookTitle = "测试书",
+                    pages = samplePages,
+                    pageIndex = 0,
+                    loading = false,
+                    error = null,
+                    onPageChange = {},
+                )
+            }
+        }
+        composeRule.onAllNodesWithTag("reader_chapter_title").fetchSemanticsNodes().let {
+            assertTrue("chapter title must not be rendered at the top of the page", it.isEmpty())
+        }
+        val bodyTop = composeRule.onNodeWithTag("reader_page_prose")
+            .fetchSemanticsNode().boundsInRoot.top
+        assertEquals("body must start at the top without reserved header space", 0f, bodyTop, 4f)
+    }
+
+    @Test
     fun centerMenuExpandsBookIndexAndJumpsToChapter() {
         var pageIndex by mutableStateOf(0)
         composeRule.setContent {
