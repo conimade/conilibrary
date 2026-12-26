@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod android_jni;
 pub mod dto;
+pub mod reader_bridge;
 pub use dto::*;
 
 /// Active UniFFI runtime object exposed to Kotlin as `VplibRuntime`.
@@ -71,6 +72,32 @@ impl VplibRuntime {
             .lock()
             .map(|theme| theme.clone())
             .unwrap_or_else(|_| ReaderThemeDto::parchment_default())
+    }
+
+    /// Loads and paginates a book with the shared Rust `vplib-reader` engine.
+    ///
+    /// Android's Compose reader renders the returned styled blocks directly
+    /// instead of stripping EPUB HTML to plain text in Kotlin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_reader_book(
+        &self,
+        file_path: String,
+        viewport_width: f64,
+        viewport_height: f64,
+        font_size: f64,
+        line_height: f64,
+        code_block_wrap: bool,
+        show_code_line_numbers: bool,
+    ) -> ReaderBookDto {
+        reader_bridge::load_reader_book(
+            &file_path,
+            viewport_width,
+            viewport_height,
+            font_size,
+            line_height,
+            code_block_wrap,
+            show_code_line_numbers,
+        )
     }
 
     pub fn register_event_callback(&self, callback: Box<dyn LibraryEventCallback>) -> u64 {

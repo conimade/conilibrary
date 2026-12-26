@@ -1,0 +1,617 @@
+//! Bridge from the shared Rust `vplib-reader` engine to Android Compose.
+//!
+//! Android must not re-implement EPUB/TXT parsing, CSS cascade or pagination in
+//! Kotlin. This module loads the book with the exact same `vplib-reader`
+//! pipeline as the Windows desktop host (`load_epub` / `load_txt` →
+//! `SemanticBlock` → `paginate_chapter`) and converts each laid-out page into
+//! styled blocks for the Compose renderer.
+
+use std::path::Path;
+
+use vplib_reader::epub_loader::load_epub;
+use vplib_reader::layout::{
+    paginate_chapter, LayoutConfig, TextMeasurer, CODE_BADGE_TOP_RESERVE,
+};
+use vplib_reader::sanitizer::{SemanticBlock, StyleColor, TextSpan, TextStyle};
+use vplib_reader::style::{FontKind, TextAlign};
+use vplib_reader::txt_loader::load_txt;
+
+use crate::dto::{
+    ReaderBlockDto, ReaderBookDto, ReaderInlineSpanDto, ReaderPageDto,
+};
+
+struct ChapterSource {
+    title: String,
+    blocks: Vec<SemanticBlock>,
+}
+
+struct LoadedBook {
+    title: String,
+    author: String,
+    format: String,
+    chapters: Vec<ChapterSource>,
+}
+
+/// Loads an EPUB/TXT file and returns the complete Rust-paginated page list.
+///
+/// Any failure is reported through `ReaderBookDto::error` so the UniFFI
+/// signature stays a plain record (and Android can show the exact message).
+pub fn load_reader_book(
+    file_path: &str,
+    viewport_width: f64,
+    viewport_height: f64,
+    font_size: f64,
+    line_height: f64,
+    code_block_wrap: bool,
+    show_code_line_numbers: bool,
+) -> ReaderBookDto {
+    match load_book(file_path, viewport_width, viewport_height, font_size, line_height,
+        code_block_wrap, show_code_line_numbers)
+    {
+        Ok(book) => book,
+        Err(message) => ReaderBookDto {
+            title: String::new(),
+            author: String::new(),
+            format: String::new(),
+            error: message,
+            pages: Vec::new(),
+        },
+    }
+}
+
+fn load_book(
+    file_path: &str,
+    viewport_width: f64,
+    viewport_height: f64,
+    font_size: f64,
+    line_height: f64,
+    code_block_wrap: bool,
+    show_code_line_numbers: bool,
+) -> Result<ReaderBookDto, String> {
+    let path = Path::new(file_path);
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let fallback_title = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
+        .to_string();
+    let bytes = std::fs::read(path).map_err(|error| format!("无法读取正文文件：{error}"))?;
+    let loaded = match extension.as_str() {
+        "epub" => {
+            let epub = load_epub(&bytes).map_err(|error| format!("EPUB 解析失败：{error}"))?;
+            let chapters = epub
+                .chapters
+                .into_iter()
+                .map(|chapter| ChapterSource {
+                    title: chapter.title,
+                    blocks: chapter.blocks,
+                })
+                .collect();
+            LoadedBook {
+                title: epub.title.unwrap_or_else(|| fallback_title.clone()),
+                author: epub.author.unwrap_or_default(),
+                format: "EPUB".to_string(),
+                chapters,
+            }
+        }
+        "txt" => {
+            let txt = load_txt(&bytes);
+            let chapters = txt
+                .chapters
+                .into_iter()
+                .map(|chapter| ChapterSource {
+                    title: chapter.title,
+                    blocks: chapter.blocks,
+                })
+                .collect();
+            LoadedBook {
+                title: fallback_title.clone(),
+                author: String::new(),
+                format: "TXT".to_string(),
+                chapters,
+            }
+        }
+        other => return Err(format!("不支持的阅读格式：{other}")),
+    };
+
+    if loaded.chapters.is_empty() {
+        return Err("这本书没有可排版的正文内容".to_string());
+    }
+
+    let config = LayoutConfig::new(
+        viewport_width.max(1.0) as f32,
+        viewport_height.max(1.0) as f32,
+        font_size.max(1.0) as f32,
+    )
+    .with_line_height(line_height.max(1.0) as f32)
+    .with_code_block_wrap(code_block_wrap)
+    .with_code_line_numbers(show_code_line_numbers);
+    let measurer = TextMeasurer::shared();
+
+    let mut pages = Vec::new();
+    for (chapter_index, chapter) in loaded.chapters.iter().enumerate() {
+        let chapter_pages = paginate_chapter(chapter_index, &chapter.blocks, &config, &measurer, None);
+        for layout in chapter_pages {
+            let page_start = layout.char_offset_start;
+            let page_end = layout.char_offset_end.max(page_start + 1);
+            let mut blocks =
+                blocks_for_page(&chapter.blocks, page_start, page_end, config.font_size);
+            if blocks.is_empty() && !layout.lines.is_empty() {
+                let text = layout.text();
+                if !text.trim().is_empty() {
+                    blocks.push(ReaderBlockDto {
+                        kind: "paragraph".to_string(),
+                        heading_level: 0,
+                        language: String::new(),
+                        text: text.clone(),
+                        spans: vec![ReaderInlineSpanDto {
+                            text,
+                            bold: false,
+                            italic: false,
+                            monospace: false,
+                            superscript: false,
+                            subscript: false,
+                            color_hex: String::new(),
+                            font_size_percent: 100.0,
+                        }],
+                        align: "left".to_string(),
+                        font_size_percent: 100.0,
+                        first_line_indent_em: 0.0,
+                        left_indent_em: 0.0,
+                        margin_top_em: 0.0,
+                        margin_bottom_em: 0.0,
+                        bold: false,
+                        italic: false,
+                        monospace: false,
+                        char_offset: page_start,
+                        padding_top_px: 0.0,
+                        padding_right_px: 0.0,
+                        padding_bottom_px: 0.0,
+                        padding_left_px: 0.0,
+                        border_left_px: 0.0,
+                    });
+                }
+            }
+            let text = blocks
+                .iter()
+                .map(|block| block.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            pages.push(ReaderPageDto {
+                chapter_index: chapter_index as u32,
+                page_index: layout.page_index as u32,
+                chapter_title: chapter.title.clone(),
+                start_char_offset: page_start.min(u32::MAX as u64) as u32,
+                end_char_offset: page_end.min(u32::MAX as u64) as u32,
+                text,
+                blocks,
+            });
+        }
+    }
+
+    Ok(ReaderBookDto {
+        title: loaded.title,
+        author: loaded.author,
+        format: loaded.format,
+        error: String::new(),
+        pages,
+    })
+}
+
+fn blocks_for_page(
+    blocks: &[SemanticBlock],
+    page_start: u64,
+    page_end: u64,
+    base_font_size: f32,
+) -> Vec<ReaderBlockDto> {
+    let mut out = Vec::new();
+    for block in blocks {
+        let block_start = block.char_offset();
+        let block_end = block_start + block.char_len().max(1);
+        let intersects = block_start < page_end && block_end > page_start
+            || (block_start >= page_start && block_start < page_end);
+        if !intersects {
+            continue;
+        }
+        let mut dto = convert_block(block, page_start, page_end, base_font_size);
+        // A block split across a page boundary only carries box padding on the
+        // edge where the block actually starts/ends, matching Rust's
+        // LayoutBlockBox rounding flags.
+        if block_start < page_start {
+            dto.padding_top_px = 0.0;
+        }
+        if block_end > page_end {
+            dto.padding_bottom_px = 0.0;
+        }
+        // The first block on a page starts at the top; its inter-block gap is
+        // already consumed by the page break in the Rust layout.
+        if out.is_empty() {
+            dto.margin_top_em = 0.0;
+        }
+        if dto.kind == "divider" || dto.kind == "image" || !dto.text.trim().is_empty() {
+            out.push(dto);
+        }
+    }
+    out
+}
+
+fn convert_block(
+    block: &SemanticBlock,
+    page_start: u64,
+    page_end: u64,
+    base_font_size: f32,
+) -> ReaderBlockDto {
+    let original_spans = block.spans();
+    let first_style = original_spans
+        .first()
+        .map(|span| span.style)
+        .unwrap_or_default();
+    let mut align = align_name(first_style.text_align).to_string();
+    let block_scale = match block {
+        SemanticBlock::Heading { level, .. } => heading_scale(*level),
+        SemanticBlock::CodeBlock { style, .. } => block_font_scale(*style, 90),
+        SemanticBlock::Blockquote { style, .. } => block_font_scale(*style, 100),
+        _ => 1.0,
+    };
+    let starts_with_fullwidth_space = original_spans
+        .iter()
+        .flat_map(|span| span.text.chars())
+        .find(|ch| *ch != '\n' && *ch != '\r')
+        .is_some_and(|ch| ch == '\u{3000}');
+    let first_line_indent = first_style.first_line_indent && !starts_with_fullwidth_space;
+    let mut left_indent_em = f64::from(first_style.left_indent_em_x10) / 10.0;
+    let mut language = String::new();
+    let kind;
+    let mut heading_level = 0u32;
+    let mut bold = false;
+    let italic = false;
+    let mut monospace = false;
+    let mut margin_top_em = default_gap_em(block, base_font_size);
+    let mut padding_top_px = 0.0;
+    let mut padding_right_px = 0.0;
+    let mut padding_bottom_px = 0.0;
+    let mut padding_left_px = 0.0;
+    let mut border_left_px = 0.0;
+    let mut spans: Vec<ReaderInlineSpanDto>;
+    let char_offset = block.char_offset();
+
+    match block {
+        SemanticBlock::Heading { level, .. } => {
+            kind = "heading";
+            heading_level = u32::from(*level);
+            bold = true;
+            spans = clip_spans(original_spans, page_start, page_end);
+        }
+        SemanticBlock::Paragraph { .. } => {
+            kind = "paragraph";
+            spans = clip_spans(original_spans, page_start, page_end);
+        }
+        SemanticBlock::Blockquote { style, .. } => {
+            kind = "blockquote";
+            align = align_name(style.text_align).to_string();
+            // Rust positions quote text via CSS border + padding; the Compose
+            // renderer applies these exact box metrics instead of left_indent_em.
+            left_indent_em = 0.0;
+            border_left_px = f64::from(style.border_width_f32());
+            padding_top_px = f64::from(style.padding_top());
+            padding_right_px = f64::from(style.padding_right());
+            padding_bottom_px = f64::from(style.padding_bottom());
+            padding_left_px = f64::from(style.padding_left());
+            spans = clip_spans(original_spans, page_start, page_end);
+        }
+        SemanticBlock::CodeBlock { style, language: lang, spans: raw, .. } => {
+            kind = "code";
+            language = lang.clone().unwrap_or_default();
+            monospace = true;
+            align = align_name(style.text_align).to_string();
+            left_indent_em = 0.0;
+            padding_top_px = if lang.is_some() {
+                f64::from(style.padding_top().max(CODE_BADGE_TOP_RESERVE))
+            } else {
+                f64::from(style.padding_top())
+            };
+            padding_right_px = f64::from(style.padding_right());
+            padding_bottom_px = f64::from(style.padding_bottom());
+            padding_left_px = f64::from(style.padding_left());
+            spans = clip_spans(raw, page_start, page_end);
+        }
+        SemanticBlock::ListItem { ordered, index, .. } => {
+            kind = "list_item";
+            let marker = if *ordered {
+                format!("{index}. ")
+            } else {
+                "\u{2022} ".to_string()
+            };
+            if left_indent_em <= 0.0 {
+                left_indent_em = 1.5;
+            }
+            spans = clip_spans(original_spans, page_start, page_end);
+            if !spans.is_empty() {
+                spans.insert(
+                    0,
+                    ReaderInlineSpanDto {
+                        text: marker,
+                        bold: first_style.bold,
+                        italic: first_style.italic,
+                        monospace: false,
+                        superscript: false,
+                        subscript: false,
+                        color_hex: color_hex(first_style.text_color),
+                        font_size_percent: 100.0,
+                    },
+                );
+            }
+        }
+        SemanticBlock::TableRow { cells, header, .. } => {
+            kind = "table_row";
+            bold = *header;
+            spans = Vec::new();
+            let mut cell_index = 0usize;
+            for cell in cells {
+                let clipped = clip_spans(cell, page_start, page_end);
+                if clipped.is_empty() {
+                    continue;
+                }
+                if cell_index > 0 {
+                    spans.push(ReaderInlineSpanDto {
+                        text: "    ".to_string(),
+                        bold: false,
+                        italic: false,
+                        monospace: false,
+                        superscript: false,
+                        subscript: false,
+                        color_hex: String::new(),
+                        font_size_percent: 100.0,
+                    });
+                }
+                spans.extend(clipped);
+                cell_index += 1;
+            }
+        }
+        SemanticBlock::Image { .. } => {
+            kind = "image";
+            margin_top_em = 0.7;
+            spans = vec![ReaderInlineSpanDto {
+                text: "[图片]".to_string(),
+                bold: false,
+                italic: false,
+                monospace: false,
+                superscript: false,
+                subscript: false,
+                color_hex: String::new(),
+                font_size_percent: 100.0,
+            }];
+        }
+        SemanticBlock::Divider { .. } => {
+            kind = "divider";
+            margin_top_em = 0.5;
+            spans = Vec::new();
+        }
+    }
+    let text = spans.iter().map(|span| span.text.as_str()).collect::<String>();
+    ReaderBlockDto {
+        kind: kind.to_string(),
+        heading_level,
+        language,
+        text,
+        spans,
+        align,
+        font_size_percent: f64::from(block_scale) * 100.0,
+        first_line_indent_em: if matches!(
+            block,
+            SemanticBlock::Paragraph { .. }
+                | SemanticBlock::Blockquote { .. }
+                | SemanticBlock::ListItem { .. }
+        ) && first_line_indent
+        {
+            2.0
+        } else {
+            0.0
+        },
+        left_indent_em,
+        margin_top_em,
+        margin_bottom_em: 0.0,
+        bold,
+        italic,
+        monospace,
+        char_offset,
+        padding_top_px,
+        padding_right_px,
+        padding_bottom_px,
+        padding_left_px,
+        border_left_px,
+    }
+}
+
+fn clip_spans(spans: &[TextSpan], page_start: u64, page_end: u64) -> Vec<ReaderInlineSpanDto> {
+    let mut out = Vec::new();
+    for span in spans {
+        let mut text = String::new();
+        let mut offset = span.char_offset;
+        for ch in span.text.chars() {
+            if offset >= page_start && offset < page_end {
+                text.push(ch);
+            }
+            offset += 1;
+        }
+        if text.is_empty() {
+            continue;
+        }
+        out.push(span_dto(text, span.style));
+    }
+    out
+}
+
+fn span_dto(text: String, style: TextStyle) -> ReaderInlineSpanDto {
+    ReaderInlineSpanDto {
+        text,
+        bold: style.bold,
+        italic: style.italic,
+        monospace: style.code
+            || style.inline_code
+            || matches!(style.effective_font_kind(), FontKind::Monospace),
+        superscript: style.superscript,
+        subscript: style.subscript,
+        color_hex: color_hex(style.text_color),
+        font_size_percent: f64::from(style.font_scale()) * 100.0,
+    }
+}
+
+fn color_hex(color: Option<StyleColor>) -> String {
+    match color {
+        Some(color) => format!(
+            "#{:02X}{:02X}{:02X}",
+            color.0[0], color.0[1], color.0[2]
+        ),
+        None => String::new(),
+    }
+}
+
+fn align_name(align: TextAlign) -> &'static str {
+    match align {
+        TextAlign::Left => "left",
+        TextAlign::Center => "center",
+        TextAlign::Right => "right",
+        TextAlign::Justify => "justify",
+    }
+}
+
+fn heading_scale(level: u8) -> f32 {
+    match level {
+        1 => 1.55,
+        2 => 1.35,
+        3 => 1.22,
+        4 => 1.12,
+        5 => 1.06,
+        _ => 1.0,
+    }
+}
+
+fn block_font_scale(style: vplib_reader::BlockStyle, fallback: u16) -> f32 {
+    let percent = if style.font_size_percent == 0 {
+        fallback
+    } else {
+        style.font_size_percent
+    };
+    f32::from(percent.max(1)) / 100.0
+}
+
+fn default_gap_em(block: &SemanticBlock, base_font_size: f32) -> f64 {
+    match block {
+        SemanticBlock::Heading { level, .. } => match level {
+            1 => 0.9,
+            2 => 0.75,
+            _ => 0.6,
+        },
+        SemanticBlock::Blockquote { style, .. } | SemanticBlock::CodeBlock { style, .. } => {
+            let css_margin = f32::from(style.margin_vertical[0]);
+            if css_margin > 0.0 {
+                f64::from(css_margin) / f64::from(base_font_size.max(1.0))
+            } else {
+                0.5
+            }
+        }
+        SemanticBlock::Image { .. } => 0.7,
+        SemanticBlock::Divider { .. } => 0.5,
+        SemanticBlock::Paragraph { .. } => 0.65,
+        SemanticBlock::ListItem { .. } | SemanticBlock::TableRow { .. } => 0.35,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../vplib-reader/tests/fixtures")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn loads_epub_with_css_styles_and_paginates() {
+        let book = load_reader_book(&fixture("sample_tech.epub"), 360.0, 600.0, 18.0, 1.5, true, false);
+        assert!(book.error.is_empty(), "unexpected error: {}", book.error);
+        assert_eq!(book.format, "EPUB");
+        assert!(!book.pages.is_empty());
+        let all_blocks: Vec<&ReaderBlockDto> =
+            book.pages.iter().flat_map(|page| page.blocks.iter()).collect();
+        assert!(!all_blocks.is_empty());
+        assert!(!book.pages[0].text.trim().is_empty());
+        // Rust layout resolves headings and inline styles into block/span DTOs.
+        assert!(all_blocks
+            .iter()
+            .any(|block| block.kind == "heading" && block.bold && block.font_size_percent > 100.0));
+        assert!(all_blocks
+            .iter()
+            .flat_map(|block| block.spans.iter())
+            .any(|span| !span.text.is_empty()));
+    }
+
+    #[test]
+    fn exposes_rust_code_and_quote_box_metrics() {
+        let book = load_reader_book(
+            &fixture("sample_tech.epub"),
+            360.0,
+            600.0,
+            18.0,
+            1.55,
+            true,
+            false,
+        );
+        assert!(book.error.is_empty(), "unexpected error: {}", book.error);
+        let blocks: Vec<&ReaderBlockDto> =
+            book.pages.iter().flat_map(|page| page.blocks.iter()).collect();
+        let code_blocks: Vec<&&ReaderBlockDto> =
+            blocks.iter().filter(|block| block.kind == "code").collect();
+        assert!(!code_blocks.is_empty(), "fixture should contain code blocks");
+        for block in &code_blocks {
+            // UA `pre` uses 90% font size and CSS padding in layout pixels.
+            assert!(
+                (block.font_size_percent - 90.0).abs() < 0.01,
+                "unexpected code font scale: {}",
+                block.font_size_percent
+            );
+            assert!(block.padding_right_px > 0.0);
+            assert!(block.padding_left_px > 0.0);
+        }
+        // Page-split code fragments deliberately drop padding on the cut edge,
+        // but the first fragment must carry both vertical paddings.
+        assert!(code_blocks
+            .iter()
+            .any(|block| block.padding_top_px > 0.0 && block.padding_bottom_px > 0.0));
+        let quote_blocks: Vec<&&ReaderBlockDto> =
+            blocks.iter().filter(|block| block.kind == "blockquote").collect();
+        for block in quote_blocks {
+            assert!(block.padding_left_px > 0.0);
+            assert!(block.border_left_px > 0.0);
+        }
+    }
+
+    #[test]
+    fn reports_unsupported_and_missing_files_as_errors() {
+        let unsupported = load_reader_book("missing.pdf", 360.0, 600.0, 18.0, 1.5, true, false);
+        assert!(!unsupported.error.is_empty());
+        assert!(unsupported.pages.is_empty());
+
+        let missing = load_reader_book("does-not-exist.epub", 360.0, 600.0, 18.0, 1.5, true, false);
+        assert!(!missing.error.is_empty());
+    }
+
+    #[test]
+    fn returns_at_least_one_page_for_small_viewport() {
+        let book = load_reader_book(&fixture("sample_tech.epub"), 180.0, 240.0, 24.0, 1.6, true, true);
+        assert!(book.error.is_empty(), "unexpected error: {}", book.error);
+        assert!(book.pages.len() > 1);
+        for page in &book.pages {
+            assert!(!page.text.trim().is_empty());
+            assert!(page.start_char_offset <= page.end_char_offset);
+        }
+    }
+}

@@ -68,6 +68,65 @@ dictionary TextSelectionDto {
     string paragraph_text;
 };
 
+// ---------------------------------------------------------------------------
+// Rust reader layout DTOs (Android L3 consumes the same vplib-reader engine
+// as Windows: EPUB/TXT loading, CSS cascade, semantic blocks and pagination).
+// ---------------------------------------------------------------------------
+
+dictionary ReaderInlineSpanDto {
+    string text;
+    boolean bold;
+    boolean italic;
+    boolean monospace;
+    boolean superscript;
+    boolean subscript;
+    string color_hex;
+    double font_size_percent;
+};
+
+dictionary ReaderBlockDto {
+    string kind;
+    u32 heading_level;
+    string language;
+    string text;
+    sequence<ReaderInlineSpanDto> spans;
+    string align;
+    double font_size_percent;
+    double first_line_indent_em;
+    double left_indent_em;
+    double margin_top_em;
+    double margin_bottom_em;
+    boolean bold;
+    boolean italic;
+    boolean monospace;
+    u64 char_offset;
+    // CSS box metrics (layout pixels, 1px = 1/density dp on Android) for
+    // code blocks and blockquotes, matching vplib-reader LayoutBlockBox.
+    double padding_top_px;
+    double padding_right_px;
+    double padding_bottom_px;
+    double padding_left_px;
+    double border_left_px;
+};
+
+dictionary ReaderPageDto {
+    u32 chapter_index;
+    u32 page_index;
+    string chapter_title;
+    u32 start_char_offset;
+    u32 end_char_offset;
+    string text;
+    sequence<ReaderBlockDto> blocks;
+};
+
+dictionary ReaderBookDto {
+    string title;
+    string author;
+    string format;
+    string error;
+    sequence<ReaderPageDto> pages;
+};
+
 dictionary DiscoveredDeviceDto {
     string device_id;
     string device_name;
@@ -121,6 +180,15 @@ interface VplibRuntime {
     void apply_incremental_sync(sequence<u64> book_ids);
     void set_reader_theme(ReaderThemeDto theme);
     ReaderThemeDto current_reader_theme();
+    ReaderBookDto load_reader_book(
+        string file_path,
+        double viewport_width,
+        double viewport_height,
+        double font_size,
+        double line_height,
+        boolean code_block_wrap,
+        boolean show_code_line_numbers
+    );
     u64 register_event_callback(LibraryEventCallback callback);
     void unregister_event_callback(u64 handle);
 };

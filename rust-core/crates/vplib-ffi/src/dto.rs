@@ -81,6 +81,67 @@ pub struct TextSelectionDto {
     pub paragraph_text: String,
 }
 
+/// One styled inline run resolved from the Rust EPUB/TXT reader engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReaderInlineSpanDto {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub monospace: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+    pub color_hex: String,
+    pub font_size_percent: f64,
+}
+
+/// One block-level paragraph/heading/list row laid out by `vplib-reader`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReaderBlockDto {
+    pub kind: String,
+    pub heading_level: u32,
+    pub language: String,
+    pub text: String,
+    pub spans: Vec<ReaderInlineSpanDto>,
+    pub align: String,
+    pub font_size_percent: f64,
+    pub first_line_indent_em: f64,
+    pub left_indent_em: f64,
+    pub margin_top_em: f64,
+    pub margin_bottom_em: f64,
+    pub bold: bool,
+    pub italic: bool,
+    pub monospace: bool,
+    pub char_offset: u64,
+    /// CSS box metrics in layout pixels matching `vplib-reader` layout.
+    pub padding_top_px: f64,
+    pub padding_right_px: f64,
+    pub padding_bottom_px: f64,
+    pub padding_left_px: f64,
+    pub border_left_px: f64,
+}
+
+/// One paginated page produced by the Rust layout engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReaderPageDto {
+    pub chapter_index: u32,
+    pub page_index: u32,
+    pub chapter_title: String,
+    pub start_char_offset: u32,
+    pub end_char_offset: u32,
+    pub text: String,
+    pub blocks: Vec<ReaderBlockDto>,
+}
+
+/// Full paginated book snapshot consumed by the Android Compose reader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReaderBookDto {
+    pub title: String,
+    pub author: String,
+    pub format: String,
+    pub error: String,
+    pub pages: Vec<ReaderPageDto>,
+}
+
 /// A peer discovered on the local network (mDNS or UDP fallback).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredDeviceDto {

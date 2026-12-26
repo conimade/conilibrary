@@ -32,6 +32,8 @@ data class ReaderPage(
     val startCharOffset: Int,
     val chapterTitle: String,
     val text: String,
+    /** Rust `vplib-reader` styled blocks; empty for legacy plain-text pages. */
+    val blocks: List<ReaderBlock> = emptyList(),
 )
 
 /**

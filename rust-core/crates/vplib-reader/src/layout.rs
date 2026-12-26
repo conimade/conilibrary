@@ -593,11 +593,12 @@ pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
                         || name.ends_with(".ttc");
                     let is_cjk = name.contains("cjk")
                         || name.contains("han")
-                        || name.contains("sc")
                         || name.contains("fallback")
                         || name.contains("simsun")
                         || name.contains("yahei")
-                        || name.contains("droid");
+                        || name.contains("droid")
+                        || name.contains("sc-")
+                        || name.contains("sc_");
                     is_font && is_cjk
                 })
                 .collect();
@@ -606,6 +607,28 @@ pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
                 if font_system.db_mut().load_font_file(&path).is_ok() {
                     loaded_any = true;
                 }
+            }
+        }
+    }
+
+    // Direct fallbacks in case directory enumeration is restricted on some
+    // Android releases; these cover the common CJK/Latin system font names.
+    if !loaded_any {
+        let direct = [
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansCJKsc-Regular.otf",
+            "/system/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/NotoSerifCJK-Regular.ttc",
+            "/system/fonts/DroidSansFallbackFull.ttf",
+            "/system/fonts/DroidSansFallback.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        ];
+        for path in direct {
+            if std::path::Path::new(path).is_file()
+                && font_system.db_mut().load_font_file(path).is_ok()
+            {
+                loaded_any = true;
+                break;
             }
         }
     }
@@ -627,12 +650,13 @@ pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
     {
         let db = font_system.db();
         for face in db.faces() {
+            if face.post_script_name.contains("Emoji") {
+                continue;
+            }
             for (family, _) in &face.families {
                 let lower = family.to_ascii_lowercase();
                 if preferred.iter().any(|needle| lower.contains(needle)) {
-                    if chosen.is_none() {
-                        chosen = Some(family.clone());
-                    }
+                    chosen = Some(family.clone());
                     break;
                 }
             }
@@ -640,14 +664,20 @@ pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
                 break;
             }
         }
-    }
-    if loaded_any || chosen.is_some() {
-        let db = font_system.db_mut();
-        if let Some(family) = chosen {
-            db.set_serif_family(family.clone());
-            db.set_sans_serif_family(family);
+        // Never leave sans/serif pointing at a family that is absent from the
+        // database (cosmic-text panics with "no default font found" otherwise).
+        if chosen.is_none() {
+            chosen = db
+                .faces()
+                .filter(|face| !face.post_script_name.contains("Emoji"))
+                .flat_map(|face| face.families.iter().map(|(family, _)| family.clone()))
+                .next();
         }
     }
+    let chosen = chosen.unwrap_or_else(|| BUNDLED_MONOSPACE_FAMILY.to_string());
+    let db = font_system.db_mut();
+    db.set_serif_family(chosen.clone());
+    db.set_sans_serif_family(chosen);
 }
 
 fn attrs_for_style(style: TextStyle) -> Attrs<'static> {
@@ -659,9 +689,11 @@ fn attrs_for_style(style: TextStyle) -> Attrs<'static> {
     if style.bold {
         attrs = attrs.weight(Weight::BOLD);
     }
-    if style.italic {
-        attrs = attrs.style(CosmicStyle::Italic);
-    }
+    // Measure italic text with the upright face: cosmic-text requires an exact
+    // `Style::Italic` face and panics ("no default font found") when the device
+    // only ships upright CJK fonts (common on Android). Italic is still carried
+    // in `TextStyle` and rendered by the host (Compose/egui).
+    let _ = CosmicStyle::Normal;
     attrs
 }
 

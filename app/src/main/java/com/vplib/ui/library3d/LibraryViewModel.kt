@@ -26,7 +26,10 @@ import com.vplib.data.parser.BookDocument
 import com.vplib.data.parser.BookImporter
 import com.vplib.data.parser.BookTextLoader
 import com.vplib.data.parser.CategoryRule
+import com.vplib.data.parser.DefaultReaderLayoutSpec
+import com.vplib.data.parser.ReaderLayoutSpec
 import com.vplib.data.parser.ReaderPage
+import com.vplib.data.parser.toReaderLayout
 import com.vplib.ui.reader.ReaderContentScreen
 import com.vplib.ui.reader.ReaderOverlayHost
 import com.vplib.ui.reader.ReaderSelectionVisual
@@ -138,6 +141,8 @@ data class LibraryViewModelState(
     val readerPageIndex: Int = 0,
     val readerLoading: Boolean = false,
     val readerError: String? = null,
+    /** Last viewport/font spec used to ask Rust `vplib-reader` for pagination. */
+    val readerLayoutSpec: ReaderLayoutSpec? = null,
 ) {
     val pinnedBooks: List<LibraryBook>
         get() = books.filter { it.isPinned || it.id in pinnedBookIds }
@@ -188,6 +193,7 @@ class LibraryViewModel(
     private val _state = MutableStateFlow(LibraryViewModelState())
     val state: StateFlow<LibraryViewModelState> = _state.asStateFlow()
     private val exitMutex = Mutex()
+    private var readerLoadGeneration = 0L
 
     /** Launches an asynchronous refresh from Room for Compose callers. */
     fun refresh() {
@@ -340,8 +346,10 @@ class LibraryViewModel(
                 readerPageIndex = 0,
                 readerLoading = true,
                 readerError = null,
+                readerLayoutSpec = current.readerLayoutSpec ?: DefaultReaderLayoutSpec,
             )
         }
+        readerLoadGeneration += 1
         android.util.Log.i("VplibRuntime", "open_book_in_reader book_id=$bookId")
         try {
             runtime?.openBookInReader(bookId)
@@ -354,7 +362,52 @@ class LibraryViewModel(
         }
     }
 
+    /**
+     * Requests a reflow from the Rust `vplib-reader` paginator using the current
+     * viewport and typography preferences reported by the Compose reader.
+     *
+     * The anchor (chapter + char offset) is preserved by [loadReaderDocument],
+     * so changing font size / window size never drifts the reading position.
+     */
+    fun requestReaderLayout(
+        widthPx: Float,
+        heightPx: Float,
+        fontSizePx: Float,
+        lineHeight: Float,
+        codeBlockWrap: Boolean,
+        showCodeLineNumbers: Boolean,
+    ) {
+        val session = _state.value.readerSession ?: return
+        if (widthPx < 1f || heightPx < 1f || fontSizePx < 1f) return
+        val spec = ReaderLayoutSpec(
+            widthPx = widthPx.toInt().coerceAtLeast(1),
+            heightPx = heightPx.toInt().coerceAtLeast(1),
+            fontSizePx = fontSizePx,
+            lineHeight = lineHeight,
+            codeBlockWrap = codeBlockWrap,
+            showCodeLineNumbers = showCodeLineNumbers,
+        )
+        val current = _state.value
+        if (current.readerLayoutSpec == spec &&
+            (current.readerPages.isNotEmpty() || current.readerLoading)
+        ) {
+            return
+        }
+        _state.update { state ->
+            if (state.readerSession?.bookId != session.bookId) state
+            else state.copy(
+                readerLayoutSpec = spec,
+                readerLoading = true,
+                readerError = null,
+            )
+        }
+        viewModelScope.launch {
+            loadReaderDocument(session.bookId, null)
+        }
+    }
+
     private suspend fun loadReaderDocument(bookId: ULong, fallbackBook: LibraryBook?) {
+        val generation = ++readerLoadGeneration
         val book = fallbackBook ?: withContext(ioDispatcher) {
             database.bookDao().getById(bookId.toLong())?.takeIf { !it.isDeleted }?.toLibraryBook()
         }
@@ -365,22 +418,36 @@ class LibraryViewModel(
             }
             return
         }
+        val spec = _state.value.readerLayoutSpec
+        if (spec == null) return
         val outcome = withContext(ioDispatcher) {
             runCatching {
                 val store = contentStore
                     ?: throw IllegalStateException("内容存储未初始化")
                 val file = store.locate(book.contentHash)
                     ?: throw IllegalStateException("找不到正文文件，请重新导入")
-                val document = textLoader.load(file, book.title, book.author)
-                val pages = textLoader.paginate(document)
-                document to pages
+                val runtime = runtime
+                    ?: throw IllegalStateException("Rust 排版引擎未初始化")
+                val layout = runtime.loadReaderBook(
+                    filePath = file.absolutePath,
+                    viewportWidth = spec.widthPx.toDouble(),
+                    viewportHeight = spec.heightPx.toDouble(),
+                    fontSize = spec.fontSizePx.toDouble(),
+                    lineHeight = spec.lineHeight.toDouble(),
+                    codeBlockWrap = spec.codeBlockWrap,
+                    showCodeLineNumbers = spec.showCodeLineNumbers,
+                ).toReaderLayout(book.title, book.author)
+                layout
             }
         }
+        if (generation != readerLoadGeneration) return
         _state.update { current ->
             val session = current.readerSession
             if (session == null || session.bookId != bookId) return@update current
             outcome.fold(
-                onSuccess = { (document, pages) ->
+                onSuccess = { layout ->
+                    val document = layout.document
+                    val pages = layout.pages
                     val pageIndex = findReaderPageIndex(
                         pages = pages,
                         chapterIndex = session.chapterIndex,
@@ -427,22 +494,32 @@ class LibraryViewModel(
         charOffset: Int,
     ): Int {
         if (pages.isEmpty()) return 0
+        // Rust offsets are global across the whole book, while older Android
+        // builds stored chapter-local offsets. When a saved offset is smaller
+        // than the chapter's Rust start offset it can only be a legacy local
+        // offset; rebase it onto the chapter start without discarding data.
+        val chapterStart = pages.firstOrNull { it.chapterIndex == chapterIndex }?.startCharOffset
+        val normalizedOffset = if (chapterStart != null && chapterStart > 0 && charOffset < chapterStart) {
+            chapterStart + charOffset
+        } else {
+            charOffset
+        }
         val inChapter = pages.indexOfFirst {
-            it.chapterIndex == chapterIndex && it.startCharOffset <= charOffset
+            it.chapterIndex == chapterIndex && it.startCharOffset <= normalizedOffset
         }
         if (inChapter >= 0) {
-            // Pick the last page that still starts at or before charOffset.
+            // Pick the last page that still starts at or before normalizedOffset.
             var candidate = inChapter
             while (candidate + 1 < pages.size &&
                 pages[candidate + 1].chapterIndex == chapterIndex &&
-                pages[candidate + 1].startCharOffset <= charOffset
+                pages[candidate + 1].startCharOffset <= normalizedOffset
             ) {
                 candidate += 1
             }
             return candidate
         }
-        val chapterStart = pages.indexOfFirst { it.chapterIndex == chapterIndex }
-        if (chapterStart >= 0) return chapterStart
+        val chapterFirstPage = pages.indexOfFirst { it.chapterIndex == chapterIndex }
+        if (chapterFirstPage >= 0) return chapterFirstPage
         return pages.indexOfFirst { it.chapterIndex >= chapterIndex }.let {
             if (it >= 0) it else 0
         }
@@ -833,6 +910,23 @@ fun LibraryViewModelHost(
                             eventBus.emit(LibraryUiEvent.TextSelected(selection))
                         },
                         onExitReader = { viewModel.exitReader() },
+                        onLayoutRequest = {
+                                widthPx,
+                                heightPx,
+                                fontSizePx,
+                                lineHeight,
+                                codeBlockWrap,
+                                showCodeLineNumbers,
+                            ->
+                            viewModel.requestReaderLayout(
+                                widthPx = widthPx,
+                                heightPx = heightPx,
+                                fontSizePx = fontSizePx,
+                                lineHeight = lineHeight,
+                                codeBlockWrap = codeBlockWrap,
+                                showCodeLineNumbers = showCodeLineNumbers,
+                            )
+                        },
                     )
                 }
                 ReaderOverlayHost(

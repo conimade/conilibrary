@@ -1,7 +1,11 @@
 package com.vplib.ui.reader
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
 import android.util.Log
+import android.view.View
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -33,6 +37,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +48,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -52,23 +59,36 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.abs
+import com.vplib.data.parser.ReaderBlock
 import com.vplib.data.parser.ReaderFontOption
 import com.vplib.data.parser.ReaderFontStore
 import com.vplib.ui.library3d.LibrarySurfaceView
 import com.vplib.data.parser.ReaderPage
+import com.vplib.data.parser.ReaderTextAlign
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -79,6 +99,9 @@ val READER_PARCHMENT = Color(0xFFF3E7D3)
 val READER_INK = Color(0xFF2B2118)
 
 private const val READER_LOG_TAG = "VplibReader"
+
+/** Shared line-height multiplier used by both Rust pagination and Compose. */
+private const val READER_LINE_HEIGHT_MULTIPLIER = 1.55f
 
 /** One chapter entry in the reader's expandable index (table of contents). */
 private data class ReaderIndexEntry(
@@ -107,10 +130,19 @@ fun ReaderContentScreen(
     bookId: ULong = 0u,
     onTextSelected: ((TextSelectionDto) -> Unit)? = null,
     onExitReader: (() -> Unit)? = null,
+    onLayoutRequest: ((
+        widthPx: Float,
+        heightPx: Float,
+        fontSizePx: Float,
+        lineHeight: Float,
+        codeBlockWrap: Boolean,
+        showCodeLineNumbers: Boolean,
+    ) -> Unit)? = null,
 ) {
     val changePage by rememberUpdatedState(onPageChange)
     val notifyTextSelected by rememberUpdatedState(onTextSelected)
     val exitReader by rememberUpdatedState(onExitReader)
+    val requestLayout by rememberUpdatedState(onLayoutRequest)
     val density = LocalDensity.current
     val edgeZonePx = with(density) { 28.dp.toPx() }
     val edgeExitThresholdPx = with(density) { 64.dp.toPx() }
@@ -126,6 +158,30 @@ fun ReaderContentScreen(
     var showCodeLineNumbers by remember { mutableStateOf(fontStore.loadShowCodeLineNumbers()) }
     var fonts by remember { mutableStateOf(fontStore.listFonts()) }
     var showMenu by remember { mutableStateOf(false) }
+    val view = LocalView.current
+    val readerActivity = remember(view) { view.context.findActivity() }
+    DisposableEffect(view, readerActivity) {
+        val window = readerActivity?.window
+        if (window != null) {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        }
+        onDispose {
+            if (window != null) {
+                WindowCompat.getInsetsController(window, view)
+                    .show(WindowInsetsCompat.Type.statusBars())
+                WindowCompat.setDecorFitsSystemWindows(window, true)
+            }
+        }
+    }
+    LaunchedEffect(showMenu, readerActivity, view) {
+        if (readerActivity != null) {
+            setReaderStatusBarVisible(readerActivity, view, showMenu)
+        }
+    }
     var showSettingsPage by remember { mutableStateOf(false) }
     var importStatus by remember { mutableStateOf<String?>(null) }
     var boxOriginInRoot by remember { mutableStateOf(Offset.Zero) }
@@ -205,7 +261,7 @@ fun ReaderContentScreen(
         Log.i(READER_LOG_TAG, "VplibReader: font selected id=${option.id} label=${option.label}")
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(READER_PARCHMENT)
@@ -348,143 +404,177 @@ fun ReaderContentScreen(
                 )
             },
     ) {
-        when {
-            loading -> {
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 24.dp, end = 24.dp, bottom = 4.dp),
+        ) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("reader_page_text"),
+            ) {
+                val availableWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                // The scrollable content column has 2dp vertical padding on both
+                // sides; subtract it from the measured content viewport so Rust
+                // paginates against the exact box Compose actually renders into.
+                val contentVerticalPaddingPx = with(density) { 4.dp.toPx() }
+                val layoutHeightPx = (constraints.maxHeight.toFloat() - contentVerticalPaddingPx)
+                    .coerceAtLeast(1f)
+                LaunchedEffect(
+                    availableWidthPx,
+                    layoutHeightPx,
+                    fontSizeSp,
+                    codeBlockWrap,
+                    showCodeLineNumbers,
                 ) {
-                    CircularProgressIndicator(color = Color(0xFF7A5230))
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = "正在排版正文…",
-                        color = READER_INK,
-                        fontSize = 15.sp,
-                        modifier = Modifier.testTag("reader_loading_text"),
+                    requestLayout?.invoke(
+                        availableWidthPx,
+                        layoutHeightPx,
+                        with(density) { fontSizeSp.sp.toPx() },
+                        READER_LINE_HEIGHT_MULTIPLIER,
+                        codeBlockWrap,
+                        showCodeLineNumbers,
                     )
                 }
-            }
-            error != null -> {
-                Column(
-                    modifier = Modifier.align(Alignment.Center).padding(28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        text = "无法打开正文",
-                        color = READER_INK,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = error,
-                        color = Color(0xFF7A3B2E),
-                        fontSize = 14.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.testTag("reader_error_text"),
-                    )
-                }
-            }
-            page != null -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(start = 24.dp, end = 24.dp, bottom = 4.dp),
-                ) {
-                    BoxWithConstraints(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .testTag("reader_page_text"),
-                    ) {
-                        val availableWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                when {
+                    loading -> {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            CircularProgressIndicator(color = Color(0xFF7A5230))
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "正在排版正文…",
+                                color = READER_INK,
+                                fontSize = 15.sp,
+                                modifier = Modifier.testTag("reader_loading_text"),
+                            )
+                        }
+                    }
+                    error != null -> {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center).padding(28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = "无法打开正文",
+                                color = READER_INK,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = error,
+                                color = Color(0xFF7A3B2E),
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.testTag("reader_error_text"),
+                            )
+                        }
+                    }
+                    page != null -> {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .verticalScroll(rememberScrollState())
                                 .padding(vertical = 2.dp),
                         ) {
-                            pageSegments.forEachIndexed { segmentIndex, segment ->
-                                when (segment) {
-                                    is ReaderPageSegment.Prose -> {
-                                        val prose = page.text.substring(segment.startIndex, segment.endIndex)
-                                        val key = "prose_$segmentIndex"
-                                        Text(
-                                            text = prose,
-                                            color = READER_INK,
-                                            fontFamily = fontFamily,
-                                            fontSize = fontSizeSp.sp,
-                                            lineHeight = (fontSizeSp * 1.65f).sp,
-                                            onTextLayout = { placements.registerLayout(key, it) },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .onGloballyPositioned { coordinates ->
-                                                    placements.registerGeometry(
-                                                        key = key,
-                                                        coordinates = coordinates,
-                                                        charStart = segment.startIndex,
-                                                        selectable = true,
-                                                    )
-                                                }
-                                                .testTag("reader_page_prose"),
-                                        )
-                                    }
-                                    is ReaderPageSegment.Code -> {
-                                        val codeLayout = ReaderCodeLayout.layout(
-                                            text = segment.block.text,
-                                            wrap = codeBlockWrap,
-                                            showLineNumbers = showCodeLineNumbers,
-                                            fontSizePx = with(density) { fontSizeSp.sp.toPx() },
-                                            availableWidthPx = availableWidthPx,
-                                        )
-                                        ReaderCodeBlockView(
-                                            block = segment.block,
-                                            layout = codeLayout,
-                                            fontSizeSp = fontSizeSp,
-                                            codeBlockWrap = codeBlockWrap,
-                                            showLineNumbers = showCodeLineNumbers,
-                                            registry = placements,
-                                            keyPrefix = "code_$segmentIndex",
-                                        )
+                            if (page.blocks.isNotEmpty()) {
+                                ReaderBlocksContent(
+                                    blocks = page.blocks,
+                                    fontFamily = fontFamily,
+                                    fontSizeSp = fontSizeSp.toFloat(),
+                                    codeBlockWrap = codeBlockWrap,
+                                    placements = placements,
+                                )
+                            } else {
+                                pageSegments.forEachIndexed { segmentIndex, segment ->
+                                    when (segment) {
+                                        is ReaderPageSegment.Prose -> {
+                                            val prose = page.text.substring(segment.startIndex, segment.endIndex)
+                                            val key = "prose_$segmentIndex"
+                                            Text(
+                                                text = prose,
+                                                color = READER_INK,
+                                                fontFamily = fontFamily,
+                                                fontSize = fontSizeSp.sp,
+                                                lineHeight = (fontSizeSp * 1.65f).sp,
+                                                onTextLayout = { placements.registerLayout(key, it) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .onGloballyPositioned { coordinates ->
+                                                        placements.registerGeometry(
+                                                            key = key,
+                                                            coordinates = coordinates,
+                                                            charStart = segment.startIndex,
+                                                            selectable = true,
+                                                        )
+                                                    }
+                                                    .testTag("reader_page_prose"),
+                                            )
+                                        }
+                                        is ReaderPageSegment.Code -> {
+                                            val codeLayout = ReaderCodeLayout.layout(
+                                                text = segment.block.text,
+                                                wrap = codeBlockWrap,
+                                                showLineNumbers = showCodeLineNumbers,
+                                                fontSizePx = with(density) { fontSizeSp.sp.toPx() },
+                                                availableWidthPx = availableWidthPx,
+                                            )
+                                            ReaderCodeBlockView(
+                                                block = segment.block,
+                                                layout = codeLayout,
+                                                fontSizeSp = fontSizeSp,
+                                                codeBlockWrap = codeBlockWrap,
+                                                showLineNumbers = showCodeLineNumbers,
+                                                registry = placements,
+                                                keyPrefix = "code_$segmentIndex",
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ReaderFooterAction(
-                            label = "上一页",
-                            enabled = safeIndex > 0,
-                            onClick = { changePage(-1) },
-                            modifier = Modifier.testTag("reader_prev_page"),
-                        )
-                        val chapterPageIndices = remember(pages, safeIndex) {
-                            val chapter = pages.getOrNull(safeIndex)?.chapterIndex
-                            pages.indices.filter { pages[it].chapterIndex == chapter }
-                        }
-                        val chapterPosition = chapterPageIndices.indexOf(safeIndex)
-                        val chapterPageNumber = if (chapterPosition >= 0) chapterPosition + 1 else 1
-                        val chapterPageTotal = chapterPageIndices.size.coerceAtLeast(1)
-                        Text(
-                            text = "第 ${safeIndex + 1} / ${pages.size} 页" +
-                                " · 本章 $chapterPageNumber / $chapterPageTotal 页",
-                            color = Color(0xFF7A5230),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Light,
-                            modifier = Modifier.testTag("reader_page_indicator"),
-                        )
-                        ReaderFooterAction(
-                            label = "下一页",
-                            enabled = safeIndex < pages.size - 1,
-                            onClick = { changePage(1) },
-                            modifier = Modifier.testTag("reader_next_page"),
-                        )
-                    }
                 }
+            }
+            val chapterPageIndices = remember(pages, safeIndex) {
+                val chapter = pages.getOrNull(safeIndex)?.chapterIndex
+                pages.indices.filter { pages[it].chapterIndex == chapter }
+            }
+            val chapterPosition = chapterPageIndices.indexOf(safeIndex)
+            val chapterPageNumber = if (chapterPosition >= 0) chapterPosition + 1 else 1
+            val chapterPageTotal = chapterPageIndices.size.coerceAtLeast(1)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (page != null) 1f else 0f),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ReaderFooterAction(
+                    label = "上一页",
+                    enabled = page != null && safeIndex > 0,
+                    onClick = { changePage(-1) },
+                    modifier = Modifier.testTag("reader_prev_page"),
+                )
+                Text(
+                    text = "第 ${safeIndex + 1} / ${pages.size} 页" +
+                        " · 本章 $chapterPageNumber / $chapterPageTotal 页",
+                    color = Color(0xFF7A5230),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Light,
+                    modifier = Modifier.testTag("reader_page_indicator"),
+                )
+                ReaderFooterAction(
+                    label = "下一页",
+                    enabled = page != null && safeIndex < pages.size - 1,
+                    onClick = { changePage(1) },
+                    modifier = Modifier.testTag("reader_next_page"),
+                )
             }
         }
 
@@ -828,6 +918,22 @@ fun ReaderContentScreen(
     }
 }
 
+/** Shows or hides the system status bar while the L3 reader owns the window. */
+internal fun setReaderStatusBarVisible(activity: Activity, view: View, visible: Boolean) {
+    val controller = WindowCompat.getInsetsController(activity.window, view)
+    if (visible) {
+        controller.show(WindowInsetsCompat.Type.statusBars())
+    } else {
+        controller.hide(WindowInsetsCompat.Type.statusBars())
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 /** Renders one Android code block body with optional gutter/panning. */
 @Composable
 private fun ReaderCodeBlockView(
@@ -1111,6 +1217,175 @@ private fun ReaderFooterAction(
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp),
     )
+}
+
+/**
+ * Renders styled blocks resolved by the Rust `vplib-reader` engine (EPUB CSS
+ * cascade): heading scale/alignment, paragraph first-line indent (2em),
+ * inline bold/italic/colors/code, blockquotes, lists, code blocks and dividers.
+ * Android must not re-implement HTML/CSS parsing in Kotlin.
+ */
+@Composable
+private fun ReaderBlocksContent(
+    blocks: List<ReaderBlock>,
+    fontFamily: FontFamily,
+    fontSizeSp: Float,
+    codeBlockWrap: Boolean,
+    placements: ReaderTextPlacementRegistry,
+) {
+    val density = LocalDensity.current
+    var charCursor = 0
+    blocks.forEachIndexed { blockIndex, block ->
+        val blockCharStart = charCursor
+        charCursor += block.text.length + 1
+        val key = "rust_block_$blockIndex"
+        when (block.kind) {
+            "divider" -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp)
+                        .height(1.dp)
+                        .background(Color(0x557A5230)),
+                )
+            }
+            else -> {
+                val blockScale = (block.fontSizePercent / 100f).coerceIn(0.5f, 4f)
+                val blockFontSizeSp = (fontSizeSp * blockScale).coerceAtLeast(6f)
+                val annotated = buildAnnotatedString {
+                    block.spans.forEach { span ->
+                        val spanColor = if (span.colorHex.isNotBlank()) {
+                            readerColor(span.colorHex, READER_INK)
+                        } else {
+                            Color.Unspecified
+                        }
+                        val spanStyle = SpanStyle(
+                            color = spanColor,
+                            fontWeight = if (span.bold || block.bold) FontWeight.Bold else null,
+                            fontStyle = if (span.italic || block.italic) FontStyle.Italic else null,
+                            fontFamily = if (span.monospace || block.monospace) {
+                                FontFamily.Monospace
+                            } else {
+                                null
+                            },
+                            fontSize = if (span.fontSizePercent != 100f) {
+                                (blockFontSizeSp * span.fontSizePercent / 100f).sp
+                            } else {
+                                androidx.compose.ui.unit.TextUnit.Unspecified
+                            },
+                            baselineShift = when {
+                                span.superscript -> BaselineShift.Superscript
+                                span.subscript -> BaselineShift.Subscript
+                                else -> null
+                            },
+                        )
+                        withStyle(spanStyle) { append(span.text) }
+                    }
+                }
+                val isCode = block.kind == "code" || block.monospace
+                val isBlockquote = block.kind == "blockquote"
+                // Rust computes inter-block gaps from the base font size, not
+                // the scaled heading/code font size, so use the same base here.
+                val topPadding = with(density) {
+                    (fontSizeSp * block.marginTopEm).sp.toDp()
+                }
+                val bottomPadding = with(density) {
+                    (fontSizeSp * block.marginBottomEm).sp.toDp()
+                }
+                val leftPadding = with(density) {
+                    (blockFontSizeSp * block.leftIndentEm).sp.toDp()
+                }
+                val padStart = with(density) { block.paddingLeftPx.toDp() }
+                val padTop = with(density) { block.paddingTopPx.toDp() }
+                val padEnd = with(density) { block.paddingRightPx.toDp() }
+                val padBottom = with(density) { block.paddingBottomPx.toDp() }
+                val borderLeft = with(density) { block.borderLeftPx.toDp() }
+                var textModifier: Modifier = Modifier.fillMaxWidth()
+                if (isCode) {
+                    textModifier = textModifier
+                        .padding(top = topPadding)
+                        .background(Color(0xFFE9DFCF), RoundedCornerShape(6.dp))
+                        .padding(
+                            start = padStart,
+                            top = padTop,
+                            end = padEnd,
+                            bottom = padBottom,
+                        )
+                        .then(
+                            if (!codeBlockWrap) {
+                                Modifier.horizontalScroll(rememberScrollState())
+                            } else {
+                                Modifier
+                            },
+                        )
+                } else if (isBlockquote) {
+                    textModifier = textModifier
+                        .padding(top = topPadding, bottom = bottomPadding)
+                        .background(Color(0x147A5230), RoundedCornerShape(2.dp))
+                        .padding(
+                            start = borderLeft + padStart,
+                            top = padTop,
+                            end = padEnd,
+                            bottom = padBottom,
+                        )
+                } else {
+                    textModifier = textModifier.padding(
+                        start = leftPadding,
+                        top = topPadding,
+                        bottom = bottomPadding,
+                    )
+                }
+                val textAlign = when (block.align) {
+                    ReaderTextAlign.CENTER -> TextAlign.Center
+                    ReaderTextAlign.RIGHT -> TextAlign.End
+                    ReaderTextAlign.JUSTIFY -> TextAlign.Justify
+                    ReaderTextAlign.LEFT -> TextAlign.Start
+                }
+                val firstLineIndent = if (
+                    block.firstLineIndentEm > 0f &&
+                    block.kind != "heading" &&
+                    block.kind != "code"
+                ) {
+                    (blockFontSizeSp * block.firstLineIndentEm).sp
+                } else {
+                    0.sp
+                }
+                Text(
+                    text = annotated,
+                    softWrap = true,
+                    overflow = TextOverflow.Visible,
+                    style = TextStyle(
+                        color = READER_INK,
+                        fontFamily = if (isCode) FontFamily.Monospace else fontFamily,
+                        fontSize = blockFontSizeSp.sp,
+                        lineHeight = (blockFontSizeSp * READER_LINE_HEIGHT_MULTIPLIER).sp,
+                        fontWeight = if (block.bold) FontWeight.Bold else FontWeight.Normal,
+                        fontStyle = if (block.italic) FontStyle.Italic else FontStyle.Normal,
+                        textAlign = textAlign,
+                        textIndent = TextIndent(firstLine = firstLineIndent),
+                    ),
+                    onTextLayout = { placements.registerLayout(key, it) },
+                    modifier = textModifier
+                        .onGloballyPositioned { coordinates ->
+                            placements.registerGeometry(
+                                key = key,
+                                coordinates = coordinates,
+                                charStart = blockCharStart,
+                                selectable = true,
+                            )
+                        }
+                        .testTag("reader_page_prose"),
+                )
+            }
+        }
+    }
+}
+
+private fun readerColor(hex: String, fallback: Color): Color {
+    val raw = hex.trim().removePrefix("#")
+    if (raw.length != 6) return fallback
+    val value = raw.toLongOrNull(16) ?: return fallback
+    return Color(0xFF000000L or value)
 }
 
 /** Maps the persisted font id to a Compose font family. */

@@ -48,6 +48,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import uniffi.vplib.LibraryEventCallback
 import uniffi.vplib.LibrarySnapshotDto
+import uniffi.vplib.ReaderBookDto
 import uniffi.vplib.ReaderThemeDto
 import uniffi.vplib.SyncConflictDto
 import uniffi.vplib.SyncPolicy
@@ -86,6 +87,16 @@ class SyncUiTest {
         }
 
         override fun currentReaderTheme(): ReaderThemeDto = error("unused")
+
+        override fun loadReaderBook(
+            filePath: String,
+            viewportWidth: Double,
+            viewportHeight: Double,
+            fontSize: Double,
+            lineHeight: Double,
+            codeBlockWrap: Boolean,
+            showCodeLineNumbers: Boolean,
+        ): ReaderBookDto = error("unused")
 
         override fun navigateToShelf(shelfId: ULong, bookId: ULong?) = Unit
 
