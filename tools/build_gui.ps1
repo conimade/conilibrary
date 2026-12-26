@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('1', '2', '3')]
+    [ValidateSet('1', '2', '3', '4')]
     [string]$Choice = '',
     [switch]$CheckOnly
 )
@@ -20,7 +20,7 @@ Add-Type -AssemblyName System.Drawing
 function Show-ChoiceDialog {
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'ConiLibrary 构建'
-    $form.ClientSize = New-Object System.Drawing.Size(430, 326)
+    $form.ClientSize = New-Object System.Drawing.Size(430, 380)
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $form.MaximizeBox = $false
@@ -46,8 +46,9 @@ function Show-ChoiceDialog {
     $state = @{ Choice = $null }
     $items = @(
         @{ Number = '1'; Text = '1. 构建 Windows + Android' },
-        @{ Number = '2'; Text = '2. 构建 Windows' },
-        @{ Number = '3'; Text = '3. 构建 Android' }
+        @{ Number = '2'; Text = '2. 构建 Windows（含 NSIS 安装包）' },
+        @{ Number = '3'; Text = '3. 构建 Android' },
+        @{ Number = '4'; Text = '4. 仅构建 Windows（不含 NSIS 安装包）' }
     )
     $y = 84
     foreach ($item in $items) {
@@ -70,7 +71,7 @@ function Show-ChoiceDialog {
 
     $cancel = New-Object System.Windows.Forms.Button
     $cancel.Text = '取消'
-    $cancel.Location = New-Object System.Drawing.Point(326, 270)
+    $cancel.Location = New-Object System.Drawing.Point(326, 324)
     $cancel.Size = New-Object System.Drawing.Size(80, 34)
     $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $form.Controls.Add($cancel)
@@ -1090,7 +1091,7 @@ function Install-AndroidPackages {
 # ---------------------------------------------------------------- dependency list
 
 function Get-RequiredDependencies {
-    param([bool]$IncludeWindows, [bool]$IncludeAndroid)
+    param([bool]$IncludeWindows, [bool]$IncludeAndroid, [bool]$IncludeNsis = $true)
     $deps = @()
 
     $deps += @{
@@ -1126,18 +1127,20 @@ function Get-RequiredDependencies {
     }
 
     if ($IncludeWindows) {
-        $deps += @{
-            Id = 'nsis'
-            Name = 'NSIS（makensis.exe，Windows 安装包打包工具）'
-            Reason = 'Windows 构建完成后会调用 makensis 打包 dist\ConiLibrary-Setup-*.exe 安装包。'
-            InstallDescription = '下载官方 NSIS 3.10 安装程序，以管理员权限静默安装（/S）。'
-            Estimate = '约 30–90 秒'
-            RequiresAdmin = $true
-            Manual = '运行 winget install NSIS.NSIS，或从 https://nsis.sourceforge.io/Download 安装 NSIS，并确保 makensis.exe 在 PATH（或设置 NSIS_MAKENSIS）中。'
-            Check = { Test-Nsis }
-            Install = {
-                param($ui)
-                Install-Nsis -Ui $ui
+        if ($IncludeNsis) {
+            $deps += @{
+                Id = 'nsis'
+                Name = 'NSIS（makensis.exe，Windows 安装包打包工具）'
+                Reason = 'Windows 构建完成后会调用 makensis 打包 dist\ConiLibrary-Setup-*.exe 安装包。'
+                InstallDescription = '下载官方 NSIS 3.10 安装程序，以管理员权限静默安装（/S）。'
+                Estimate = '约 30–90 秒'
+                RequiresAdmin = $true
+                Manual = '运行 winget install NSIS.NSIS，或从 https://nsis.sourceforge.io/Download 安装 NSIS，并确保 makensis.exe 在 PATH（或设置 NSIS_MAKENSIS）中。'
+                Check = { Test-Nsis }
+                Install = {
+                    param($ui)
+                    Install-Nsis -Ui $ui
+                }
             }
         }
         $deps += @{
@@ -1338,15 +1341,19 @@ function Get-BuildJobs {
     param([string]$SelectedChoice)
     $jobs = @()
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '2') {
+    if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '2' -or $SelectedChoice -eq '4') {
         $buildWindows = Join-Path $script:Root 'scripts\build-windows.ps1'
+        $skipInstaller = $SelectedChoice -eq '4'
+        $buildArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildWindows)
+        if ($skipInstaller) { $buildArgs += '-SkipInstaller' }
         $jobs += @{
             Id = 'windows'
-            Title = 'Windows（Release 构建 + NSIS 安装包）'
+            Title = $(if ($skipInstaller) { 'Windows（仅 Release 构建，不含 NSIS 安装包）' } else { 'Windows（Release 构建 + NSIS 安装包）' })
+            SkipInstaller = $skipInstaller
             Steps = @(
                 @{
                     FilePath = $ps
-                    Arguments = (Join-ProcessArguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildWindows))
+                    Arguments = (Join-ProcessArguments $buildArgs)
                     WorkingDirectory = $script:Root
                     Status = '正在构建 Windows 桌面端 ConiLibrary.exe...'
                 }
@@ -1422,7 +1429,9 @@ function Get-ExpectedArtifacts {
     foreach ($job in $Jobs) {
         if ($job.Id -eq 'windows') {
             $artifacts += (Join-Path $script:Root 'rust-core\target\x86_64-pc-windows-msvc\release\ConiLibrary.exe')
-            $artifacts += (Join-Path $script:Root ('dist\ConiLibrary-Setup-' + (Get-AppVersion) + '.exe'))
+            if (-not $job.SkipInstaller) {
+                $artifacts += (Join-Path $script:Root ('dist\ConiLibrary-Setup-' + (Get-AppVersion) + '.exe'))
+            }
         } elseif ($job.Id -eq 'android') {
             $artifacts += (Join-Path $script:Root 'app\build\outputs\apk\debug\app-debug.apk')
             $artifacts += (Join-Path $script:Root 'app\src\main\jniLibs\arm64-v8a\librust_core.so')
@@ -1469,8 +1478,10 @@ function Get-BuildTargetFolders {
         if ($job.Id -eq 'windows') {
             $dir = Join-Path $script:Root 'rust-core\target\x86_64-pc-windows-msvc\release'
             if (Test-Path -LiteralPath $dir) { $folders += $dir }
-            $dist = Join-Path $script:Root 'dist'
-            if (Test-Path -LiteralPath $dist) { $folders += $dist }
+            if (-not $job.SkipInstaller) {
+                $dist = Join-Path $script:Root 'dist'
+                if (Test-Path -LiteralPath $dist) { $folders += $dist }
+            }
         } elseif ($job.Id -eq 'android') {
             $apkDir = Join-Path $script:Root 'app\build\outputs\apk\debug'
             $apkRoot = Join-Path $script:Root 'app\build\outputs\apk'
@@ -1493,12 +1504,13 @@ $script:TempDir = Join-Path $env:TEMP ('conilibrary-build-' + [guid]::NewGuid().
 New-Item -ItemType Directory -Path $script:TempDir -Force | Out-Null
 $script:SdkDir = Get-AndroidSdkDir
 
-$includeWindows = $selected -eq '1' -or $selected -eq '2'
+$includeWindows = $selected -eq '1' -or $selected -eq '2' -or $selected -eq '4'
 $includeAndroid = $selected -eq '1' -or $selected -eq '3'
+$includeNsis = $selected -eq '1' -or $selected -eq '2'
 $exitCode = 0
 
 try {
-    $deps = Get-RequiredDependencies -IncludeWindows $includeWindows -IncludeAndroid $includeAndroid
+    $deps = Get-RequiredDependencies -IncludeWindows $includeWindows -IncludeAndroid $includeAndroid -IncludeNsis $includeNsis
     $envReady = Invoke-EnvironmentSetup -Dependencies $deps
     if (-not $envReady) {
         $exitCode = 1

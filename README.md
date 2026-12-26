@@ -12,10 +12,10 @@
 build.cmd
 ```
 
-- 构建目标：`1` = 全部（Windows + Android）、`2` = Windows、`3` = Android。
-- Windows 目标会执行 Release 构建，并调用 NSIS 生成安装包 `dist\ConiLibrary-Setup-<version>.exe`。
+- 构建目标：`1` = 全部（Windows + Android）、`2` = Windows（含 NSIS 安装包）、`3` = Android、`4` = 仅 Windows（不含 NSIS 安装包）。
+- Windows 的 `1`/`2` 目标会执行 Release 构建，并调用 NSIS 生成安装包 `dist\ConiLibrary-Setup-<version>.exe`；`4` 目标只执行 Release 构建生成 `ConiLibrary.exe`。
 - 图形界面会自动检查构建环境（Rust、MSVC、NSIS、JDK 17+、Android SDK 等），缺失时逐步确认并自动安装。
-- 也支持命令行/CI 非交互模式，例如 `build.cmd 2 -CheckOnly` 仅检查 Windows 构建环境，`build.cmd 3` 执行 Android 构建（不自动安装缺失依赖）。
+- 也支持命令行/CI 非交互模式，例如 `build.cmd 2 -CheckOnly` 仅检查 Windows 构建环境，`build.cmd 3` 执行 Android 构建，`build.cmd 4` 仅构建 Windows 桌面端（不打包 NSIS 安装包）；非交互模式不会自动安装缺失依赖。
 
 ---
 
