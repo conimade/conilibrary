@@ -44,6 +44,9 @@ pub struct EpubBook {
     pub language: Option<String>,
     pub chapters: Vec<EpubChapter>,
     pub next_char_offset: u64,
+    /// Intrinsic pixel dimensions of packaged images keyed by archive path
+    /// (e.g. `OEBPS/images/cover.png`).
+    pub image_sizes: HashMap<String, [u32; 2]>,
 }
 
 struct ManifestItem {
@@ -165,30 +168,9 @@ pub fn load_epub_reader<R: Read + Seek>(reader: R) -> Result<EpubBook, ReaderErr
         }
     }
 
-    // Load every packaged stylesheet (e.g. OEBPS/styles.css) listed in the
-    // manifest so chapters share one cascade.
-    let mut css_items: Vec<&ManifestItem> = manifest
-        .values()
-        .filter(|item| {
-            item.media_type.eq_ignore_ascii_case("text/css")
-                || item.href.to_ascii_lowercase().ends_with(".css")
-        })
-        .collect();
-    css_items.sort_by(|a, b| a.href.cmp(&b.href));
-    let mut combined_css = String::new();
-    for item in css_items {
-        if let Some(css_bytes) = read_entry(&mut archive, &item.href)? {
-            let (css_text, _) = decode_text(&css_bytes);
-            combined_css.push_str(&css_text);
-            combined_css.push('\n');
-        }
-    }
-
-    let mut sanitizer = Sanitizer::new();
-    if !combined_css.trim().is_empty() {
-        sanitizer.add_stylesheet(&combined_css);
-    }
-    let mut chapters = Vec::new();
+    // Read the spine chapters first so stylesheets linked from chapter XHTML
+    // can be collected before sanitizing.
+    let mut chapter_sources: Vec<(String, String, Vec<u8>)> = Vec::new();
     for idref in &spine_ids {
         let Some(item) = manifest.get(idref) else {
             log::warn!("vplib-reader: spine references unknown manifest item {idref}");
@@ -198,25 +180,82 @@ pub fn load_epub_reader<R: Read + Seek>(reader: R) -> Result<EpubBook, ReaderErr
             log::warn!("vplib-reader: spine entry {} is missing from archive", item.href);
             continue;
         };
+        chapter_sources.push((item.id.clone(), item.href.clone(), chapter_bytes));
+    }
+
+    // Load every packaged stylesheet listed in the manifest (e.g.
+    // OEBPS/styles.css) plus every `<link rel="stylesheet">` inside chapter
+    // XHTML, expanding `@import` relative to each stylesheet's own path.
+    let mut stylesheet_paths: Vec<String> = manifest
+        .values()
+        .filter(|item| {
+            item.media_type.eq_ignore_ascii_case("text/css")
+                || item.href.to_ascii_lowercase().ends_with(".css")
+        })
+        .map(|item| item.href.clone())
+        .collect();
+    stylesheet_paths.sort();
+    // Parse intrinsic image dimensions at load time so pagination is stable
+    // on the first layout pass (no async size callback from the renderer).
+    let mut image_sizes = collect_manifest_image_sizes(&mut archive, &manifest)?;
+    for (_, href, chapter_bytes) in &chapter_sources {
+        let (xhtml, _) = decode_text(chapter_bytes);
+        let base_dir = parent_dir(href);
+        for linked in collect_linked_stylesheets(&xhtml) {
+            let resolved = resolve_href(&base_dir, &linked);
+            if !stylesheet_paths.contains(&resolved) {
+                stylesheet_paths.push(resolved);
+            }
+        }
+        for source in collect_image_sources(&xhtml) {
+            let resolved = resolve_href(&base_dir, &source);
+            if image_sizes.contains_key(&resolved) {
+                continue;
+            }
+            if let Some(bytes) = read_entry(&mut archive, &resolved)? {
+                if let Some(dimensions) = image_dimensions(&bytes) {
+                    image_sizes.insert(resolved, dimensions);
+                }
+            }
+        }
+    }
+    let mut combined_css = String::new();
+    let mut visited_stylesheets = std::collections::HashSet::new();
+    for path in &stylesheet_paths {
+        load_stylesheet_with_imports(
+            &mut archive,
+            path,
+            0,
+            &mut visited_stylesheets,
+            &mut combined_css,
+        )?;
+    }
+
+    let mut sanitizer = Sanitizer::new();
+    if !combined_css.trim().is_empty() {
+        sanitizer.add_stylesheet(&combined_css);
+    }
+    let mut chapters = Vec::new();
+    for (id, href, chapter_bytes) in chapter_sources {
         let (xhtml, _) = decode_text(&chapter_bytes);
         let start_char_offset = sanitizer.current_offset();
         let blocks = sanitizer.sanitize(&xhtml);
         let end_char_offset = sanitizer.current_offset();
         let title = toc_titles
-            .get(&item.href)
+            .get(&href)
             .filter(|value| !value.trim().is_empty())
             .cloned()
             .or_else(|| first_heading_text(&blocks))
             .unwrap_or_else(|| {
-                if item.id.trim().is_empty() {
-                    item.href.clone()
+                if id.trim().is_empty() {
+                    href.clone()
                 } else {
-                    item.id.clone()
+                    id.clone()
                 }
             });
         chapters.push(EpubChapter {
-            id: item.id.clone(),
-            href: item.href.clone(),
+            id,
+            href,
             title,
             blocks,
             start_char_offset,
@@ -236,7 +275,427 @@ pub fn load_epub_reader<R: Read + Seek>(reader: R) -> Result<EpubBook, ReaderErr
         language,
         chapters,
         next_char_offset: sanitizer.current_offset(),
+        image_sizes,
     })
+}
+
+/// Returns the `href` values of `<link rel="stylesheet">` tags in an XHTML
+/// document, ignoring external URLs.
+fn collect_linked_stylesheets(xhtml: &str) -> Vec<String> {
+    let lower = xhtml.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut search = 0usize;
+    while let Some(found) = lower[search..].find("<link") {
+        let start = search + found;
+        let Some(close_offset) = lower[start..].find('>') else {
+            break;
+        };
+        let tag = &xhtml[start..start + close_offset];
+        search = start + close_offset + 1;
+        let rel = html_attr(tag, "rel").unwrap_or_default();
+        let is_stylesheet = rel
+            .split_whitespace()
+            .any(|part| part.eq_ignore_ascii_case("stylesheet"));
+        if !is_stylesheet {
+            continue;
+        }
+        let Some(href) = html_attr(tag, "href") else {
+            continue;
+        };
+        let href = href.trim();
+        if href.is_empty() || is_external_url(href) {
+            continue;
+        }
+        out.push(href.to_string());
+    }
+    out
+}
+
+fn is_external_url(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("//")
+}
+
+/// Reads the first occurrence of a quoted/unquoted HTML attribute from a tag
+/// text such as `<link rel="stylesheet" href="../Styles/code.css" />`.
+fn html_attr(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        // Skip the tag name and any `<` / `/` markers.
+        if !(bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' || bytes[index] == b'-') {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'-' || bytes[index] == b':')
+        {
+            index += 1;
+        }
+        let attr_name = &tag[start..index];
+        let mut cursor = index;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'=' {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                let quote = bytes[cursor];
+                cursor += 1;
+                let value_start = cursor;
+                while cursor < bytes.len() && bytes[cursor] != quote {
+                    cursor += 1;
+                }
+                let value = tag[value_start..cursor.min(tag.len())].to_string();
+                if attr_name.eq_ignore_ascii_case(name) {
+                    return Some(value);
+                }
+                index = (cursor + 1).min(bytes.len());
+            } else {
+                let value_start = cursor;
+                while cursor < bytes.len()
+                    && !bytes[cursor].is_ascii_whitespace()
+                    && bytes[cursor] != b'>'
+                    && bytes[cursor] != b'/'
+                {
+                    cursor += 1;
+                }
+                if attr_name.eq_ignore_ascii_case(name) {
+                    return Some(tag[value_start..cursor].to_string());
+                }
+                index = cursor;
+            }
+        } else {
+            if attr_name.eq_ignore_ascii_case(name) {
+                return Some(String::new());
+            }
+            index = cursor.max(start + 1);
+        }
+    }
+    None
+}
+
+struct CssImport {
+    start: usize,
+    end: usize,
+    href: String,
+}
+
+const MAX_STYLESHEET_IMPORT_DEPTH: usize = 8;
+
+/// Loads one stylesheet and recursively inlines its `@import` rules.
+fn load_stylesheet_with_imports<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    path: &str,
+    depth: usize,
+    visited: &mut std::collections::HashSet<String>,
+    out: &mut String,
+) -> Result<(), ReaderError> {
+    let clean = clean_path(path);
+    if depth > MAX_STYLESHEET_IMPORT_DEPTH || !visited.insert(clean.clone()) {
+        return Ok(());
+    }
+    let Some(css_bytes) = read_entry(archive, &clean)? else {
+        log::warn!("vplib-reader: stylesheet {clean} is missing from archive");
+        return Ok(());
+    };
+    let (css_text, _) = decode_text(&css_bytes);
+    let base_dir = parent_dir(&clean);
+    let mut cursor = 0usize;
+    for import in find_css_imports(&css_text) {
+        if import.start < cursor {
+            continue;
+        }
+        out.push_str(&css_text[cursor..import.start]);
+        let imported_path = resolve_href(&base_dir, &import.href);
+        load_stylesheet_with_imports(archive, &imported_path, depth + 1, visited, out)?;
+        out.push('\n');
+        cursor = import.end;
+    }
+    out.push_str(&css_text[cursor..]);
+    out.push('\n');
+    Ok(())
+}
+
+fn find_css_imports(css: &str) -> Vec<CssImport> {
+    let bytes = css.as_bytes();
+    let mut imports = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            match css[index + 2..].find("*/") {
+                Some(offset) => index = index + 2 + offset + 2,
+                None => break,
+            }
+            continue;
+        }
+        if bytes[index] == b'@'
+            && css[index..].len() >= 7
+            && css[index..index + 7].eq_ignore_ascii_case("@import")
+        {
+            let after_keyword = index + 7;
+            let boundary_ok = bytes.get(after_keyword).map_or(true, |byte| {
+                byte.is_ascii_whitespace() || *byte == b'"' || *byte == b'\'' || *byte == b'u' || *byte == b'U'
+            });
+            if boundary_ok {
+                let rest = &css[after_keyword..];
+                let (href, consumed) = parse_css_import_target(rest);
+                let semi = css[after_keyword..]
+                    .find(';')
+                    .map(|offset| after_keyword + offset);
+                let end = match semi {
+                    Some(position) if position >= after_keyword + consumed => position + 1,
+                    _ => after_keyword + consumed,
+                };
+                if let Some(href) = href {
+                    if !href.is_empty() && !is_external_url(&href) {
+                        imports.push(CssImport {
+                            start: index,
+                            end,
+                            href,
+                        });
+                    }
+                }
+                index = end.max(after_keyword);
+                continue;
+            }
+        }
+        index += 1;
+    }
+    imports
+}
+
+/// Parses the URL after `@import`, returning it and how many bytes it spans.
+fn parse_css_import_target(rest: &str) -> (Option<String>, usize) {
+    let trimmed = rest.trim_start();
+    let mut consumed = rest.len() - trimmed.len();
+    if trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"url("))
+    {
+        consumed += 4;
+        let after = &trimmed[4..];
+        let inner = after.trim_start();
+        consumed += after.len() - inner.len();
+        let href = if let Some(stripped) = inner
+            .strip_prefix('"')
+            .or_else(|| inner.strip_prefix('\''))
+        {
+            stripped
+                .find(|ch| ch == '"' || ch == '\'')
+                .map(|end| stripped[..end].to_string())
+        } else {
+            inner
+                .find(|ch: char| ch.is_whitespace() || ch == ')' || ch == ';')
+                .map(|end| inner[..end].to_string())
+        };
+        let closing = inner.find(')').map(|offset| offset + 1).unwrap_or(inner.len());
+        return (href, consumed + closing);
+    }
+    if let Some(stripped) = trimmed
+        .strip_prefix('"')
+        .or_else(|| trimmed.strip_prefix('\''))
+    {
+        if let Some(end) = stripped.find(|ch| ch == '"' || ch == '\'') {
+            let href = stripped[..end].to_string();
+            return (Some(href), consumed + 1 + end + 1);
+        }
+    }
+    let end = trimmed
+        .find(|ch: char| ch.is_whitespace() || ch == ';')
+        .unwrap_or(trimmed.len());
+    (Some(trimmed[..end].to_string()), consumed + end)
+}
+
+/// Returns the `src` values of `<img>` tags in an XHTML document, ignoring
+/// external URLs.
+fn collect_image_sources(xhtml: &str) -> Vec<String> {
+    let lower = xhtml.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut search = 0usize;
+    while let Some(found) = lower[search..].find("<img") {
+        let start = search + found;
+        let Some(close_offset) = lower[start..].find('>') else {
+            break;
+        };
+        let tag = &xhtml[start..start + close_offset];
+        search = start + close_offset + 1;
+        let Some(src) = html_attr(tag, "src") else {
+            continue;
+        };
+        let src = src.trim();
+        if src.is_empty() || is_external_url(src) {
+            continue;
+        }
+        out.push(src.to_string());
+    }
+    out
+}
+
+fn collect_manifest_image_sizes<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    manifest: &HashMap<String, ManifestItem>,
+) -> Result<HashMap<String, [u32; 2]>, ReaderError> {
+    let mut sizes = HashMap::new();
+    for item in manifest.values() {
+        let href = item.href.to_ascii_lowercase();
+        let is_image = item.media_type.to_ascii_lowercase().starts_with("image/")
+            || href.ends_with(".png")
+            || href.ends_with(".jpg")
+            || href.ends_with(".jpeg")
+            || href.ends_with(".gif")
+            || href.ends_with(".webp");
+        if !is_image {
+            continue;
+        }
+        if let Some(bytes) = read_entry(archive, &item.href)? {
+            if let Some(dimensions) = image_dimensions(&bytes) {
+                sizes.insert(item.href.clone(), dimensions);
+            }
+        }
+    }
+    Ok(sizes)
+}
+
+/// Resolves a chapter-local resource `src` (e.g. an image) to an archive path.
+pub(crate) fn resolve_chapter_resource(chapter_href: &str, src: &str) -> String {
+    resolve_href(&parent_dir(chapter_href), src)
+}
+
+/// Parses intrinsic pixel dimensions from PNG / JPEG / GIF / WebP headers.
+pub fn image_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    png_dimensions(bytes)
+        .or_else(|| jpeg_dimensions(bytes))
+        .or_else(|| gif_dimensions(bytes))
+        .or_else(|| webp_dimensions(bytes))
+}
+
+fn valid_image_size(width: u32, height: u32) -> Option<[u32; 2]> {
+    if width == 0 || height == 0 || width > 100_000 || height > 100_000 {
+        None
+    } else {
+        Some([width, height])
+    }
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u24_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 3)?;
+    Some(u32::from(slice[0]) | (u32::from(slice[1]) << 8) | (u32::from(slice[2]) << 16))
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if !bytes.starts_with(&SIGNATURE) {
+        return None;
+    }
+    if bytes.get(12..16) != Some(&b"IHDR"[..]) {
+        return None;
+    }
+    valid_image_size(read_u32_be(bytes, 16)?, read_u32_be(bytes, 20)?)
+}
+
+fn gif_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    valid_image_size(read_u16_le(bytes, 6)? as u32, read_u16_le(bytes, 8)? as u32)
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut offset = 2usize;
+    while offset + 1 < bytes.len() {
+        if bytes[offset] != 0xFF {
+            offset += 1;
+            continue;
+        }
+        let mut marker = *bytes.get(offset + 1)?;
+        while marker == 0xFF {
+            offset += 1;
+            marker = *bytes.get(offset + 1)?;
+        }
+        offset += 2;
+        match marker {
+            // Standalone markers carry no length field.
+            0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let length = read_u16_be(bytes, offset)? as usize;
+        if length < 2 {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            let height = read_u16_be(bytes, offset + 3)? as u32;
+            let width = read_u16_be(bytes, offset + 5)? as u32;
+            return valid_image_size(width, height);
+        }
+        offset += length;
+    }
+    None
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    if bytes.get(..4)? != &b"RIFF"[..] || bytes.get(8..12)? != &b"WEBP"[..] {
+        return None;
+    }
+    let chunk = bytes.get(12..16)?;
+    if chunk.starts_with(b"VP8 ") {
+        if bytes.get(23..26)? != &[0x9D, 0x01, 0x2A][..] {
+            return None;
+        }
+        let width = (read_u16_le(bytes, 26)? & 0x3FFF) as u32;
+        let height = (read_u16_le(bytes, 28)? & 0x3FFF) as u32;
+        return valid_image_size(width, height);
+    }
+    if chunk.starts_with(b"VP8L") {
+        if *bytes.get(20)? != 0x2F {
+            return None;
+        }
+        let bits = read_u32_le(bytes, 21)?;
+        let width = (bits & 0x3FFF) + 1;
+        let height = ((bits >> 14) & 0x3FFF) + 1;
+        return valid_image_size(width, height);
+    }
+    if chunk.starts_with(b"VP8X") {
+        let width = read_u24_le(bytes, 24)? + 1;
+        let height = read_u24_le(bytes, 27)? + 1;
+        return valid_image_size(width, height);
+    }
+    None
 }
 
 fn read_entry<R: Read + Seek>(
@@ -760,5 +1219,166 @@ pre { background-color: #222222; color: #dddddd; padding: 10px 14px; border-radi
         let book = load_epub(&cursor.into_inner()).unwrap();
         assert_eq!(book.chapters.len(), 1);
         assert_eq!(book.chapters[0].title, "导航标题");
+    }
+
+    #[test]
+    fn loads_chapter_linked_and_imported_stylesheets() {
+        let container = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
+        let opf = r#"<package xmlns="http://www.idpf.org/2007/opf">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Styles</dc:title></metadata>
+  <manifest>
+    <item id="c1" href="Text/ch01.xhtml" media-type="application/xhtml+xml"/>
+    <item id="base" href="Styles/base.css" media-type="text/css"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+        let chapter = r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
+  <link rel="stylesheet" href="../Styles/code.css"/>
+</head><body>
+  <pre><code>let x = 1;</code></pre>
+  <p>one</p>
+  <p>two</p>
+</body></html>"#;
+        let base_css = "pre { background-color: #abcdef; }";
+        let code_css = "@import \"tokens.css\";\np + p { font-style: italic; }\npre { border-radius: 9px; }";
+        let tokens_css = "@import \"code.css\";\npre { color: #010203; }\np { text-indent: 2em; }";
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            write_zip_file(&mut zip, "META-INF/container.xml", container.as_bytes(), false);
+            write_zip_file(&mut zip, "OEBPS/content.opf", opf.as_bytes(), false);
+            write_zip_file(&mut zip, "OEBPS/Text/ch01.xhtml", chapter.as_bytes(), false);
+            write_zip_file(&mut zip, "OEBPS/Styles/base.css", base_css.as_bytes(), false);
+            write_zip_file(&mut zip, "OEBPS/Styles/code.css", code_css.as_bytes(), false);
+            write_zip_file(&mut zip, "OEBPS/Styles/tokens.css", tokens_css.as_bytes(), false);
+            zip.finish().unwrap();
+        }
+        let book = load_epub(&cursor.into_inner()).unwrap();
+        assert_eq!(book.chapters.len(), 1);
+        let blocks = &book.chapters[0].blocks;
+
+        let (spans, style) = blocks
+            .iter()
+            .find_map(|block| match block {
+                SemanticBlock::CodeBlock { spans, style, .. } => Some((spans, *style)),
+                _ => None,
+            })
+            .expect("code block must exist");
+        // Manifest stylesheet still applies.
+        assert_eq!(
+            style.background_color,
+            Some(crate::sanitizer::StyleColor::rgba(0xab, 0xcd, 0xef, 255))
+        );
+        // Chapter `<link href="../Styles/code.css">` relative to the chapter.
+        assert_eq!(style.border_radius, 9);
+        // `@import "tokens.css"` resolved relative to code.css (cycles ignored).
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|span| span.style.text_color
+            == Some(crate::sanitizer::StyleColor::rgba(0x01, 0x02, 0x03, 255))));
+
+        let paragraph = |needle: &str| {
+            blocks
+                .iter()
+                .find_map(|block| match block {
+                    SemanticBlock::Paragraph { spans, .. }
+                        if spans.iter().any(|span| span.text.contains(needle)) =>
+                    {
+                        Some(spans)
+                    }
+                    _ => None,
+                })
+                .expect("paragraph must exist")
+        };
+        let one = paragraph("one");
+        let two = paragraph("two");
+        assert!(one.iter().all(|span| !span.style.italic));
+        assert!(two.iter().all(|span| span.style.italic));
+        assert!(one.iter().all(|span| span.style.first_line_indent));
+        assert!(two.iter().all(|span| span.style.first_line_indent));
+    }
+
+    fn sample_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn image_dimensions_reads_png_jpeg_gif_and_webp_headers() {
+        assert_eq!(image_dimensions(&sample_png_header(320, 200)), Some([320, 200]));
+
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&10u16.to_le_bytes());
+        gif.extend_from_slice(&20u16.to_le_bytes());
+        assert_eq!(image_dimensions(&gif), Some([10, 20]));
+
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00,
+            0x64, 0x00, 0xC8, 0x03,
+        ];
+        assert_eq!(image_dimensions(&jpeg), Some([200, 100]));
+
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&[0; 4]);
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8X");
+        webp.extend_from_slice(&[0; 4]);
+        webp.extend_from_slice(&[0, 0, 0, 0]);
+        webp.extend_from_slice(&[0x3F, 0x01, 0x00]);
+        webp.extend_from_slice(&[0x2F, 0x00, 0x00]);
+        assert_eq!(image_dimensions(&webp), Some([320, 48]));
+
+        let mut vp8l = b"RIFF".to_vec();
+        vp8l.extend_from_slice(&[0; 4]);
+        vp8l.extend_from_slice(b"WEBP");
+        vp8l.extend_from_slice(b"VP8L");
+        vp8l.extend_from_slice(&[0; 4]);
+        vp8l.push(0x2F);
+        let bits: u32 = (63) | ((31) << 14);
+        vp8l.extend_from_slice(&bits.to_le_bytes());
+        assert_eq!(image_dimensions(&vp8l), Some([64, 32]));
+
+        assert_eq!(image_dimensions(b"not an image"), None);
+        assert_eq!(image_dimensions(&[]), None);
+    }
+
+    #[test]
+    fn collects_image_sizes_and_maps_them_for_pagination() {
+        let container = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
+        let opf = r#"<package xmlns="http://www.idpf.org/2007/opf">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Images</dc:title></metadata>
+  <manifest>
+    <item id="c1" href="Text/ch01.xhtml" media-type="application/xhtml+xml"/>
+    <item id="cover" href="images/cover.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+        let chapter = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+  <img src="../images/cover.png" width="40" height="40"/>
+</body></html>"#;
+        let png = sample_png_header(320, 200);
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            write_zip_file(&mut zip, "META-INF/container.xml", container.as_bytes(), false);
+            write_zip_file(&mut zip, "OEBPS/content.opf", opf.as_bytes(), false);
+            write_zip_file(&mut zip, "OEBPS/Text/ch01.xhtml", chapter.as_bytes(), false);
+            write_zip_file(&mut zip, "OEBPS/images/cover.png", &png, true);
+            zip.finish().unwrap();
+        }
+        let book = load_epub(&cursor.into_inner()).unwrap();
+        let size = [320u32, 200u32];
+        assert_eq!(book.image_sizes.get("OEBPS/images/cover.png"), Some(&size));
+
+        let paginator_book = crate::paginator::PaginatorBook::from_epub(&book);
+        assert_eq!(
+            paginator_book.chapters[0].image_sizes.get("../images/cover.png"),
+            Some(&size)
+        );
     }
 }

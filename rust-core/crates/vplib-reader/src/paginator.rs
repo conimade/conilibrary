@@ -9,12 +9,12 @@
 //! `char_offset` and forces a page boundary there, so the reader position does
 //! not drift across reflow.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::epub_loader::EpubBook;
+use crate::epub_loader::{resolve_chapter_resource, EpubBook};
 use crate::layout::{
     find_page_for_offset, paginate_chapter_cancellable, LayoutConfig, PageLayout, TextMeasurer,
 };
@@ -32,6 +32,8 @@ pub struct ChapterContent {
     pub blocks: Vec<SemanticBlock>,
     pub start_char_offset: u64,
     pub end_char_offset: u64,
+    /// Intrinsic image sizes keyed by the raw `src` used in `SemanticBlock::Image`.
+    pub image_sizes: HashMap<String, [u32; 2]>,
 }
 
 impl ChapterContent {
@@ -46,6 +48,7 @@ impl ChapterContent {
             blocks,
             start_char_offset: start,
             end_char_offset: end,
+            image_sizes: HashMap::new(),
         }
     }
 }
@@ -65,11 +68,23 @@ impl PaginatorBook {
         let chapters = book
             .chapters
             .iter()
-            .map(|chapter| ChapterContent {
-                title: chapter.title.clone(),
-                blocks: chapter.blocks.clone(),
-                start_char_offset: chapter.start_char_offset,
-                end_char_offset: chapter.end_char_offset,
+            .map(|chapter| {
+                let mut image_sizes = HashMap::new();
+                for block in &chapter.blocks {
+                    if let SemanticBlock::Image { src, .. } = block {
+                        let archive_path = resolve_chapter_resource(&chapter.href, src);
+                        if let Some(dimensions) = book.image_sizes.get(&archive_path) {
+                            image_sizes.insert(src.clone(), *dimensions);
+                        }
+                    }
+                }
+                ChapterContent {
+                    title: chapter.title.clone(),
+                    blocks: chapter.blocks.clone(),
+                    start_char_offset: chapter.start_char_offset,
+                    end_char_offset: chapter.end_char_offset,
+                    image_sizes,
+                }
             })
             .collect();
         Self { chapters }
@@ -84,6 +99,7 @@ impl PaginatorBook {
                 blocks: chapter.blocks.clone(),
                 start_char_offset: chapter.start_char_offset,
                 end_char_offset: chapter.end_char_offset,
+                image_sizes: HashMap::new(),
             })
             .collect();
         Self { chapters }
@@ -587,10 +603,14 @@ fn wait_priority_ready(shared: &Shared, generation: u64) {
 fn compute_job(shared: &Shared, job: &Job) -> Option<Vec<PageLayout>> {
     let chapter = shared.book.chapters.get(job.chapter_index)?;
     let generation = job.generation;
+    let mut config = job.config.clone();
+    for (src, dimensions) in &chapter.image_sizes {
+        config.image_sizes.insert(src.clone(), *dimensions);
+    }
     paginate_chapter_cancellable(
         job.chapter_index,
         &chapter.blocks,
-        &job.config,
+        &config,
         &shared.measurer,
         job.anchor_offset,
         &|| shared.is_cancelled(generation),
@@ -846,5 +866,46 @@ mod tests {
         let summary = paginator.wait_for_all();
         assert_eq!(summary.chapter_pages.len(), 2);
         assert!(summary.total_pages >= 2);
+    }
+
+    #[test]
+    fn paginator_injects_chapter_image_sizes_into_layout() {
+        let mut chapter = ChapterContent::from_blocks(
+            "图",
+            vec![SemanticBlock::Image {
+                src: "images/cover.png".to_string(),
+                // HTML attributes would give a 1:1 box; the header size (2:1)
+                // must win after paginator injection.
+                width: Some(10),
+                height: Some(10),
+                char_offset: 0,
+                char_len: 0,
+            }],
+        );
+        chapter
+            .image_sizes
+            .insert("images/cover.png".to_string(), [400, 200]);
+        let book = Arc::new(PaginatorBook::new(vec![chapter]));
+        let config = LayoutConfig::new(320.0, 560.0, 18.0);
+        let paginator = Paginator::open(book, config, ReadingAnchor::new(0, 0));
+        let page = paginator
+            .current_page()
+            .expect("image page must be ready after open");
+        let image_line = page
+            .lines
+            .iter()
+            .find(|line| {
+                matches!(
+                    line.kind,
+                    crate::layout::LayoutLineKind::Image { .. }
+                )
+            })
+            .expect("page must contain the image line");
+        let ratio = image_line.width / image_line.height;
+        assert!(
+            (ratio - 2.0).abs() < 0.05,
+            "image box must keep the header aspect ratio, got {ratio}"
+        );
+        let _ = paginator.wait_for_all();
     }
 }

@@ -926,31 +926,61 @@ fn compute_element_style(
     node: usize,
     parent_cs: Option<&ComputedStyle>,
 ) -> ComputedStyle {
-    let chain = element_chain(arena, node);
+    let chain = element_chain(arena, node, rules.needs_sibling_context());
     let inline_style = attr_value(arena, node, "style");
     rules.resolve_inherited(&chain, inline_style.as_deref(), parent_cs)
 }
 
-fn element_chain(arena: &DomArena, node: usize) -> Vec<ElementInfo> {
+fn element_chain(arena: &DomArena, node: usize, with_siblings: bool) -> Vec<ElementInfo> {
     let mut chain = Vec::new();
     let mut cursor = Some(node);
     while let Some(current) = cursor {
-        if let NodeData::Element { name, attrs } = &arena.nodes[current].data {
-            let tag = local_tag(name);
-            let id = attrs
-                .iter()
-                .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case("id"))
-                .map(|(_, value)| value.as_str());
-            let class = attrs
-                .iter()
-                .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case("class"))
-                .map(|(_, value)| value.as_str());
-            chain.push(ElementInfo::from_parts(&tag, id, class));
+        if let Some(info) = element_info(arena, current, with_siblings) {
+            chain.push(info);
         }
         cursor = arena.nodes[current].parent;
     }
     chain.reverse();
     chain
+}
+
+/// Builds selector-matching data for one DOM element. Sibling position and
+/// preceding siblings are only collected when the stylesheet needs them.
+fn element_info(arena: &DomArena, node: usize, with_siblings: bool) -> Option<ElementInfo> {
+    let NodeData::Element { name, attrs } = &arena.nodes[node].data else {
+        return None;
+    };
+    let tag = local_tag(name);
+    let id = attrs
+        .iter()
+        .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case("id"))
+        .map(|(_, value)| value.as_str());
+    let class = attrs
+        .iter()
+        .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case("class"))
+        .map(|(_, value)| value.as_str());
+    let mut info = ElementInfo::from_parts(&tag, id, class).with_attributes(attrs);
+    if with_siblings {
+        if let Some(parent) = arena.nodes[node].parent {
+            let siblings: Vec<usize> = arena.nodes[parent]
+                .children
+                .iter()
+                .copied()
+                .filter(|&child| matches!(arena.nodes[child].data, NodeData::Element { .. }))
+                .collect();
+            if let Some(position) = siblings.iter().position(|&child| child == node) {
+                info = info.with_sibling_position(position, siblings.len());
+                if position > 0 {
+                    let previous = siblings[..position]
+                        .iter()
+                        .filter_map(|&child| element_info(arena, child, false))
+                        .collect();
+                    info = info.with_previous_siblings(previous);
+                }
+            }
+        }
+    }
+    Some(info)
 }
 
 fn text_style_from_computed(

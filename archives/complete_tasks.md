@@ -505,3 +505,25 @@
     1. 为行内代码 span 前后增加小间距（约 0.15em），让胶囊背景不压相邻字形。
     2. 划词与命中测试坐标与胶囊范围一致，左右内边距计入命中，不改变字符偏移。
   - **验收标准（DoD）**：单元测试验证行内代码前后间距大于 0，胶囊与相邻字形不重叠；选区高亮仍与字形坐标重合；`cargo check/test --workspace` 通过。
+
+---
+
+## 阶段十三：真实 EPUB 解析补全与视觉打磨（`vplib-reader`）
+
+- [x] **T69：CSS 级联补全（@import、章节内联样式表与复杂选择器）**
+  - **前置依赖**：T21
+  - **目标路径**：`rust-core/crates/vplib-reader/src/{epub_loader.rs,style.rs}`
+  - **实现要求**：
+    1. `epub_loader.rs` 在合并加载 `content.opf` 清单中全部 `text/css`（已有）之外，解析每个章节 XHTML 内的 `<link rel="stylesheet" href="...">`，按章节自身路径相对解析并去重读取；支持 CSS `@import "..."`，按被导入文件相对路径递归解析，并设循环与深度上限。
+    2. `style.rs` 在现有 `tag/class/id/后代/子代 + 行内 style` 级联之外，支持属性选择器（`[attr]` / `[attr=value]`）、常见伪类（`:first-child` / `:last-child` / `:not()`）与兄弟组合器（`+` / `~`），并让 `!important` 按 CSS 优先级生效。
+    3. 不改变 `ComputedStyle` 既有字段语义，既有级联与主题测试保持通过。
+  - **验收标准（DoD）**：单元测试构造 EPUB（`OEBPS/Text/ch01.xhtml` 内 `<link href="../Styles/code.css">`，`code.css` 内 `@import "base.css"`，含 `p + p`、`div.note p`、`pre code` 与 `!important`）并断言样式生效；`cd rust-core && cargo check --workspace && cargo test --workspace` 通过。
+
+- [x] **T70：加载期解析图片原始像素尺寸并接入分页**
+  - **前置依赖**：T64
+  - **目标路径**：`rust-core/crates/vplib-reader/src/{epub_loader.rs,paginator.rs,dual_page.rs}`、`rust-core/crates/vplib-desktop/src/ui/reader_hud.rs`
+  - **实现要求**：
+    1. `epub_loader.rs` 对清单中的图片条目（PNG/JPEG/GIF/WebP）直接解析文件头得到原始像素宽高（纯 Rust，不新增依赖），写入 `EpubBook.image_sizes`；键与 `SemanticBlock::Image.src` 经章节路径规范化后的值一致。
+    2. `PaginatorBook::from_epub` 保留该尺寸表，`Paginator` / `AdaptiveSpreadLayout` 排版时把尺寸写入 `LayoutConfig.image_sizes`，不再依赖调用方或渲染层回传尺寸。
+    3. HTML `width`/`height` 属性保留为回退；缺失图片或文件头解析失败时回退到当前默认占位高度。
+  - **验收标准（DoD）**：单元测试用带真实 PNG/JPEG 文件头的 EPUB 断言 `PageLayout` 中图片矩形保持原始宽高比，且每次排版结果一致、无首帧重排跳页；`cargo check/test --workspace` 通过。
