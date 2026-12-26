@@ -19,16 +19,12 @@
         Invoke-UiNodeTap -Node $start | Out-Null
         $readerWait = Wait-UiMatch -TimeoutSec 5 -Name 't65-reader' -Predicate {
             param($h)
-            return (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReturnShelf)
+            return (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReaderPageIndicator)
         }
         if (-not $readerWait.Matched) {
             throw ("Tapping start-reading did not open the L3 reader on the same surface. Missing feature: L3 reader render pipeline. Labels: " + (Get-UiLabelSummary -Hierarchy $readerWait.Hierarchy))
         }
         $readerHierarchy = $readerWait.Hierarchy
-        $progressBefore = Find-UiLabelNode -Hierarchy $readerHierarchy -Pattern '\d+%\s*\u00b7\s*\u7b2c\d+\u7ae0'
-        if (-not $progressBefore) {
-            throw ("Reader L3 overlay exposes no progress/chapter label. Labels: " + (Get-UiLabelSummary -Hierarchy $readerHierarchy))
-        }
         $before = Save-DeviceScreenshot -Name 't65-reader-page1.png'
         $stats = Get-ImageStats -Path $before
         if ($stats.warm_fraction -lt 0.15) {

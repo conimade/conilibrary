@@ -19,7 +19,7 @@
         Invoke-UiNodeTap -Node $start | Out-Null
         $readerWait = Wait-UiMatch -TimeoutSec 4 -Name 't24-reader' -Predicate {
             param($h)
-            return (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReturnShelf)
+            return (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReaderPageIndicator)
         }
         if (-not $readerWait.Matched) {
             throw ("Tapping start-reading did not open the L3 reader session (missing reader exit bar). Labels: " + (Get-UiLabelSummary -Hierarchy $readerWait.Hierarchy))

@@ -19,16 +19,18 @@
         Invoke-UiNodeTap -Node $start | Out-Null
         $readerWait = Wait-UiMatch -TimeoutSec 4 -Name 't25-reader' -Predicate {
             param($h)
-            return (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReturnShelf)
+            return (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReaderPageIndicator)
         }
         if (-not $readerWait.Matched) {
             throw ("Reader session did not open after start-reading. Labels: " + (Get-UiLabelSummary -Hierarchy $readerWait.Hierarchy))
         }
-        $exitNode = Find-UiLabelNode -Hierarchy $readerWait.Hierarchy -Pattern $script:PatReturnShelf
-        Invoke-UiNodeTap -Node $exitNode | Out-Null
+        # Reader exits back to the shelf via a left-edge inward swipe (no top bar).
+        $readerSurface = Get-UiSurfaceBounds -Hierarchy $readerWait.Hierarchy
+        $swipeY = [int]($readerSurface.Top + $readerSurface.Height * 0.5)
+        Invoke-DeviceSwipe -X1 ([int]($readerSurface.Left + 6)) -Y1 $swipeY -X2 ([int]($readerSurface.Left + $readerSurface.Width * 0.45)) -Y2 $swipeY -DurationMs 220
         $backWait = Wait-UiMatch -TimeoutSec 4 -Name 't25-back' -Predicate {
             param($h)
-            if (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReturnShelf) { return $false }
+            if (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReaderPageIndicator) { return $false }
             if (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatRibbon) { return $true }
             $zero = Find-UiLabelNode -Hierarchy $h -Pattern $script:PatZeroBooks
             $pinned = Find-UiLabelNode -Hierarchy $h -Pattern $script:PatPinnedShelf

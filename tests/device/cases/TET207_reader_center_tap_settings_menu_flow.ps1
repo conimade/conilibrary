@@ -8,6 +8,7 @@ Invoke-TestCase -TaskId 'TET207' -Name 'reader_center_tap_settings_menu_flow' -B
     $patStartReading = '\u5f00\u59cb\u9605\u8bfb'
     $patReturnShelf = '\u8fd4\u56de\u4e66\u67b6'
     $patPageIndicator = '\u7b2c\s*\d+\s*/\s*\d+\s*\u9875'
+    $patIndex = '\u76ee\u5f55\u7d22\u5f15'
     $patSettings = '\u9605\u8bfb\u8bbe\u7f6e'
     $patImportFont = '\u5bfc\u5165\u5b57\u4f53'
     $patFontImported = '\u5df2\u5bfc\u5165\u5b57\u4f53'
@@ -67,9 +68,8 @@ Invoke-TestCase -TaskId 'TET207' -Name 'reader_center_tap_settings_menu_flow' -B
 
     $reader = Wait-UiMatch -TimeoutSec 10 -Name 'tet207-reader' -Predicate {
         param($h)
-        $back = Find-UiLabelNode -Hierarchy $h -Pattern $patReturnShelf
         $page = Find-UiLabelNode -Hierarchy $h -Pattern $patPageIndicator
-        return ($back -and $page)
+        return ($null -ne $page)
     }
     if (-not $reader.Matched) {
         throw ('Reader page did not load (chapter text/pages missing): ' + (Get-UiLabelSummary -Hierarchy $reader.Hierarchy))
@@ -80,8 +80,26 @@ Invoke-TestCase -TaskId 'TET207' -Name 'reader_center_tap_settings_menu_flow' -B
     $centerY = [int]($surface.Top + $surface.Height * 0.5)
     $pageBefore = Save-DeviceScreenshot -Name 'tet207-reader-before-menu.png'
 
-    # Tap the central 30% region: settings menu must appear.
+    # Tap the central 30% region: the index popup appears first.
     Invoke-DeviceTap -X $centerX -Y $centerY
+    $indexMenu = Wait-UiMatch -TimeoutSec 3 -Name 'tet207-index' -Predicate {
+        param($h)
+        return (Find-UiLabelNode -Hierarchy $h -Pattern $patIndex)
+    }
+    if (-not $indexMenu.Matched) {
+        throw ('Centre tap on the reading page did not open the book index popup: ' + (Get-UiLabelSummary -Hierarchy $indexMenu.Hierarchy))
+    }
+    $logOpen = Wait-ForLogMatch -Pattern 'settings menu opened via center tap' -TimeoutSec 2
+    if ($logOpen -notmatch 'settings menu opened via center tap') {
+        throw 'Reader did not log the centre-tap settings-menu open marker.'
+    }
+
+    # Tap the top-right gear icon (content-desc "阅读设置") to enter typography settings.
+    $gear = Find-UiLabelNode -Hierarchy $indexMenu.Hierarchy -Pattern $patSettings
+    if (-not $gear) {
+        throw ('Book index popup exposes no settings gear icon: ' + (Get-UiLabelSummary -Hierarchy $indexMenu.Hierarchy))
+    }
+    Invoke-UiNodeTap -Node $gear | Out-Null
     $menu = Wait-UiMatch -TimeoutSec 3 -Name 'tet207-menu' -Predicate {
         param($h)
         $title = Find-UiLabelNode -Hierarchy $h -Pattern $patSettings
@@ -92,16 +110,12 @@ Invoke-TestCase -TaskId 'TET207' -Name 'reader_center_tap_settings_menu_flow' -B
         return ($title -and $minus -and $plus -and $import -and $song)
     }
     if (-not $menu.Matched) {
-        throw ('Centre tap on the reading page did not open the font settings menu: ' + (Get-UiLabelSummary -Hierarchy $menu.Hierarchy))
+        throw ('Tapping the index gear did not open the font settings page: ' + (Get-UiLabelSummary -Hierarchy $menu.Hierarchy))
     }
     $menuShot = Save-DeviceScreenshot -Name 'tet207-reader-menu-open.png'
     $menuDiff = Compare-DeviceScreenshots -Before $pageBefore -After $menuShot
     if ($menuDiff.changed_fraction -lt 0.05) {
         throw ("Reader settings menu did not visibly change the screen: changed_fraction=$($menuDiff.changed_fraction)")
-    }
-    $logOpen = Wait-ForLogMatch -Pattern 'settings menu opened via center tap' -TimeoutSec 2
-    if ($logOpen -notmatch 'settings menu opened via center tap') {
-        throw 'Reader did not log the centre-tap settings-menu open marker.'
     }
 
     # Font size: A+ increments, A- decrements back.
@@ -225,7 +239,7 @@ Invoke-TestCase -TaskId 'TET207' -Name 'reader_center_tap_settings_menu_flow' -B
     Invoke-DeviceTap -X ([int]($surface2.Left + $surface2.Width * 0.5)) -Y ([int]($surface2.Top + $surface2.Height * 0.18))
     $reopened = Wait-UiMatch -TimeoutSec 3 -Name 'tet207-menu-reopen' -Predicate {
         param($h)
-        return (Find-UiLabelNode -Hierarchy $h -Pattern $patSettings)
+        return (Find-UiLabelNode -Hierarchy $h -Pattern $patIndex)
     }
     if (-not $reopened.Matched) {
         throw 'Centre tap did not reopen the reader settings menu after closing it.'

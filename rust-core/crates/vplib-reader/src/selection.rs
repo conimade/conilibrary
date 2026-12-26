@@ -1137,6 +1137,7 @@ mod tests {
             width: 312.0,
             height: 576.0,
             lines: vec![line1, line2],
+            block_boxes: Vec::new(),
         }
     }
 

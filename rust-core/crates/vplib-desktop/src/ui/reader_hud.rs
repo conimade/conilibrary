@@ -1699,6 +1699,26 @@ fn paint_page_plan(painter: &egui::Painter, plan: &PageRenderPlan) {
     for strip in &plan.gutter_shadow_rects {
         painter.rect_filled(rect_from_reader(&strip.rect), 0.0, egui_color(strip.color));
     }
+    for quad in &plan.decoration_quads {
+        let rect = rect_from_reader(&quad.rect);
+        let radius = quad
+            .corner_radius
+            .max(quad.corner_radius_bottom)
+            .clamp(0.0, 255.0) as u8;
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(radius),
+            egui_color(quad.bg_color),
+        );
+        if quad.border_width > 0.0 && quad.border_color.a > 0 {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(radius),
+                Stroke::new(quad.border_width, egui_color(quad.border_color)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
     for rect in &plan.highlight_rects {
         painter.rect_filled(rect_from_reader(&rect.rect), 2.0, egui_color(rect.color));
     }

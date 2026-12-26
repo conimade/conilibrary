@@ -23,6 +23,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -265,7 +266,7 @@ fun LibraryScreen(
     var showCategoryIndex by remember { mutableStateOf(false) }
     var showPinnedShelf by remember { mutableStateOf(false) }
     var showReadingArea by remember { mutableStateOf(false) }
-    var shelfCategoryId by remember { mutableStateOf(openedShelfCategory) }
+    var shelfCategoryId by rememberSaveable { mutableStateOf(openedShelfCategory) }
     LaunchedEffect(openedShelfCategory) {
         shelfCategoryId = openedShelfCategory
     }

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::time::Instant;
 
+use glam::Vec2;
 use vplib_scene::{HitTarget, L1Camera, LayoutHit, LibraryTopology};
 
 use crate::l1_pass::{screen_point_to_ray, L1Pass};
@@ -401,6 +402,9 @@ pub struct RendererContext {
     l1_samples: u32,
     quality: AdaptiveQuality,
     last_frame: Instant,
+    drag_pointer: Option<Vec2>,
+    drag_last_time_ms: Option<i64>,
+    drag_velocity: Vec2,
 }
 
 impl RendererContext {
@@ -424,6 +428,9 @@ impl RendererContext {
             l1_samples: 0,
             quality: AdaptiveQuality::default(),
             last_frame: Instant::now(),
+            drag_pointer: None,
+            drag_last_time_ms: None,
+            drag_velocity: Vec2::ZERO,
         })
     }
 
@@ -572,20 +579,109 @@ impl RendererContext {
         hit
     }
 
-    pub fn handle_drag(&mut self, dx: f32, dy: f32) {
+    /// Starts a single-finger pan at a logical viewport pixel. Stops inertia
+    /// and keeps the camera locked to the pointer until release.
+    pub fn handle_drag_begin(&mut self, x: f32, y: f32, time_ms: i64) {
         self.notify_activity();
-        let (_, height) = self.current_viewport();
-        self.camera.pan_screen_delta(dx, dy, height, 1.0 / 60.0);
+        if !x.is_finite() || !y.is_finite() {
+            self.drag_pointer = None;
+            return;
+        }
+        self.camera.begin_drag();
+        self.drag_pointer = Some(Vec2::new(x, y));
+        self.drag_last_time_ms = Some(time_ms);
+        self.drag_velocity = Vec2::ZERO;
+    }
+
+    /// Moves the camera so the ground point under the finger stays under the
+    /// finger. Uses exact ray/ground-plane intersection instead of a linear
+    /// pixel-to-world approximation, so the map tracks the finger at any zoom
+    /// level and screen position. The fling velocity is sampled in the
+    /// background and only applied after release.
+    pub fn handle_drag(&mut self, x: f32, y: f32, time_ms: i64) {
+        self.notify_activity();
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        if !self.camera.is_dragging() {
+            self.handle_drag_begin(x, y, time_ms);
+            return;
+        }
+        let current = Vec2::new(x, y);
+        let Some(previous) = self.drag_pointer.replace(current) else {
+            self.drag_last_time_ms = Some(time_ms);
+            return;
+        };
+        let previous_time = self.drag_last_time_ms.replace(time_ms);
+        let (width, height) = self.current_viewport();
+        let delta = self
+            .camera
+            .ground_point_at(previous.x, previous.y, width, height)
+            .zip(self.camera.ground_point_at(current.x, current.y, width, height))
+            .map(|(from, to)| from - to);
+        let Some(delta) = delta.filter(|delta| delta.is_finite()) else {
+            return;
+        };
+        self.camera.pan_world_immediate(delta.x, delta.y);
+
+        let gap_seconds = previous_time
+            .map(|previous_ms| (time_ms.saturating_sub(previous_ms)) as f32 / 1000.0)
+            .filter(|gap| gap.is_finite() && *gap > 0.0);
+        let dt = gap_seconds
+            .map(|gap| gap.clamp(1.0 / 240.0, 0.1))
+            .unwrap_or(1.0 / 60.0);
+        let raw_velocity = delta / dt;
+        if gap_seconds.map(|gap| gap > 0.08).unwrap_or(true) {
+            self.drag_velocity = raw_velocity;
+        } else {
+            self.drag_velocity = self.drag_velocity * 0.35 + raw_velocity * 0.65;
+        }
+    }
+
+    /// Ends a single-finger pan. A recent moving finger launches damped
+    /// inertia; a stale or stationary gesture settles immediately.
+    pub fn handle_drag_end(&mut self, time_ms: i64) {
+        self.notify_activity();
+        let stale = self
+            .drag_last_time_ms
+            .map(|last| time_ms.saturating_sub(last) > 80)
+            .unwrap_or(true);
+        self.drag_pointer = None;
+        self.drag_last_time_ms = None;
+        let velocity = self.drag_velocity;
+        self.drag_velocity = Vec2::ZERO;
+        if stale {
+            self.camera.cancel_drag();
+        } else {
+            self.camera.set_velocity(velocity);
+            self.camera.end_drag();
+        }
+    }
+
+    /// Cancels an in-progress drag without launching inertia (e.g. when a
+    /// second finger starts a pinch).
+    pub fn handle_drag_cancel(&mut self) {
+        self.notify_activity();
+        self.drag_pointer = None;
+        self.drag_last_time_ms = None;
+        self.drag_velocity = Vec2::ZERO;
+        self.camera.cancel_drag();
     }
 
     pub fn handle_pinch(&mut self, scale: f32, focus_x: f32, focus_y: f32) {
         self.notify_activity();
+        // A pinch takes over from any single-finger pan; never let the pan's
+        // release launch a stray fling.
+        self.handle_drag_cancel();
         let (width, height) = self.current_viewport();
         self.camera.pinch(scale, focus_x, focus_y, width, height);
     }
 
     pub fn reset_camera(&mut self) {
         self.notify_activity();
+        self.drag_pointer = None;
+        self.drag_last_time_ms = None;
+        self.drag_velocity = Vec2::ZERO;
         self.camera.reset_north();
         if let Some(aspect) = self.last_aspect {
             self.camera.fit_overview(&self.topology.bounds, aspect);

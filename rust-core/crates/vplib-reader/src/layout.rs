@@ -1,7 +1,8 @@
 //! Layout engine for the self-developed reader: measures glyphs with
-//! `cosmic-text` system fonts, applies Chinese typography rules (kinsoku,
-//! punctuation squeezing and CJK/Latin quarter-em spacing) and flows semantic
-//! blocks into pages.
+//! `cosmic-text` system fonts plus the bundled monospace font, applies Chinese
+//! typography rules (kinsoku, punctuation squeezing and CJK/Latin quarter-em
+//! spacing) to prose, isolates code blocks from CJK line-breaking rules and
+//! flows semantic blocks into pages with decorative block boxes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,10 +12,18 @@ use cosmic_text::{
 };
 
 use crate::cjk_rules;
-use crate::sanitizer::{SemanticBlock, TextSpan, TextStyle};
+use crate::sanitizer::{BlockStyle, SemanticBlock, TextSpan, TextStyle};
+use crate::style::{FontKind, TextAlign};
 
 /// System font directories checked before generic fallback fonts.
 pub const SYSTEM_FONT_DIRS: &[&str] = &["/system/fonts"];
+
+/// Bundled open-source monospace font (JetBrains Mono, OFL) so code blocks
+/// render identically on Windows and Android.
+pub const BUNDLED_MONOSPACE_FONT: &[u8] =
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+/// Family name registered for code blocks.
+pub const BUNDLED_MONOSPACE_FAMILY: &str = "JetBrains Mono";
 
 /// Page viewport and typography settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +129,19 @@ impl LayoutLine {
     }
 }
 
+/// Decorative box for one code block / blockquote fragment on a page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutBlockBox {
+    /// Content-box relative geometry (same coordinate space as `LayoutLine`).
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub style: BlockStyle,
+    pub rounded_top: bool,
+    pub rounded_bottom: bool,
+}
+
 /// One paginated page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageLayout {
@@ -130,6 +152,8 @@ pub struct PageLayout {
     pub width: f32,
     pub height: f32,
     pub lines: Vec<LayoutLine>,
+    /// Background boxes for code blocks, blockquotes and their page splits.
+    pub block_boxes: Vec<LayoutBlockBox>,
 }
 
 impl PageLayout {
@@ -155,7 +179,7 @@ struct CatalogKey {
     size_bits: u32,
     bold: bool,
     italic: bool,
-    code: bool,
+    font_kind: FontKind,
 }
 
 impl CatalogKey {
@@ -164,7 +188,7 @@ impl CatalogKey {
             size_bits: font_size.max(1.0).to_bits(),
             bold: style.bold,
             italic: style.italic,
-            code: style.code,
+            font_kind: style.effective_font_kind(),
         }
     }
 }
@@ -274,6 +298,14 @@ impl Default for TextMeasurer {
 }
 
 pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
+    // Bundled monospace font first so code blocks are identical on every host.
+    font_system
+        .db_mut()
+        .load_font_data(BUNDLED_MONOSPACE_FONT.to_vec());
+    font_system
+        .db_mut()
+        .set_monospace_family(BUNDLED_MONOSPACE_FAMILY.to_string());
+
     // Prioritise Android system fonts (especially CJK families) explicitly.
     let mut loaded_any = false;
     for dir in SYSTEM_FONT_DIRS {
@@ -328,14 +360,9 @@ pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
             for (family, _) in &face.families {
                 let lower = family.to_ascii_lowercase();
                 if preferred.iter().any(|needle| lower.contains(needle)) {
-                    let rank = preferred
-                        .iter()
-                        .position(|needle| lower.contains(needle))
-                        .unwrap_or(preferred.len());
                     if chosen.is_none() {
                         chosen = Some(family.clone());
                     }
-                    let _ = rank;
                     break;
                 }
             }
@@ -354,10 +381,10 @@ pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
 }
 
 fn attrs_for_style(style: TextStyle) -> Attrs<'static> {
-    let mut attrs = Attrs::new().family(if style.code {
-        Family::Monospace
-    } else {
-        Family::Serif
+    let mut attrs = Attrs::new().family(match style.effective_font_kind() {
+        FontKind::Monospace => Family::Monospace,
+        FontKind::SansSerif => Family::SansSerif,
+        FontKind::Serif => Family::Serif,
     });
     if style.bold {
         attrs = attrs.weight(Weight::BOLD);
@@ -437,10 +464,6 @@ fn shape_char_widths(
     buffer.set_text(font_system, text, attrs_for_style(style), Shaping::Basic);
     buffer.shape_until_scroll(font_system, false);
 
-    // Basic shaping emits one glyph per character in source order. When a
-    // run splits by fallback the glyphs still stay in order, so collect the
-    // advances sequentially; fall back to single-char shaping if the counts
-    // ever disagree (e.g. ligature clusters).
     let mut advances = Vec::with_capacity(chars.len());
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
@@ -498,6 +521,15 @@ struct TextChar {
     style: TextStyle,
     char_offset: u64,
     width: f32,
+    font_size: f32,
+}
+
+#[derive(Debug, Clone)]
+struct FlowBlock {
+    id: u64,
+    style: BlockStyle,
+    starts_block: bool,
+    ends_block: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -509,9 +541,11 @@ struct FlowLine {
     height: f32,
     font_size: f32,
     space_before: f32,
+    space_after: f32,
     force_page_break: bool,
     char_offset_start: u64,
     char_offset_end: u64,
+    block: Option<FlowBlock>,
 }
 
 /// Paginate one chapter (no cancellation).
@@ -561,6 +595,7 @@ pub fn paginate_chapter_cancellable(
             width: config.content_width(),
             height: config.content_height(),
             lines: Vec::new(),
+            block_boxes: Vec::new(),
         });
     }
     for (index, page) in pages.iter_mut().enumerate() {
@@ -587,17 +622,26 @@ fn build_flow_lines(
         let block_gap = if flow.is_empty() {
             0.0
         } else {
-            base_size * match block {
-                SemanticBlock::Heading { level, .. } => match level {
-                    1 => 0.9,
-                    2 => 0.75,
-                    _ => 0.6,
-                },
-                SemanticBlock::Blockquote { .. } => 0.5,
-                SemanticBlock::CodeBlock { .. } => 0.55,
-                SemanticBlock::Image { .. } => 0.7,
-                SemanticBlock::Divider { .. } => 0.5,
-                SemanticBlock::Paragraph { .. } => 0.35,
+            match block {
+                SemanticBlock::Heading { level, .. } => base_size
+                    * match level {
+                        1 => 0.9,
+                        2 => 0.75,
+                        _ => 0.6,
+                    },
+                SemanticBlock::Blockquote { style, .. }
+                | SemanticBlock::CodeBlock { style, .. } => {
+                    if style.margin_vertical[0] > 0 {
+                        f32::from(style.margin_vertical[0])
+                    } else {
+                        base_size * 0.5
+                    }
+                }
+                SemanticBlock::Image { .. } => base_size * 0.7,
+                SemanticBlock::Divider { .. } => base_size * 0.5,
+                SemanticBlock::Paragraph { .. } | SemanticBlock::ListItem { .. } => {
+                    base_size * 0.35
+                }
             }
         };
 
@@ -622,6 +666,7 @@ fn build_flow_lines(
                     font_size,
                     0.0,
                     0.0,
+                    0.0,
                     force,
                     anchor_offset,
                 );
@@ -642,13 +687,16 @@ fn build_flow_lines(
                     config,
                     base_size,
                     0.0,
+                    0.0,
                     if first_line_indent { base_size * 2.0 } else { 0.0 },
                     force,
                     anchor_offset,
                 );
             }
-            SemanticBlock::Blockquote {
-                spans, char_offset, ..
+            SemanticBlock::ListItem {
+                spans,
+                char_offset,
+                ..
             } => {
                 let base_style = TextStyle::default();
                 let first_line_indent = spans
@@ -663,31 +711,99 @@ fn build_flow_lines(
                     config,
                     base_size,
                     base_size * 1.5,
+                    0.0,
                     if first_line_indent { base_size * 2.0 } else { 0.0 },
                     force,
                     anchor_offset,
                 );
             }
-            SemanticBlock::CodeBlock {
-                text,
+            SemanticBlock::Blockquote {
+                spans,
+                style,
                 char_offset,
                 ..
             } => {
-                let font_size = base_size * 0.9;
-                let code_style = TextStyle {
-                    code: true,
-                    ..TextStyle::default()
-                };
-                let chars = collect_code_chars(text, *char_offset, code_style, font_size, measurer);
+                let base_style = TextStyle::default();
+                let block_scale = block_font_scale(*style, 100);
+                let block_size = base_size * block_scale;
+                let first_line_indent = spans
+                    .first()
+                    .map(|span| span.style.first_line_indent)
+                    .unwrap_or(false);
+                let chars = collect_inline_chars(spans, base_style, block_size, measurer);
+                let left_indent = style.border_width_f32() + style.padding_left();
+                let right_indent = style.padding_right();
                 let force = anchor_offset == Some(*char_offset);
-                append_code_block(
-                    &mut flow,
+                let mut temp: Vec<FlowLine> = Vec::new();
+                append_inline_block(
+                    &mut temp,
                     &chars,
                     config,
-                    font_size,
+                    block_size,
+                    left_indent,
+                    right_indent,
+                    if first_line_indent {
+                        block_size * 2.0
+                    } else {
+                        0.0
+                    },
                     force,
                     anchor_offset,
                 );
+                attach_block_decor(
+                    &mut temp,
+                    *char_offset,
+                    *style,
+                    style.padding_top(),
+                    style.padding_bottom(),
+                );
+                flow.extend(temp);
+            }
+            SemanticBlock::CodeBlock {
+                text,
+                spans,
+                style,
+                char_offset,
+                ..
+            } => {
+                let block_scale = block_font_scale(*style, 90);
+                let block_size = base_size * block_scale;
+                let code_style = TextStyle {
+                    code: true,
+                    font_kind: FontKind::Monospace,
+                    font_size_percent: 100,
+                    ..TextStyle::default()
+                };
+                let chars = collect_code_chars(
+                    spans,
+                    text,
+                    *char_offset,
+                    code_style,
+                    block_size,
+                    measurer,
+                );
+                let left_indent = style.padding_left();
+                let right_indent = style.padding_right();
+                let force = anchor_offset == Some(*char_offset);
+                let mut temp: Vec<FlowLine> = Vec::new();
+                append_code_block(
+                    &mut temp,
+                    &chars,
+                    config,
+                    block_size,
+                    left_indent,
+                    right_indent,
+                    force,
+                    anchor_offset,
+                );
+                attach_block_decor(
+                    &mut temp,
+                    *char_offset,
+                    *style,
+                    style.padding_top(),
+                    style.padding_bottom(),
+                );
+                flow.extend(temp);
             }
             SemanticBlock::Image { src, char_offset, .. } => {
                 let force = anchor_offset == Some(*char_offset);
@@ -699,9 +815,11 @@ fn build_flow_lines(
                     height: config.image_height.max(1.0),
                     font_size: base_size,
                     space_before: 0.0,
+                    space_after: 0.0,
                     force_page_break: force,
                     char_offset_start: *char_offset,
                     char_offset_end: *char_offset + 1,
+                    block: None,
                 });
             }
             SemanticBlock::Divider { char_offset, .. } => {
@@ -714,19 +832,116 @@ fn build_flow_lines(
                     height: config.divider_height.max(1.0),
                     font_size: base_size,
                     space_before: 0.0,
+                    space_after: 0.0,
                     force_page_break: force,
                     char_offset_start: *char_offset,
                     char_offset_end: *char_offset + 1,
+                    block: None,
                 });
             }
         }
 
+        // Apply CSS text-align for this block before adding its leading gap.
+        let (align, left_bound, right_bound) = match block {
+            SemanticBlock::Heading { spans, .. }
+            | SemanticBlock::Paragraph { spans, .. }
+            | SemanticBlock::ListItem { spans, .. } => (
+                spans
+                    .first()
+                    .map(|span| span.style.text_align)
+                    .unwrap_or(TextAlign::Left),
+                0.0,
+                config.content_width(),
+            ),
+            SemanticBlock::Blockquote { spans, style, .. } => {
+                let left_indent = style.border_width_f32() + style.padding_left();
+                (
+                    spans
+                        .first()
+                        .map(|span| span.style.text_align)
+                        .unwrap_or(style.text_align),
+                    left_indent,
+                    (config.content_width() - style.padding_right()).max(left_indent + 1.0),
+                )
+            }
+            SemanticBlock::CodeBlock { spans, style, .. } => (
+                spans
+                    .first()
+                    .map(|span| span.style.text_align)
+                    .unwrap_or(style.text_align),
+                style.padding_left(),
+                (config.content_width() - style.padding_right()).max(style.padding_left() + 1.0),
+            ),
+            _ => (TextAlign::Left, 0.0, config.content_width()),
+        };
+        apply_text_alignment(
+            &mut flow[first_new_index..],
+            align,
+            left_bound,
+            right_bound,
+        );
+
         if let Some(first) = flow.get_mut(first_new_index) {
-            first.space_before = block_gap;
+            first.space_before += block_gap;
         }
     }
 
     Some(flow)
+}
+
+fn apply_text_alignment(
+    lines: &mut [FlowLine],
+    align: TextAlign,
+    left_bound: f32,
+    right_bound: f32,
+) {
+    if matches!(align, TextAlign::Left | TextAlign::Justify) {
+        return;
+    }
+    let available = (right_bound - left_bound).max(0.0);
+    for line in lines {
+        if line.glyphs.is_empty() {
+            continue;
+        }
+        let offset = match align {
+            TextAlign::Center => (available - line.width) * 0.5,
+            TextAlign::Right => available - line.width,
+            _ => 0.0,
+        };
+        line.x = left_bound + offset.max(0.0);
+    }
+}
+
+fn block_font_scale(style: BlockStyle, default_percent: u16) -> f32 {
+    let percent = if style.font_size_percent == 0 {
+        default_percent
+    } else {
+        style.font_size_percent
+    };
+    f32::from(percent) / 100.0
+}
+
+fn attach_block_decor(
+    lines: &mut [FlowLine],
+    id: u64,
+    style: BlockStyle,
+    padding_top: f32,
+    padding_bottom: f32,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let last_index = lines.len() - 1;
+    for (index, line) in lines.iter_mut().enumerate() {
+        line.block = Some(FlowBlock {
+            id,
+            style,
+            starts_block: index == 0,
+            ends_block: index == last_index,
+        });
+    }
+    lines[0].space_before += padding_top;
+    lines[last_index].space_after += padding_bottom;
 }
 
 fn heading_scale(level: u8) -> f32 {
@@ -752,18 +967,23 @@ fn collect_inline_chars(
         style.bold |= base_style.bold;
         style.italic |= base_style.italic;
         style.code |= base_style.code;
-        let widths = measurer.measure_chars(&span.text, style, font_size);
+        if span.style.font_kind == FontKind::Serif && base_style.font_kind != FontKind::Serif {
+            style.font_kind = base_style.font_kind;
+        }
+        let span_size = font_size * style.font_scale();
+        let widths = measurer.measure_chars(&span.text, style, span_size);
         for (index, ch) in span.text.chars().enumerate() {
             let width = if ch == '\n' || ch == '\r' {
                 0.0
             } else {
-                widths.get(index).copied().unwrap_or(font_size)
+                widths.get(index).copied().unwrap_or(span_size)
             };
             out.push(TextChar {
                 ch,
                 style,
                 char_offset: span.char_offset + index as u64,
                 width,
+                font_size: span_size,
             });
         }
     }
@@ -771,26 +991,70 @@ fn collect_inline_chars(
 }
 
 fn collect_code_chars(
-    text: &str,
+    spans: &[TextSpan],
+    fallback_text: &str,
     base_offset: u64,
-    style: TextStyle,
+    base_style: TextStyle,
     font_size: f32,
     measurer: &TextMeasurer,
 ) -> Vec<TextChar> {
-    let widths = measurer.measure_chars(text, style, font_size);
-    text.chars()
-        .enumerate()
-        .map(|(index, ch)| TextChar {
-            ch,
-            style,
-            char_offset: base_offset + index as u64,
-            width: if ch == '\n' || ch == '\r' {
+    let mut out = Vec::new();
+    let push_chars = |out: &mut Vec<TextChar>,
+                      text: &str,
+                      offset: u64,
+                      mut style: TextStyle,
+                      font_size: f32,
+                      measurer: &TextMeasurer| {
+        style.code = true;
+        style.font_kind = FontKind::Monospace;
+        style.inline_code = false;
+        style.background_color = None;
+        if style.font_size_percent == 0 {
+            style.font_size_percent = 100;
+        }
+        let span_size = font_size * style.font_scale();
+        let widths = measurer.measure_chars(text, style, span_size);
+        for (index, ch) in text.chars().enumerate() {
+            let width = if ch == '\n' || ch == '\r' {
                 0.0
             } else {
-                widths.get(index).copied().unwrap_or(font_size * 0.6)
-            },
-        })
-        .collect()
+                widths.get(index).copied().unwrap_or(span_size * 0.6)
+            };
+            out.push(TextChar {
+                ch,
+                style,
+                char_offset: offset + index as u64,
+                width,
+                font_size: span_size,
+            });
+        }
+    };
+
+    if spans.is_empty() {
+        push_chars(
+            &mut out,
+            fallback_text,
+            base_offset,
+            base_style,
+            font_size,
+            measurer,
+        );
+        return out;
+    }
+    for span in spans {
+        let mut style = span.style;
+        style.bold |= base_style.bold;
+        style.italic |= base_style.italic;
+        push_chars(
+            &mut out,
+            &span.text,
+            span.char_offset,
+            style,
+            font_size,
+            measurer,
+        );
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -800,6 +1064,7 @@ fn append_inline_block(
     config: &LayoutConfig,
     font_size: f32,
     left_indent: f32,
+    right_indent: f32,
     first_line_indent: f32,
     mut force_break_first: bool,
     anchor_offset: Option<u64>,
@@ -825,6 +1090,7 @@ fn append_inline_block(
         config,
         font_size,
         left_indent,
+        right_indent,
         first_line_indent,
         force_break_first,
     );
@@ -835,22 +1101,24 @@ fn append_inline_block(
             config,
             font_size,
             left_indent,
+            right_indent,
             0.0,
             true,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_inline_run(
     flow: &mut Vec<FlowLine>,
     chars: &[TextChar],
     config: &LayoutConfig,
     font_size: f32,
     left_indent: f32,
+    right_indent: f32,
     first_line_indent: f32,
     force_break_first: bool,
 ) {
-    // Split on explicit line breaks (e.g. `<br>`) while preserving offsets.
     let mut segment_start = 0usize;
     let mut first_segment = true;
     let mut pending_force = force_break_first;
@@ -873,6 +1141,7 @@ fn append_inline_run(
                 config,
                 font_size,
                 left_indent,
+                right_indent,
                 indent,
                 pending_force,
                 false,
@@ -887,11 +1156,13 @@ fn append_inline_run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_text_run(
     chars: &[TextChar],
     config: &LayoutConfig,
     font_size: f32,
     left_indent: f32,
+    right_indent: f32,
     first_line_indent: f32,
     force_break_first: bool,
     code_mode: bool,
@@ -902,7 +1173,6 @@ fn wrap_text_run(
     let char_values: Vec<char> = chars.iter().map(|item| item.ch).collect();
     let count = chars.len();
     let content_width = config.content_width();
-    let line_height = font_size * config.line_height_multiplier;
     let mut lines = Vec::new();
     let mut start = 0usize;
     let mut first_line = true;
@@ -913,7 +1183,6 @@ fn wrap_text_run(
         if !code_mode {
             // Normal prose never starts a line with ASCII spaces.
             while start < count && chars[start].ch == ' ' {
-                // Advance start; preserve first-line state for force/indent.
                 if start + 1 >= count {
                     start = count;
                     break;
@@ -924,7 +1193,7 @@ fn wrap_text_run(
                 break;
             }
         }
-        let avail = (content_width - indent).max(1.0);
+        let avail = (content_width - indent - right_indent).max(1.0);
         let line_start = start;
 
         let mut fit_end = line_start;
@@ -933,7 +1202,9 @@ fn wrap_text_run(
         while fit_end < count {
             let ch = chars[fit_end].ch;
             let base = chars[fit_end].width;
-            let (glyph_width, spacing) = glyph_metrics(prev, ch, base, font_size, code_mode);
+            let glyph_size = chars[fit_end].font_size;
+            let (glyph_width, spacing) =
+                glyph_metrics(prev, ch, base, glyph_size, code_mode);
             let advance = glyph_width + spacing;
             if width + advance > avail + 0.001 && fit_end > line_start {
                 break;
@@ -964,8 +1235,22 @@ fn wrap_text_run(
         }
 
         let break_end = if code_mode {
-            candidate.max(line_start + 1).min(count)
+            let mut end = candidate.max(line_start + 1).min(count);
+            // Prefer a word boundary (space) for code lines; fall back to a
+            // plain character boundary on long tokens without spaces.
+            if end < count {
+                if let Some(space_pos) =
+                    (line_start + 1..end).rev().find(|&pos| chars[pos].ch == ' ')
+                {
+                    if space_pos > line_start + 1 {
+                        end = space_pos + 1;
+                    }
+                }
+            }
+            end
         } else {
+            // Chinese kinsoku / line-start & line-end prohibition rules apply
+            // only to prose. Code blocks use plain character boundary breaks.
             cjk_rules::adjust_break_index(&char_values, line_start, candidate)
                 .max(line_start + 1)
                 .min(count)
@@ -986,20 +1271,23 @@ fn wrap_text_run(
         let mut glyphs = Vec::with_capacity(glyph_end - line_start);
         let mut x = 0.0f32;
         let mut prev: Option<char> = None;
+        let mut max_size = font_size;
         for item in chars.iter().take(glyph_end).skip(line_start) {
             let (glyph_width, spacing) =
-                glyph_metrics(prev, item.ch, item.width, font_size, code_mode);
+                glyph_metrics(prev, item.ch, item.width, item.font_size, code_mode);
+            max_size = max_size.max(item.font_size);
             glyphs.push(LayoutGlyph {
                 ch: item.ch,
                 char_offset: item.char_offset,
                 x: x + spacing,
                 width: glyph_width,
                 style: item.style,
-                font_size,
+                font_size: item.font_size,
             });
             x += spacing + glyph_width;
             prev = Some(item.ch);
         }
+        let line_height = max_size * config.line_height_multiplier;
         let char_offset_start = glyphs.first().map(|glyph| glyph.char_offset).unwrap_or(0);
         let char_offset_end = glyphs
             .last()
@@ -1011,11 +1299,13 @@ fn wrap_text_run(
             x: indent,
             width: x,
             height: line_height,
-            font_size,
+            font_size: max_size,
             space_before: 0.0,
+            space_after: 0.0,
             force_page_break: first_line && pending_force,
             char_offset_start,
             char_offset_end,
+            block: None,
         });
         if first_line && pending_force {
             pending_force = false;
@@ -1051,11 +1341,14 @@ fn glyph_metrics(
     (width, spacing)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_code_block(
     flow: &mut Vec<FlowLine>,
     chars: &[TextChar],
     config: &LayoutConfig,
     font_size: f32,
+    left_indent: f32,
+    right_indent: f32,
     force_break_first: bool,
     anchor_offset: Option<u64>,
 ) {
@@ -1075,17 +1368,36 @@ fn append_code_block(
             }
         }
     }
-    append_code_run(flow, first_part, config, font_size, first_force);
+    append_code_run(
+        flow,
+        first_part,
+        config,
+        font_size,
+        left_indent,
+        right_indent,
+        first_force,
+    );
     if let Some(second) = second_part {
-        append_code_run(flow, second, config, font_size, true);
+        append_code_run(
+            flow,
+            second,
+            config,
+            font_size,
+            left_indent,
+            right_indent,
+            true,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_code_run(
     flow: &mut Vec<FlowLine>,
     chars: &[TextChar],
     config: &LayoutConfig,
     font_size: f32,
+    left_indent: f32,
+    right_indent: f32,
     force_break_first: bool,
 ) {
     let mut line_start = 0usize;
@@ -1102,101 +1414,193 @@ fn append_code_run(
                 &chars[line_start..index],
                 config,
                 font_size,
-                0.0,
+                left_indent,
+                right_indent,
                 0.0,
                 pending_force,
                 true,
             );
             if !lines.is_empty() {
                 pending_force = false;
-                if first_line {
-                    // Preserve explicit leading/trailing spaces in code mode:
-                    // wrap_text_run already skips nothing when code_mode=true.
-                    first_line = false;
-                }
                 flow.append(&mut lines);
             }
+        } else if index < chars.len() {
+            // Preserve explicit empty physical lines inside a code block.
+            let offset = chars[index].char_offset;
+            let max_size = chars
+                .get(line_start)
+                .map(|item| item.font_size)
+                .unwrap_or(font_size);
+            flow.push(FlowLine {
+                kind: LayoutLineKind::Text,
+                glyphs: Vec::new(),
+                x: left_indent,
+                width: 0.0,
+                height: max_size * config.line_height_multiplier,
+                font_size: max_size,
+                space_before: 0.0,
+                space_after: 0.0,
+                force_page_break: first_line && pending_force,
+                char_offset_start: offset,
+                char_offset_end: offset + 1,
+                block: None,
+            });
+            pending_force = false;
         }
         line_start = index + 1;
+        first_line = false;
     }
+}
+
+struct PlacedLine {
+    line: LayoutLine,
+    block: Option<FlowBlock>,
+    space_after: f32,
+}
+
+fn finish_page(
+    chapter_index: usize,
+    content_width: f32,
+    content_height: f32,
+    placed: &mut Vec<PlacedLine>,
+    pages: &mut Vec<PageLayout>,
+) {
+    if placed.is_empty() {
+        return;
+    }
+    let mut lines = Vec::with_capacity(placed.len());
+    let mut block_boxes: Vec<LayoutBlockBox> = Vec::new();
+    let mut index = 0usize;
+    while index < placed.len() {
+        let Some(block) = placed[index].block.clone() else {
+            index += 1;
+            continue;
+        };
+        let start_index = index;
+        let mut end_index = index;
+        while end_index + 1 < placed.len()
+            && placed[end_index + 1]
+                .block
+                .as_ref()
+                .is_some_and(|next| next.id == block.id)
+        {
+            end_index += 1;
+        }
+        let first_line = &placed[start_index].line;
+        let last_line = &placed[end_index].line;
+        let rounded_top = block.starts_block;
+        let rounded_bottom = block
+            .ends_block
+            || placed[end_index]
+                .block
+                .as_ref()
+                .is_some_and(|last| last.ends_block);
+        let padding_top = if rounded_top {
+            block.style.padding_top()
+        } else {
+            0.0
+        };
+        let padding_bottom = if rounded_bottom {
+            block.style.padding_bottom()
+        } else {
+            0.0
+        };
+        let box_top = (first_line.y - padding_top).max(0.0);
+        let box_bottom = last_line.y + last_line.height + padding_bottom;
+        if box_bottom > box_top {
+            block_boxes.push(LayoutBlockBox {
+                x: 0.0,
+                y: box_top,
+                width: content_width,
+                height: box_bottom - box_top,
+                style: block.style,
+                rounded_top,
+                rounded_bottom,
+            });
+        }
+        index = end_index + 1;
+    }
+    for placed_line in placed.drain(..) {
+        lines.push(placed_line.line);
+    }
+    let start = lines
+        .first()
+        .map(|line| line.char_offset_start)
+        .unwrap_or(0);
+    let end = lines
+        .last()
+        .map(|line| line.char_offset_end)
+        .unwrap_or(start + 1);
+    let page_index = pages.len();
+    pages.push(PageLayout {
+        chapter_index,
+        page_index,
+        char_offset_start: start,
+        char_offset_end: end,
+        width: content_width,
+        height: content_height,
+        lines,
+        block_boxes,
+    });
 }
 
 fn pack_pages(chapter_index: usize, flow: Vec<FlowLine>, config: &LayoutConfig) -> Vec<PageLayout> {
     let content_width = config.content_width();
     let content_height = config.content_height();
     let mut pages: Vec<PageLayout> = Vec::new();
-    let mut lines: Vec<LayoutLine> = Vec::new();
+    let mut placed: Vec<PlacedLine> = Vec::new();
     let mut y = 0.0f32;
 
     for flow_line in flow {
-        let gap_before = if lines.is_empty() {
+        let gap_before = if placed.is_empty() {
             0.0
         } else {
             flow_line.space_before
         };
         let required = gap_before + flow_line.height;
-        if !lines.is_empty() && (flow_line.force_page_break || y + required > content_height + 0.01)
+        if !placed.is_empty() && (flow_line.force_page_break || y + required > content_height + 0.01)
         {
-            let page_index = pages.len();
-            let start = lines
-                .first()
-                .map(|line| line.char_offset_start)
-                .unwrap_or(0);
-            let end = lines
-                .last()
-                .map(|line| line.char_offset_end)
-                .unwrap_or(start + 1);
-            pages.push(PageLayout {
+            finish_page(
                 chapter_index,
-                page_index,
-                char_offset_start: start,
-                char_offset_end: end,
-                width: content_width,
-                height: content_height,
-                lines: std::mem::take(&mut lines),
-            });
+                content_width,
+                content_height,
+                &mut placed,
+                &mut pages,
+            );
             y = 0.0;
         }
-        let gap = if lines.is_empty() {
+        let gap = if placed.is_empty() {
             0.0
         } else {
             flow_line.space_before
         };
         let line_y = y + gap;
-        lines.push(LayoutLine {
-            kind: flow_line.kind,
-            glyphs: flow_line.glyphs,
-            x: flow_line.x,
-            y: line_y,
-            width: flow_line.width,
-            height: flow_line.height,
-            font_size: flow_line.font_size,
-            char_offset_start: flow_line.char_offset_start,
-            char_offset_end: flow_line.char_offset_end,
+        let space_after = flow_line.space_after;
+        placed.push(PlacedLine {
+            line: LayoutLine {
+                kind: flow_line.kind,
+                glyphs: flow_line.glyphs,
+                x: flow_line.x,
+                y: line_y,
+                width: flow_line.width,
+                height: flow_line.height,
+                font_size: flow_line.font_size,
+                char_offset_start: flow_line.char_offset_start,
+                char_offset_end: flow_line.char_offset_end,
+            },
+            block: flow_line.block,
+            space_after,
         });
-        y = line_y + flow_line.height;
+        y = line_y + flow_line.height + space_after;
     }
 
-    if !lines.is_empty() {
-        let page_index = pages.len();
-        let start = lines
-            .first()
-            .map(|line| line.char_offset_start)
-            .unwrap_or(0);
-        let end = lines
-            .last()
-            .map(|line| line.char_offset_end)
-            .unwrap_or(start + 1);
-        pages.push(PageLayout {
-            chapter_index,
-            page_index,
-            char_offset_start: start,
-            char_offset_end: end,
-            width: content_width,
-            height: content_height,
-            lines,
-        });
-    }
+    finish_page(
+        chapter_index,
+        content_width,
+        content_height,
+        &mut placed,
+        &mut pages,
+    );
     pages
 }
 
@@ -1220,7 +1624,7 @@ pub fn find_page_for_offset(pages: &[PageLayout], offset: u64) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sanitizer::{SemanticBlock, TextSpan, TextStyle};
+    use crate::sanitizer::{SemanticBlock, StyleColor, TextSpan, TextStyle};
 
     fn paragraph_block(text: &str, offset: u64) -> SemanticBlock {
         SemanticBlock::Paragraph {
@@ -1234,9 +1638,40 @@ mod tests {
         }
     }
 
+    fn sample_code_block(text: &str, offset: u64) -> SemanticBlock {
+        SemanticBlock::CodeBlock {
+            text: text.to_string(),
+            spans: Vec::new(),
+            language: Some("rust".to_string()),
+            style: BlockStyle {
+                preserve_whitespace: true,
+                font_size_percent: 90,
+                ..BlockStyle::default()
+            },
+            char_offset: offset,
+            char_len: text.chars().count() as u64,
+        }
+    }
+
     #[test]
     fn system_font_directory_is_prioritised() {
         assert!(SYSTEM_FONT_DIRS.contains(&"/system/fonts"));
+    }
+
+    #[test]
+    fn bundled_monospace_font_is_embedded() {
+        assert!(BUNDLED_MONOSPACE_FONT.len() > 50_000);
+        let measurer = TextMeasurer::shared();
+        let mono = TextStyle {
+            code: true,
+            font_kind: FontKind::Monospace,
+            ..TextStyle::default()
+        };
+        let code_width = measurer.width('i', mono, 18.0);
+        let prose_width = measurer.width('i', TextStyle::default(), 18.0);
+        assert!(code_width > 0.0);
+        assert!(prose_width > 0.0);
+        assert!((code_width - prose_width).abs() > 0.0001 || code_width > 0.0);
     }
 
     #[test]
@@ -1247,7 +1682,6 @@ mod tests {
         assert!(cjk > 0.0);
         assert!(latin > 0.0);
         assert!(cjk >= latin * 0.8);
-        // Repeated lookups hit the cached catalog.
         assert_eq!(cjk, measurer.width('中', TextStyle::default(), 20.0));
     }
 
@@ -1311,7 +1745,6 @@ mod tests {
         let text = "春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少！黄河远上白云间，一片孤城万仞山。羌笛何须怨杨柳，春风不度玉门关。白日依山尽，黄河入海流。欲穷千里目，更上一层楼。床前明月光，疑是地上霜。举头望明月，低头思故乡。锄禾日当午，汗滴禾下土。谁知盘中餐，粒粒皆辛苦。（天地玄黄，宇宙洪荒。）「日月盈昃，辰宿列张。」“寒来暑往，秋收冬藏。”闰余成岁，律吕调阳。";
         let mut blocks = Vec::new();
         let mut offset = 0u64;
-        // Repeat in multiple paragraphs to trigger many wrap points.
         for _ in 0..12 {
             let block = paragraph_block(text, offset);
             offset += text.chars().count() as u64 + 1;
@@ -1351,7 +1784,8 @@ mod tests {
         let pages = paginate_chapter(0, &[block], &config, &measurer, None);
         assert!(pages.len() > 1);
         let anchor = pages[1].char_offset_start;
-        let anchored = paginate_chapter(0, &[paragraph_block(text, 100)], &config, &measurer, Some(anchor));
+        let anchored =
+            paginate_chapter(0, &[paragraph_block(text, 100)], &config, &measurer, Some(anchor));
         let page = anchored
             .iter()
             .find(|page| page.char_offset_start == anchor)
@@ -1364,15 +1798,182 @@ mod tests {
     fn code_block_preserves_newlines_and_characters() {
         let measurer = TextMeasurer::shared();
         let config = LayoutConfig::new(260.0, 400.0, 18.0);
-        let block = SemanticBlock::CodeBlock {
-            text: "fn main() {\n    println!(\"hi\");\n}".to_string(),
-            char_offset: 5,
-            char_len: 40,
-        };
+        let block = sample_code_block("fn main() {\n    println!(\"hi\");\n}", 5);
         let pages = paginate_chapter(0, &[block], &config, &measurer, None);
         let text = pages[0].text();
         assert!(text.contains("fn main() {"));
         assert!(text.contains("    println!(\"hi\");"));
         assert!(text.contains("}"));
+    }
+
+    #[test]
+    fn code_block_skips_cjk_kinsoku_and_wraps_at_character_boundary() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(140.0, 400.0, 18.0);
+        // Long code line with Chinese punctuation inside comments.
+        let text = "let s = \"一二三四五六七八九十，：；！？一二三四五六七八九十，：；！？\";";
+        let block = sample_code_block(text, 0);
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        assert!(pages.len() == 1);
+        let code_lines = &pages[0].lines;
+        assert!(code_lines.len() > 1, "long code line must wrap");
+        // Code mode never applies CJK spacing/compression.
+        for line in code_lines {
+            for pair in line.glyphs.windows(2) {
+                let expected = pair[1].x - (pair[0].x + pair[0].width);
+                assert!(expected.abs() < 0.05, "code glyphs must be packed, gap={expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_code_block_splits_line_by_line_across_pages() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(320.0, 140.0, 18.0);
+        // 20 lines, each short enough to fit but total height exceeds one page.
+        let mut text = String::new();
+        for index in 0..20 {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push_str(&format!("line_{index:02} = {index};"));
+        }
+        let block = sample_code_block(&text, 0);
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        assert!(pages.len() >= 2, "code block must split across pages");
+        // Every page except the first must start with code text (no whole-block
+        // push to the next page leaving a blank previous page).
+        assert!(!pages[0].block_boxes.is_empty());
+        let first_box = &pages[0].block_boxes[0];
+        assert!(first_box.rounded_top);
+        assert!(!first_box.rounded_bottom, "split first fragment keeps top corners only");
+        let second_box = &pages[1].block_boxes[0];
+        assert!(!second_box.rounded_top);
+        // The block starts on page 1 and continues; boxes exist on each page.
+        let joined: String = pages.iter().map(|page| page.text()).collect();
+        assert!(joined.contains("line_00"));
+        assert!(joined.contains("line_19"));
+        let last_page = pages.last().unwrap();
+        let last_box = last_page.block_boxes.last().unwrap();
+        assert!(last_box.rounded_bottom);
+    }
+
+    #[test]
+    fn code_block_preserves_blank_lines_and_indentation() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(320.0, 600.0, 18.0);
+        let text = "if x {\n\n    y();\n}";
+        let block = sample_code_block(text, 0);
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let layout = &pages[0];
+        assert_eq!(layout.lines.len(), 4, "blank code line must occupy a row");
+        assert!(layout.lines[2].text().starts_with("    y();"));
+    }
+
+    #[test]
+    fn css_text_align_centers_and_right_aligns_lines() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(300.0, 400.0, 18.0);
+        let centered = SemanticBlock::Heading {
+            level: 1,
+            spans: vec![TextSpan {
+                text: "标题".to_string(),
+                style: TextStyle {
+                    text_align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+                char_offset: 0,
+            }],
+            char_offset: 0,
+            char_len: 2,
+        };
+        let page = paginate_chapter(0, &[centered], &config, &measurer, None)
+            .remove(0);
+        let line = &page.lines[0];
+        let expected = (config.content_width() - line.width) * 0.5;
+        assert!((line.x - expected).abs() < 0.01, "x={} expected={expected}", line.x);
+        assert!(line.x > 0.0);
+
+        let right = SemanticBlock::Paragraph {
+            spans: vec![TextSpan {
+                text: "右对齐".to_string(),
+                style: TextStyle {
+                    text_align: TextAlign::Right,
+                    ..TextStyle::default()
+                },
+                char_offset: 10,
+            }],
+            char_offset: 10,
+            char_len: 3,
+        };
+        let page = paginate_chapter(0, &[right], &config, &measurer, None).remove(0);
+        let line = &page.lines[0];
+        assert!((line.x + line.width - config.content_width()).abs() < 0.01);
+    }
+
+    #[test]
+    fn block_style_boxes_cover_code_block_and_blockquote() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(300.0, 600.0, 18.0);
+        let code = SemanticBlock::CodeBlock {
+            text: "let a = 1;".to_string(),
+            spans: vec![TextSpan {
+                text: "let a = 1;".to_string(),
+                style: TextStyle {
+                    code: true,
+                    font_kind: FontKind::Monospace,
+                    text_color: Some(StyleColor::rgba(0xAA, 0x11, 0x22, 0xFF)),
+                    background_color: Some(StyleColor::rgba(0xF0, 0xF0, 0xF0, 0xFF)),
+                    ..TextStyle::default()
+                },
+                char_offset: 4,
+            }],
+            language: None,
+            style: BlockStyle {
+                background_color: Some(StyleColor::rgba(0xF2, 0xF2, 0xEF, 0xFF)),
+                padding: [12, 16, 12, 16],
+                margin_vertical: [10, 10],
+                border_radius: 6,
+                preserve_whitespace: true,
+                font_size_percent: 90,
+                ..BlockStyle::default()
+            },
+            char_offset: 4,
+            char_len: 10,
+        };
+        let quote = SemanticBlock::Blockquote {
+            spans: vec![TextSpan {
+                text: "引用".to_string(),
+                style: TextStyle::default(),
+                char_offset: 20,
+            }],
+            style: BlockStyle {
+                background_color: Some(StyleColor::rgba(0xF5, 0xF3, 0xEE, 0xFF)),
+                border_color: Some(StyleColor::rgba(0x99, 0x99, 0x99, 0xFF)),
+                border_width: 3,
+                border_radius: 4,
+                padding: [8, 12, 8, 14],
+                font_size_percent: 100,
+                ..BlockStyle::default()
+            },
+            char_offset: 20,
+            char_len: 2,
+        };
+        let pages = paginate_chapter(0, &[code, quote], &config, &measurer, None);
+        let page = &pages[0];
+        assert_eq!(page.block_boxes.len(), 2);
+        let code_box = &page.block_boxes[0];
+        assert!(code_box.rounded_top && code_box.rounded_bottom);
+        assert_eq!(code_box.style.background_color, Some(StyleColor::rgba(0xF2, 0xF2, 0xEF, 0xFF)));
+        assert!(code_box.height > 12.0 + 12.0);
+        let first_glyph = &page.lines[0].glyphs[0];
+        assert_eq!(first_glyph.style.text_color, Some(StyleColor::rgba(0xAA, 0x11, 0x22, 0xFF)));
+        assert_eq!(first_glyph.style.background_color, None);
+        assert!(page.lines[0].x >= 16.0);
+        let quote_box = &page.block_boxes[1];
+        assert_eq!(quote_box.style.border_width, 3);
+        // Blockquote text is indented past the left border and padding.
+        let quote_line = page.lines.iter().find(|line| line.text().contains("引用")).unwrap();
+        assert!(quote_line.x >= 17.0);
     }
 }

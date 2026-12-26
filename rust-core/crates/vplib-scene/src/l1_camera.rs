@@ -39,6 +39,11 @@ pub struct L1Camera {
     distance: f32,
     pitch_radians: f32,
     velocity: Vec2,
+    /// True while a finger/pointer is actively dragging the map.
+    ///
+    /// Inertia is sampled from drag motion and only integrated after release,
+    /// so the map stays locked to the finger while it is down.
+    dragging: bool,
     default_focus: Vec2,
     focus_min: Vec2,
     focus_max: Vec2,
@@ -78,6 +83,7 @@ impl L1Camera {
             distance: DEFAULT_VIEW_DISTANCE,
             pitch_radians: DEFAULT_PITCH_DEGREES.to_radians(),
             velocity: Vec2::ZERO,
+            dragging: false,
             default_focus,
             focus_min,
             focus_max,
@@ -187,10 +193,110 @@ impl L1Camera {
         self.projection_matrix(aspect) * self.view_matrix()
     }
 
+    /// Projects a viewport pixel onto the ground plane (`y = 0`) and returns
+    /// its world-space X/Z coordinates. Returns `None` for invalid inputs or a
+    /// ray that does not point down at the floor.
+    pub fn ground_point_at(
+        &self,
+        screen_x: f32,
+        screen_y: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) -> Option<Vec2> {
+        if !screen_x.is_finite()
+            || !screen_y.is_finite()
+            || !viewport_width.is_finite()
+            || !viewport_height.is_finite()
+            || viewport_width <= 0.0
+            || viewport_height <= 0.0
+        {
+            return None;
+        }
+        let inverse = self.view_projection(viewport_width / viewport_height).inverse();
+        if !inverse
+            .to_cols_array()
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return None;
+        }
+        let ndc_x = (screen_x / viewport_width) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (screen_y / viewport_height) * 2.0;
+        let near = inverse.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+        let far = inverse.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        let direction = far - near;
+        if !near.is_finite()
+            || !direction.is_finite()
+            || direction.length_squared() <= 1.0e-12
+            || direction.y >= -1.0e-6
+        {
+            return None;
+        }
+        let t = -near.y / direction.y;
+        if !t.is_finite() || t <= 0.0 {
+            return None;
+        }
+        let hit = near + direction * t;
+        if hit.is_finite() {
+            Some(Vec2::new(hit.x, hit.z))
+        } else {
+            None
+        }
+    }
+
     fn clamp_focus(&self, focus: Vec2) -> Vec2 {
         let x = focus.x.clamp(self.focus_min.x, self.focus_max.x);
         let z = focus.y.clamp(self.focus_min.y, self.focus_max.y);
         Vec2::new(x, z)
+    }
+
+    /// Applies an immediate pan (focus delta in world X/Z) without touching
+    /// the inertia velocity. Used while a drag is active so the map follows
+    /// the pointer exactly.
+    pub fn pan_world_immediate(&mut self, delta_x: f32, delta_z: f32) {
+        if !delta_x.is_finite() || !delta_z.is_finite() {
+            return;
+        }
+        let desired = self.focus + Vec2::new(delta_x, delta_z);
+        self.focus = self.clamp_focus(desired);
+    }
+
+    /// Replaces the inertia velocity, clamped to the maximum fling speed.
+    pub fn set_velocity(&mut self, velocity: Vec2) {
+        if !velocity.is_finite() {
+            self.velocity = Vec2::ZERO;
+            return;
+        }
+        let speed = velocity.length();
+        self.velocity = if speed > MAX_DRAG_SPEED {
+            velocity * (MAX_DRAG_SPEED / speed)
+        } else {
+            velocity
+        };
+    }
+
+    /// Marks the start of a drag gesture: stops any previous inertia and
+    /// suppresses inertia integration until [`L1Camera::end_drag`].
+    pub fn begin_drag(&mut self) {
+        self.velocity = Vec2::ZERO;
+        self.dragging = true;
+    }
+
+    /// Ends a drag gesture, keeping the sampled velocity so inertia continues
+    /// naturally after release.
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
+    }
+
+    /// Cancels a drag gesture (multi-touch switch, cancel, mode change) without
+    /// launching inertial movement.
+    pub fn cancel_drag(&mut self) {
+        self.dragging = false;
+        self.velocity = Vec2::ZERO;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
     }
 
     /// Applies an immediate pan (focus delta in world X/Z) and updates the
@@ -199,8 +305,7 @@ impl L1Camera {
         if !delta_x.is_finite() || !delta_z.is_finite() {
             return;
         }
-        let desired = self.focus + Vec2::new(delta_x, delta_z);
-        self.focus = self.clamp_focus(desired);
+        self.pan_world_immediate(delta_x, delta_z);
         let dt = if dt_seconds.is_finite() && dt_seconds > 0.0 {
             dt_seconds.clamp(1.0 / 240.0, 0.25)
         } else {
@@ -208,13 +313,10 @@ impl L1Camera {
         };
         let mut velocity = Vec2::new(delta_x, delta_z) / dt;
         let speed = velocity.length();
-        if speed > MAX_DRAG_SPEED {
-            velocity = velocity * (MAX_DRAG_SPEED / speed);
-        }
         if !speed.is_finite() {
             velocity = Vec2::ZERO;
         }
-        self.velocity = velocity;
+        self.set_velocity(velocity);
     }
 
     /// Converts a single-finger pixel drag into a focus delta. Dragging right
@@ -257,6 +359,11 @@ impl L1Camera {
 
     /// Advances damped inertial panning by `dt_seconds`.
     pub fn update(&mut self, dt_seconds: f32) {
+        // While the pointer is down the map is driven directly by drag deltas
+        // and must not also integrate the sampled fling velocity.
+        if self.dragging {
+            return;
+        }
         if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
             return;
         }
@@ -337,6 +444,7 @@ impl L1Camera {
         self.focus = self.default_focus;
         self.distance = DEFAULT_VIEW_DISTANCE;
         self.velocity = Vec2::ZERO;
+        self.dragging = false;
     }
 }
 
@@ -488,6 +596,94 @@ mod tests {
         let eye = camera.eye_position();
         assert!((eye.x - camera.focus_point().x).abs() < 1e-5);
         assert!(eye.z > camera.focus_point().z);
+    }
+
+    #[test]
+    fn ground_point_at_inverts_view_projection_for_portrait_and_landscape() {
+        let bounds = LibraryTopology::generate_l1().bounds;
+        for (width, height) in [(1080.0_f32, 2203.0_f32), (2203.0_f32, 1080.0_f32)] {
+            let mut camera = L1Camera::new(bounds);
+            camera.fit_overview(&bounds, width / height);
+            let vp = camera.view_projection(width / height);
+            for (x, y) in [
+                (width * 0.5, height * 0.5),
+                (width * 0.2, height * 0.3),
+                (width * 0.8, height * 0.7),
+            ] {
+                let ground = camera
+                    .ground_point_at(x, y, width, height)
+                    .expect("screen point should hit the ground plane");
+                let ndc = vp.project_point3(Vec3::new(ground.x, 0.0, ground.y));
+                let projected_x = (ndc.x * 0.5 + 0.5) * width;
+                let projected_y = (1.0 - (ndc.y * 0.5 + 0.5)) * height;
+                assert!(
+                    (projected_x - x).abs() < 0.05 && (projected_y - y).abs() < 0.05,
+                    "roundtrip mismatch at ({x}, {y}) -> {ground:?} -> ({projected_x}, {projected_y})"
+                );
+            }
+            assert!(camera.ground_point_at(0.0, 0.0, 0.0, height).is_none());
+            assert!(camera.ground_point_at(f32::NAN, 0.0, width, height).is_none());
+        }
+    }
+
+    #[test]
+    fn anchored_drag_keeps_ground_point_under_finger_and_ignores_inertia_while_held() {
+        let bounds = LibraryTopology::generate_l1().bounds;
+        let mut camera = L1Camera::new(bounds);
+        let (width, height) = (1080.0_f32, 2203.0_f32);
+        camera.fit_overview(&bounds, width / height);
+        camera.begin_drag();
+
+        let mut pointer = Vec2::new(420.0, 1000.0);
+        for step in 0..24 {
+            let from = pointer;
+            let to = Vec2::new(from.x + 7.0, from.y + 4.0);
+            let anchored = camera.ground_point_at(from.x, from.y, width, height).unwrap();
+            let under_target = camera.ground_point_at(to.x, to.y, width, height).unwrap();
+            let delta = anchored - under_target;
+            camera.pan_world_immediate(delta.x, delta.y);
+
+            let after = camera.ground_point_at(to.x, to.y, width, height).unwrap();
+            assert!(
+                (after - anchored).length() < 1.0e-2,
+                "step {step}: ground point drifted by {:?}",
+                after - anchored
+            );
+            let held = camera.focus_xz();
+            camera.update(1.0 / 60.0);
+            assert_eq!(
+                camera.focus_xz(),
+                held,
+                "inertia must not move the map while the finger is down"
+            );
+            pointer = to;
+        }
+    }
+
+    #[test]
+    fn drag_inertia_only_starts_after_release_and_cancel_drops_it() {
+        let bounds = LibraryTopology::generate_l1().bounds;
+        let mut camera = L1Camera::new(bounds);
+        camera.begin_drag();
+        camera.pan_world_immediate(-3.0, 0.0);
+        camera.set_velocity(Vec2::new(-30.0, 0.0));
+        let held = camera.focus_xz();
+        camera.update(1.0 / 60.0);
+        assert_eq!(camera.focus_xz(), held);
+
+        camera.end_drag();
+        camera.update(1.0 / 60.0);
+        let released = camera.focus_xz();
+        assert!(released.x < held.x);
+
+        camera.begin_drag();
+        camera.set_velocity(Vec2::new(-30.0, 0.0));
+        camera.cancel_drag();
+        let cancelled = camera.focus_xz();
+        for _ in 0..30 {
+            camera.update(1.0 / 60.0);
+        }
+        assert_eq!(camera.focus_xz(), cancelled);
     }
 
     #[test]

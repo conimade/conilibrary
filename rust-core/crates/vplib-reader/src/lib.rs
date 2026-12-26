@@ -11,6 +11,7 @@ pub mod pdf_bridge;
 pub mod render_pass;
 pub mod sanitizer;
 pub mod selection;
+pub mod style;
 pub mod txt_loader;
 
 pub use cjk_rules::{
@@ -30,8 +31,9 @@ pub use dual_page::{
 };
 pub use epub_loader::{load_epub, load_epub_reader, EpubBook, EpubChapter, ReaderError};
 pub use layout::{
-    find_page_for_offset, paginate_chapter, paginate_chapter_cancellable, LayoutConfig,
-    LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout, TextMeasurer, SYSTEM_FONT_DIRS,
+    find_page_for_offset, paginate_chapter, paginate_chapter_cancellable, LayoutBlockBox,
+    LayoutConfig, LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout, TextMeasurer,
+    BUNDLED_MONOSPACE_FAMILY, BUNDLED_MONOSPACE_FONT, SYSTEM_FONT_DIRS,
 };
 pub use paginator::{
     AnchorRelocation, BookPaginationSummary, ChapterContent, Paginator, PaginatorBook,
@@ -42,14 +44,18 @@ pub use pdf_bridge::{
     PDF_PIXEL_FORMAT_BGRA8888, PDF_PIXEL_FORMAT_RGBA8888,
 };
 pub use render_pass::{
-    build_page_plan, expand_wavy_stroke, ColoredRect, HighlightRange,
+    build_page_plan, expand_wavy_stroke, ColoredRect, DecorationQuad, HighlightRange,
     ImagePlacement, ImageUploadError, PageContent, PageCurlState, PageCurlUniform, PageRenderPlan,
     PageTurnMode, PaperStyle, ReaderChrome, ReaderRenderPass, ReaderTheme, Rect, RgbaColor,
     TextLinePlan, TextRole, TextSpanPlan, ThemeError, WaveSegment, WavyStroke,
     WavyUnderlineRange, DEFAULT_WAVE_AMPLITUDE, DEFAULT_WAVE_THICKNESS,
-    DEFAULT_WAVE_WAVELENGTH, FOOTER_BAR_HEIGHT, HEADER_BAR_HEIGHT, PAGE_CURL_WGSL,
+    DEFAULT_WAVE_WAVELENGTH, FOOTER_BAR_HEIGHT, HEADER_BAR_HEIGHT, PAGE_CURL_WGSL, QUAD_WGSL,
 };
-pub use sanitizer::{sanitize_xhtml, Sanitizer, SemanticBlock, TextSpan, TextStyle};
+pub use sanitizer::{
+    sanitize_xhtml, BlockKind, BlockStyle, Sanitizer, SemanticBlock, StyleColor, TextSpan,
+    TextStyle,
+};
+pub use style::{BorderSpec, ComputedStyle, ElementInfo, FontKind, StyleRuleMap, TextAlign};
 pub use selection::{
     segment_cjk_run, GlyphHitBox, GlyphHitBoxIndex, HandleKind, LineHitBoxes,
     ReaderTextSelection, SelectionController, SelectionHandle, SelectionRange, SelectionState,

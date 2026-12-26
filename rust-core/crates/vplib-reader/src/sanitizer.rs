@@ -1,33 +1,114 @@
 //! XHTML semantic sanitizer for EPUB chapters.
 //!
-//! The sanitizer parses chapter XHTML with `html5ever`, parses inline and
-//! embedded CSS declarations with `lightningcss`, removes all hard-coded
-//! colours/backgrounds, and emits a small semantic block tree.
+//! The sanitizer parses chapter XHTML with `html5ever`, resolves the
+//! lightweight CSS cascade from [`crate::style`] (packaged stylesheets,
+//! `<style>` blocks and inline `style` attributes), and emits a semantic block
+//! tree with whitespace-safe code blocks, structured quotes, styled spans and
+//! continuous global character offsets.
 
 use std::borrow::Cow;
+
 use html5ever::interface::{
     Attribute, ElementFlags, ExpandedName, NextParserState, NodeOrText, QualName, QuirksMode,
     TreeSink,
 };
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{parse_document, ParseOpts};
-use lightningcss::declaration::DeclarationBlock;
-use lightningcss::printer::PrinterOptions;
-use lightningcss::properties::font::{
-    AbsoluteFontWeight, FontFamily, FontStyle, FontWeight, GenericFontFamily,
-};
-use lightningcss::properties::Property;
-use lightningcss::rules::CssRule;
-use lightningcss::stylesheet::{ParserOptions, StyleSheet};
-use lightningcss::traits::{ToCss, Zero};
+
+use crate::style::{ComputedStyle, ElementInfo, FontKind, StyleRuleMap, TextAlign};
+
+/// RGBA colour stored as sRGB bytes (integers keep the IR `Eq`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StyleColor(pub [u8; 4]);
+
+impl StyleColor {
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self([r, g, b, a])
+    }
+
+    pub fn from_rgba_f32(color: [f32; 4]) -> Self {
+        let channel = |value: f32| -> u8 {
+            (value.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        Self([
+            channel(color[0]),
+            channel(color[1]),
+            channel(color[2]),
+            channel(color[3]),
+        ])
+    }
+
+    pub fn to_rgba_f32(self) -> [f32; 4] {
+        [
+            f32::from(self.0[0]) / 255.0,
+            f32::from(self.0[1]) / 255.0,
+            f32::from(self.0[2]) / 255.0,
+            f32::from(self.0[3]) / 255.0,
+        ]
+    }
+
+    /// Relative luminance in `0.0..=1.0` (sRGB weighted).
+    pub fn luminance(self) -> f32 {
+        (0.299 * f32::from(self.0[0])
+            + 0.587 * f32::from(self.0[1])
+            + 0.114 * f32::from(self.0[2]))
+            / 255.0
+    }
+}
 
 /// Character formatting retained after sanitizing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextStyle {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
     pub first_line_indent: bool,
+    pub font_kind: FontKind,
+    /// Font size relative to the block base font in percent (`0` = 100).
+    pub font_size_percent: u16,
+    pub text_color: Option<StyleColor>,
+    pub background_color: Option<StyleColor>,
+    /// True for `<code>` outside `<pre>` (rendered as a background capsule).
+    pub inline_code: bool,
+    /// CSS text-align inherited from the element.
+    pub text_align: TextAlign,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            bold: false,
+            italic: false,
+            code: false,
+            first_line_indent: false,
+            font_kind: FontKind::Serif,
+            font_size_percent: 100,
+            text_color: None,
+            background_color: None,
+            inline_code: false,
+            text_align: TextAlign::Left,
+        }
+    }
+}
+
+impl TextStyle {
+    /// Relative font scale (`1.0` = 100%).
+    pub fn font_scale(&self) -> f32 {
+        if self.font_size_percent == 0 {
+            1.0
+        } else {
+            f32::from(self.font_size_percent) / 100.0
+        }
+    }
+
+    /// Effective font family class.
+    pub fn effective_font_kind(&self) -> FontKind {
+        if self.code {
+            FontKind::Monospace
+        } else {
+            self.font_kind
+        }
+    }
 }
 
 /// One styled run of text with a global character offset.
@@ -36,6 +117,63 @@ pub struct TextSpan {
     pub text: String,
     pub style: TextStyle,
     pub char_offset: u64,
+}
+
+/// Block-level box style for code blocks and blockquotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlockStyle {
+    pub background_color: Option<StyleColor>,
+    pub border_color: Option<StyleColor>,
+    pub border_width: u16,
+    pub border_radius: u16,
+    /// Top, right, bottom, left padding in pixels.
+    pub padding: [u16; 4],
+    /// Top, bottom margin in pixels.
+    pub margin_vertical: [u16; 2],
+    /// Base font size in percent (`0` = block default).
+    pub font_size_percent: u16,
+    pub preserve_whitespace: bool,
+    pub text_align: TextAlign,
+}
+
+impl BlockStyle {
+    pub fn padding_top(&self) -> f32 {
+        f32::from(self.padding[0])
+    }
+
+    pub fn padding_right(&self) -> f32 {
+        f32::from(self.padding[1])
+    }
+
+    pub fn padding_bottom(&self) -> f32 {
+        f32::from(self.padding[2])
+    }
+
+    pub fn padding_left(&self) -> f32 {
+        f32::from(self.padding[3])
+    }
+
+    pub fn border_width_f32(&self) -> f32 {
+        f32::from(self.border_width)
+    }
+}
+
+/// Coarse semantic block kind exposed to layout and render layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockKind {
+    Heading {
+        level: u8,
+    },
+    Paragraph,
+    CodeBlock {
+        language: Option<String>,
+    },
+    Blockquote,
+    ListItem {
+        ordered: bool,
+        index: usize,
+    },
+    Divider,
 }
 
 /// Clean semantic block emitted by the sanitizer.
@@ -54,11 +192,22 @@ pub enum SemanticBlock {
     },
     Blockquote {
         spans: Vec<TextSpan>,
+        style: BlockStyle,
         char_offset: u64,
         char_len: u64,
     },
     CodeBlock {
         text: String,
+        spans: Vec<TextSpan>,
+        language: Option<String>,
+        style: BlockStyle,
+        char_offset: u64,
+        char_len: u64,
+    },
+    ListItem {
+        ordered: bool,
+        index: usize,
+        spans: Vec<TextSpan>,
         char_offset: u64,
         char_len: u64,
     },
@@ -80,6 +229,7 @@ impl SemanticBlock {
             | SemanticBlock::Paragraph { char_offset, .. }
             | SemanticBlock::Blockquote { char_offset, .. }
             | SemanticBlock::CodeBlock { char_offset, .. }
+            | SemanticBlock::ListItem { char_offset, .. }
             | SemanticBlock::Image { char_offset, .. }
             | SemanticBlock::Divider { char_offset, .. } => *char_offset,
         }
@@ -91,6 +241,7 @@ impl SemanticBlock {
             | SemanticBlock::Paragraph { char_len, .. }
             | SemanticBlock::Blockquote { char_len, .. }
             | SemanticBlock::CodeBlock { char_len, .. }
+            | SemanticBlock::ListItem { char_len, .. }
             | SemanticBlock::Image { char_len, .. }
             | SemanticBlock::Divider { char_len, .. } => *char_len,
         }
@@ -100,8 +251,37 @@ impl SemanticBlock {
         match self {
             SemanticBlock::Heading { spans, .. }
             | SemanticBlock::Paragraph { spans, .. }
-            | SemanticBlock::Blockquote { spans, .. } => spans,
+            | SemanticBlock::Blockquote { spans, .. }
+            | SemanticBlock::CodeBlock { spans, .. }
+            | SemanticBlock::ListItem { spans, .. } => spans,
             _ => &[],
+        }
+    }
+
+    pub fn block_kind(&self) -> Option<BlockKind> {
+        match self {
+            SemanticBlock::Heading { level, .. } => Some(BlockKind::Heading { level: *level }),
+            SemanticBlock::Paragraph { .. } => Some(BlockKind::Paragraph),
+            SemanticBlock::Blockquote { .. } => Some(BlockKind::Blockquote),
+            SemanticBlock::CodeBlock { language, .. } => Some(BlockKind::CodeBlock {
+                language: language.clone(),
+            }),
+            SemanticBlock::ListItem {
+                ordered, index, ..
+            } => Some(BlockKind::ListItem {
+                ordered: *ordered,
+                index: *index,
+            }),
+            SemanticBlock::Divider { .. } => Some(BlockKind::Divider),
+            SemanticBlock::Image { .. } => None,
+        }
+    }
+
+    pub fn block_style(&self) -> Option<BlockStyle> {
+        match self {
+            SemanticBlock::Blockquote { style, .. }
+            | SemanticBlock::CodeBlock { style, .. } => Some(*style),
+            _ => None,
         }
     }
 }
@@ -111,6 +291,7 @@ impl SemanticBlock {
 #[derive(Debug, Clone, Default)]
 pub struct Sanitizer {
     next_char_offset: u64,
+    stylesheet: StyleRuleMap,
 }
 
 impl Sanitizer {
@@ -122,15 +303,22 @@ impl Sanitizer {
         self.next_char_offset
     }
 
+    /// Registers a packaged EPUB stylesheet (e.g. `OEBPS/styles.css`).
+    pub fn add_stylesheet(&mut self, css: &str) {
+        self.stylesheet.extend_from_css(css);
+    }
+
     pub fn sanitize(&mut self, xhtml: &str) -> Vec<SemanticBlock> {
         let arena = parse_document(DomArena::new(), ParseOpts::default()).one(xhtml);
         let mut css = String::new();
         collect_css_text(&arena, arena.document, &mut css);
-        let rules = parse_stylesheet_rules(&css);
+        let mut rules = self.stylesheet.clone();
+        if !css.trim().is_empty() {
+            rules.extend_from_css(&css);
+        }
 
         let mut blocks = Vec::new();
-        let root_style = TextStyle::default();
-        self.process_container(&arena, &rules, arena.document, root_style, &mut blocks);
+        self.process_container(&arena, &rules, arena.document, None, &mut blocks);
         blocks
     }
 
@@ -140,7 +328,12 @@ impl Sanitizer {
             text: text.to_string(),
             style: TextStyle::default(),
         }];
-        self.emit_inline_block(InlineBlockKind::Paragraph, raw, TextStyle::default())
+        self.emit_inline_block(
+            InlineBlockKind::Paragraph,
+            raw,
+            TextStyle::default(),
+            false,
+        )
     }
 
     /// Append a heading block (used by the TXT loader).
@@ -153,25 +346,30 @@ impl Sanitizer {
             InlineBlockKind::Heading(level.clamp(1, 6)),
             raw,
             TextStyle::default(),
+            false,
         )
     }
 
     fn process_container(
         &mut self,
         arena: &DomArena,
-        rules: &[CssStyleRule],
+        rules: &StyleRuleMap,
         node: usize,
-        parent_style: TextStyle,
+        node_cs: Option<&ComputedStyle>,
         out: &mut Vec<SemanticBlock>,
     ) {
+        let container_style = node_cs
+            .map(block_text_style)
+            .unwrap_or_else(TextStyle::default);
+        let preserve = node_cs.is_some_and(|cs| cs.preserve_whitespace);
         let mut pending: Vec<InlineItem> = Vec::new();
         let children = arena.nodes[node].children.clone();
         for child in children {
             match &arena.nodes[child].data {
                 NodeData::Text(text) => {
                     pending.push(InlineItem::Span(RawSpan {
-                        text: text.clone(),
-                        style: parent_style,
+                        text: normalize_text(text, preserve),
+                        style: container_style,
                     }));
                 }
                 NodeData::Element { name, .. } => {
@@ -183,12 +381,21 @@ impl Sanitizer {
                         self.flush_inline_items(
                             &mut pending,
                             InlineBlockKind::Paragraph,
-                            parent_style,
+                            container_style,
+                            preserve,
                             out,
                         );
-                        self.process_block(arena, rules, child, &tag, parent_style, out);
+                        self.process_block(arena, rules, child, &tag, node_cs, out);
                     } else {
-                        collect_inline_items(arena, rules, child, parent_style, &mut pending);
+                        collect_inline_items(
+                            arena,
+                            rules,
+                            child,
+                            node_cs,
+                            None,
+                            preserve,
+                            &mut pending,
+                        );
                     }
                 }
                 _ => {}
@@ -197,7 +404,8 @@ impl Sanitizer {
         self.flush_inline_items(
             &mut pending,
             InlineBlockKind::Paragraph,
-            parent_style,
+            container_style,
+            preserve,
             out,
         );
     }
@@ -205,10 +413,10 @@ impl Sanitizer {
     fn process_block(
         &mut self,
         arena: &DomArena,
-        rules: &[CssStyleRule],
+        rules: &StyleRuleMap,
         node: usize,
         tag: &str,
-        parent_style: TextStyle,
+        parent_cs: Option<&ComputedStyle>,
         out: &mut Vec<SemanticBlock>,
     ) {
         if tag == "img" {
@@ -223,55 +431,242 @@ impl Sanitizer {
             out.push(self.make_divider());
             return;
         }
+
+        let cs = compute_element_style(arena, rules, node, parent_cs);
+
         if tag == "pre" {
-            let mut text = String::new();
-            collect_raw_text(arena, node, &mut text);
-            let trimmed = trim_code_newlines(&text);
-            if let Some(block) = self.emit_code_block(trimmed) {
+            if let Some(block) = self.collect_code_block(arena, rules, node, &cs) {
                 out.push(block);
             }
             return;
         }
 
-        let element_style = compute_element_style(arena, rules, node, parent_style);
         if let Some(level) = heading_level(tag) {
+            let style = block_text_style(&cs);
             let mut items = Vec::new();
-            collect_children_inline(arena, rules, node, element_style, &mut items);
+            collect_children_inline(
+                arena,
+                rules,
+                node,
+                Some(&cs),
+                None,
+                cs.preserve_whitespace,
+                &mut items,
+            );
             self.flush_inline_items(
                 &mut items,
                 InlineBlockKind::Heading(level),
-                element_style,
+                style,
+                cs.preserve_whitespace,
                 out,
             );
             return;
         }
 
         if tag == "blockquote" {
+            self.process_blockquote(arena, rules, node, &cs, out);
+            return;
+        }
+
+        if tag == "ul" || tag == "ol" {
+            self.process_list(arena, rules, node, tag == "ol", &cs, out);
+            return;
+        }
+
+        if tag == "li" {
+            let style = block_text_style(&cs);
             let mut items = Vec::new();
-            collect_children_inline(arena, rules, node, element_style, &mut items);
+            collect_children_inline(
+                arena,
+                rules,
+                node,
+                Some(&cs),
+                None,
+                cs.preserve_whitespace,
+                &mut items,
+            );
             self.flush_inline_items(
                 &mut items,
-                InlineBlockKind::Blockquote,
-                element_style,
+                InlineBlockKind::ListItem {
+                    ordered: false,
+                    index: 1,
+                },
+                style,
+                cs.preserve_whitespace,
                 out,
             );
             return;
         }
 
         if is_block_container(tag) {
-            self.process_container(arena, rules, node, element_style, out);
+            self.process_container(arena, rules, node, Some(&cs), out);
             return;
         }
 
-        // Paragraph and any other blockleaf.
+        // Paragraph and any other block leaf.
+        let style = block_text_style(&cs);
         let mut items = Vec::new();
-        collect_children_inline(arena, rules, node, element_style, &mut items);
+        collect_children_inline(
+            arena,
+            rules,
+            node,
+            Some(&cs),
+            None,
+            cs.preserve_whitespace,
+            &mut items,
+        );
         self.flush_inline_items(
             &mut items,
             InlineBlockKind::Paragraph,
-            element_style,
+            style,
+            cs.preserve_whitespace,
             out,
         );
+    }
+
+    fn process_blockquote(
+        &mut self,
+        arena: &DomArena,
+        rules: &StyleRuleMap,
+        node: usize,
+        cs: &ComputedStyle,
+        out: &mut Vec<SemanticBlock>,
+    ) {
+        let block_style = block_style_from_computed(cs, 100, false);
+        let text_style = block_text_style(cs);
+        let mut pending: Vec<InlineItem> = Vec::new();
+        let children = arena.nodes[node].children.clone();
+        for child in children {
+            let is_nested_block = match &arena.nodes[child].data {
+                NodeData::Element { name, .. } => {
+                    let tag = local_tag(name);
+                    !is_skip_tag(&tag) && is_block_element(&tag)
+                }
+                _ => false,
+            };
+            if is_nested_block {
+                self.flush_inline_items(
+                    &mut pending,
+                    InlineBlockKind::Blockquote(block_style),
+                    text_style,
+                    false,
+                    out,
+                );
+                if let NodeData::Element { name, .. } = &arena.nodes[child].data {
+                    let tag = local_tag(name);
+                    self.process_block(arena, rules, child, &tag, Some(cs), out);
+                }
+            } else {
+                collect_inline_items(
+                    arena,
+                    rules,
+                    child,
+                    Some(cs),
+                    None,
+                    cs.preserve_whitespace,
+                    &mut pending,
+                );
+            }
+        }
+        self.flush_inline_items(
+            &mut pending,
+            InlineBlockKind::Blockquote(block_style),
+            text_style,
+            cs.preserve_whitespace,
+            out,
+        );
+    }
+
+    fn process_list(
+        &mut self,
+        arena: &DomArena,
+        rules: &StyleRuleMap,
+        node: usize,
+        ordered: bool,
+        cs: &ComputedStyle,
+        out: &mut Vec<SemanticBlock>,
+    ) {
+        let mut index = 0usize;
+        let children = arena.nodes[node].children.clone();
+        for child in children {
+            let NodeData::Element { name, .. } = &arena.nodes[child].data else {
+                continue;
+            };
+            if local_tag(name) != "li" {
+                continue;
+            }
+            index += 1;
+            let li_cs = compute_element_style(arena, rules, child, Some(cs));
+            let style = block_text_style(&li_cs);
+            let mut items = Vec::new();
+            collect_children_inline(
+                arena,
+                rules,
+                child,
+                Some(&li_cs),
+                None,
+                li_cs.preserve_whitespace,
+                &mut items,
+            );
+            self.flush_inline_items(
+                &mut items,
+                InlineBlockKind::ListItem { ordered, index },
+                style,
+                li_cs.preserve_whitespace,
+                out,
+            );
+        }
+    }
+
+    fn collect_code_block(
+        &mut self,
+        arena: &DomArena,
+        rules: &StyleRuleMap,
+        node: usize,
+        cs: &ComputedStyle,
+    ) -> Option<SemanticBlock> {
+        let mut raw: Vec<RawSpan> = Vec::new();
+        let base_style = pre_text_style(cs);
+        for &child in &arena.nodes[node].children {
+            collect_pre_node(arena, rules, child, cs, base_style, &mut raw);
+        }
+        let mut spans = normalize_code_spans(raw);
+        if spans.is_empty() {
+            return None;
+        }
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        if text.is_empty() {
+            return None;
+        }
+        let start = self.next_char_offset;
+        let mut cursor = start;
+        let mut out_spans = Vec::with_capacity(spans.len());
+        for span in spans.drain(..) {
+            let len = span.text.chars().count() as u64;
+            out_spans.push(TextSpan {
+                text: span.text,
+                style: span.style,
+                char_offset: cursor,
+            });
+            cursor += len;
+        }
+        let char_len = cursor - start;
+        self.next_char_offset = cursor + 1;
+
+        let mut style = block_style_from_computed(cs, 90, true);
+        style.preserve_whitespace = true;
+        if style.font_size_percent == 0 {
+            style.font_size_percent = 90;
+        }
+        let language = detect_code_language(arena, node);
+        Some(SemanticBlock::CodeBlock {
+            text,
+            spans: out_spans,
+            language,
+            style,
+            char_offset: start,
+            char_len,
+        })
     }
 
     fn flush_inline_items(
@@ -279,6 +674,7 @@ impl Sanitizer {
         items: &mut Vec<InlineItem>,
         kind: InlineBlockKind,
         block_style: TextStyle,
+        preserve: bool,
         out: &mut Vec<SemanticBlock>,
     ) {
         let drained: Vec<InlineItem> = std::mem::take(items);
@@ -287,7 +683,9 @@ impl Sanitizer {
             match item {
                 InlineItem::Span(span) => spans.push(span),
                 InlineItem::Image(src) => {
-                    if let Some(block) = self.emit_inline_block(kind, std::mem::take(&mut spans), block_style) {
+                    if let Some(block) =
+                        self.emit_inline_block(kind.clone(), std::mem::take(&mut spans), block_style, preserve)
+                    {
                         out.push(block);
                     }
                     if !src.trim().is_empty() {
@@ -295,14 +693,16 @@ impl Sanitizer {
                     }
                 }
                 InlineItem::Divider => {
-                    if let Some(block) = self.emit_inline_block(kind, std::mem::take(&mut spans), block_style) {
+                    if let Some(block) =
+                        self.emit_inline_block(kind.clone(), std::mem::take(&mut spans), block_style, preserve)
+                    {
                         out.push(block);
                     }
                     out.push(self.make_divider());
                 }
             }
         }
-        if let Some(block) = self.emit_inline_block(kind, spans, block_style) {
+        if let Some(block) = self.emit_inline_block(kind, spans, block_style, preserve) {
             out.push(block);
         }
     }
@@ -312,8 +712,9 @@ impl Sanitizer {
         kind: InlineBlockKind,
         raw: Vec<RawSpan>,
         block_style: TextStyle,
+        preserve: bool,
     ) -> Option<SemanticBlock> {
-        let spans = normalize_raw_spans(&raw, block_style.first_line_indent);
+        let spans = normalize_raw_spans(&raw, block_style.first_line_indent, preserve);
         if spans.is_empty() {
             return None;
         }
@@ -343,25 +744,19 @@ impl Sanitizer {
                 char_offset: start,
                 char_len,
             },
-            InlineBlockKind::Blockquote => SemanticBlock::Blockquote {
+            InlineBlockKind::Blockquote(style) => SemanticBlock::Blockquote {
+                spans: out_spans,
+                style,
+                char_offset: start,
+                char_len,
+            },
+            InlineBlockKind::ListItem { ordered, index } => SemanticBlock::ListItem {
+                ordered,
+                index,
                 spans: out_spans,
                 char_offset: start,
                 char_len,
             },
-        })
-    }
-
-    fn emit_code_block(&mut self, text: &str) -> Option<SemanticBlock> {
-        if text.is_empty() {
-            return None;
-        }
-        let start = self.next_char_offset;
-        let char_len = text.chars().count() as u64;
-        self.next_char_offset = start + char_len + 1;
-        Some(SemanticBlock::CodeBlock {
-            text: text.to_string(),
-            char_offset: start,
-            char_len,
         })
     }
 
@@ -385,11 +780,12 @@ impl Sanitizer {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum InlineBlockKind {
     Heading(u8),
     Paragraph,
-    Blockquote,
+    Blockquote(BlockStyle),
+    ListItem { ordered: bool, index: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -405,280 +801,145 @@ enum InlineItem {
     Divider,
 }
 
-#[derive(Debug, Clone)]
-struct CssStyleRule {
-    selector: SimpleSelector,
-    patch: StylePatch,
-}
-
-#[derive(Debug, Clone, Default)]
-struct SimpleSelector {
-    tag: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
-    universal: bool,
-}
-
-impl SimpleSelector {
-    fn parse(raw: &str) -> Option<Self> {
-        let last = raw
-            .split(|c: char| c.is_whitespace() || c == '>' || c == '+' || c == '~')
-            .filter(|part| !part.is_empty())
-            .last()?;
-        if last.contains(':') || last.contains('[') {
-            return None;
-        }
-        let mut selector = SimpleSelector::default();
-        let mut buffer = String::new();
-        let mut kind: Option<char> = None;
-        for ch in last.chars() {
-            if ch == '.' || ch == '#' {
-                flush_selector_part(&mut selector, kind, &mut buffer);
-                kind = Some(ch);
-            } else {
-                buffer.push(ch);
-            }
-        }
-        flush_selector_part(&mut selector, kind, &mut buffer);
-        if selector.tag.is_none()
-            && selector.id.is_none()
-            && selector.classes.is_empty()
-            && !selector.universal
-        {
-            return None;
-        }
-        Some(selector)
-    }
-
-    fn matches(&self, tag: &str, attrs: &[(String, String)]) -> bool {
-        if let Some(expected_tag) = &self.tag {
-            if !expected_tag.eq_ignore_ascii_case(tag) {
-                return false;
-            }
-        }
-        if let Some(expected_id) = &self.id {
-            let actual_id = attrs
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("id"))
-                .map(|(_, value)| value.as_str());
-            if actual_id != Some(expected_id.as_str()) {
-                return false;
-            }
-        }
-        if !self.classes.is_empty() {
-            let actual_classes = attrs
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("class"))
-                .map(|(_, value)| value.as_str())
-                .unwrap_or("");
-            let classes: Vec<&str> = actual_classes.split_whitespace().collect();
-            for expected in &self.classes {
-                if !classes.iter().any(|class| *class == expected) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-}
-
-fn flush_selector_part(selector: &mut SimpleSelector, kind: Option<char>, buffer: &mut String) {
-    if buffer.is_empty() {
-        return;
-    }
-    match kind {
-        Some('.') => selector.classes.push(std::mem::take(buffer)),
-        Some('#') => selector.id = Some(std::mem::take(buffer)),
-        _ => {
-            if buffer == "*" {
-                selector.universal = true;
-            } else {
-                selector.tag = Some(buffer.to_ascii_lowercase());
-            }
-            buffer.clear();
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct StylePatch {
-    bold: Option<bool>,
-    italic: Option<bool>,
-    code: Option<bool>,
-    first_line_indent: Option<bool>,
-}
-
-impl StylePatch {
-    fn is_empty(&self) -> bool {
-        self.bold.is_none()
-            && self.italic.is_none()
-            && self.code.is_none()
-            && self.first_line_indent.is_none()
-    }
-}
-
-impl TextStyle {
-    fn with_patch(mut self, patch: StylePatch) -> Self {
-        if let Some(value) = patch.bold {
-            self.bold = value;
-        }
-        if let Some(value) = patch.italic {
-            self.italic = value;
-        }
-        if let Some(value) = patch.code {
-            self.code = value;
-        }
-        if let Some(value) = patch.first_line_indent {
-            self.first_line_indent = value;
-        }
-        self
-    }
-}
-
-fn parse_stylesheet_rules(css: &str) -> Vec<CssStyleRule> {
-    if css.trim().is_empty() {
-        return Vec::new();
-    }
-    let Ok(sheet) = StyleSheet::parse(css, ParserOptions::default()) else {
-        return Vec::new();
-    };
-    let mut rules = Vec::new();
-    for rule in sheet.rules.0 {
-        if let CssRule::Style(style_rule) = rule {
-            let patch = patch_from_declarations(&style_rule.declarations);
-            if patch.is_empty() {
-                continue;
-            }
-            let selector_text = style_rule
-                .selectors
-                .to_css_string(PrinterOptions::default())
-                .unwrap_or_default();
-            for selector_part in selector_text.split(',') {
-                if let Some(selector) = SimpleSelector::parse(selector_part.trim()) {
-                    rules.push(CssStyleRule {
-                        selector,
-                        patch,
-                    });
-                }
-            }
-        }
-    }
-    rules
-}
-
-fn parse_inline_style(style: &str) -> StylePatch {
-    if style.trim().is_empty() {
-        return StylePatch::default();
-    }
-    let Ok(attribute) = lightningcss::stylesheet::StyleAttribute::parse(
-        style,
-        ParserOptions::default(),
-    ) else {
-        return StylePatch::default();
-    };
-    patch_from_declarations(&attribute.declarations)
-}
-
-fn patch_from_declarations(declarations: &DeclarationBlock<'_>) -> StylePatch {
-    let mut patch = StylePatch::default();
-    for (property, _important) in declarations.iter() {
-        apply_whitelisted_property(&mut patch, property);
-    }
-    patch
-}
-
-fn apply_whitelisted_property(patch: &mut StylePatch, property: &Property<'_>) {
-    match property {
-        Property::FontWeight(weight) => {
-            patch.bold = Some(match weight {
-                FontWeight::Absolute(AbsoluteFontWeight::Bold) => true,
-                FontWeight::Absolute(AbsoluteFontWeight::Weight(value)) => *value >= 600.0,
-                FontWeight::Absolute(AbsoluteFontWeight::Normal) => false,
-                FontWeight::Bolder => true,
-                FontWeight::Lighter => false,
-            });
-        }
-        Property::FontStyle(style) => {
-            patch.italic = Some(!matches!(style, FontStyle::Normal));
-        }
-        Property::FontFamily(families) => {
-            if families.iter().any(family_is_monospace) {
-                patch.code = Some(true);
-            }
-        }
-        Property::TextIndent(indent) => {
-            patch.first_line_indent = Some(!indent.hanging && !indent.value.is_zero());
-        }
-        // Colors, backgrounds and every other presentation property are
-        // intentionally discarded.
-        _ => {}
-    }
-}
-
-fn family_is_monospace(family: &FontFamily<'_>) -> bool {
-    match family {
-        FontFamily::Generic(generic) => {
-            matches!(generic, GenericFontFamily::Monospace | GenericFontFamily::UIMonospace)
-        }
-        FontFamily::FamilyName(name) => {
-            let debug = format!("{name:?}").to_ascii_lowercase();
-            debug.contains("mono")
-                || debug.contains("courier")
-                || debug.contains("consolas")
-                || debug.contains("menlo")
-                || debug.contains("monaco")
-        }
-    }
-}
-
 fn compute_element_style(
     arena: &DomArena,
-    rules: &[CssStyleRule],
+    rules: &StyleRuleMap,
     node: usize,
-    parent_style: TextStyle,
-) -> TextStyle {
-    let NodeData::Element { name, attrs } = &arena.nodes[node].data else {
-        return parent_style;
-    };
-    let tag = local_tag(name);
-    let mut style = parent_style;
-    apply_tag_defaults(&mut style, &tag);
-    for rule in rules {
-        if rule.selector.matches(&tag, attrs) {
-            style = style.with_patch(rule.patch);
+    parent_cs: Option<&ComputedStyle>,
+) -> ComputedStyle {
+    let chain = element_chain(arena, node);
+    let inline_style = attr_value(arena, node, "style");
+    rules.resolve_inherited(&chain, inline_style.as_deref(), parent_cs)
+}
+
+fn element_chain(arena: &DomArena, node: usize) -> Vec<ElementInfo> {
+    let mut chain = Vec::new();
+    let mut cursor = Some(node);
+    while let Some(current) = cursor {
+        if let NodeData::Element { name, attrs } = &arena.nodes[current].data {
+            let tag = local_tag(name);
+            let id = attrs
+                .iter()
+                .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case("id"))
+                .map(|(_, value)| value.as_str());
+            let class = attrs
+                .iter()
+                .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case("class"))
+                .map(|(_, value)| value.as_str());
+            chain.push(ElementInfo::from_parts(&tag, id, class));
         }
+        cursor = arena.nodes[current].parent;
     }
-    if let Some(inline_style) = attrs
-        .iter()
-        .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case("style"))
-        .map(|(_, value)| value.as_str())
-    {
-        style = style.with_patch(parse_inline_style(inline_style));
+    chain.reverse();
+    chain
+}
+
+fn text_style_from_computed(
+    cs: &ComputedStyle,
+    inline_code: bool,
+    inherited_bg: Option<StyleColor>,
+) -> TextStyle {
+    let font_kind = cs.font_family.unwrap_or(FontKind::Serif);
+    let scale = cs
+        .font_size_scale
+        .map(|scale| (scale * 100.0).round().clamp(50.0, 250.0) as u16)
+        .unwrap_or(100);
+    TextStyle {
+        bold: cs.font_weight.is_some_and(|weight| weight >= 600),
+        italic: cs.is_italic,
+        code: matches!(font_kind, FontKind::Monospace),
+        first_line_indent: cs.first_line_indent,
+        font_kind,
+        font_size_percent: scale,
+        text_color: cs.text_color.map(StyleColor::from_rgba_f32),
+        background_color: cs
+            .background_color
+            .map(StyleColor::from_rgba_f32)
+            .or(inherited_bg),
+        inline_code,
+        text_align: cs.text_align,
     }
+}
+
+/// Text style for direct text of block containers (background belongs to the
+/// block box, not to inline capsules).
+fn block_text_style(cs: &ComputedStyle) -> TextStyle {
+    let mut style = text_style_from_computed(cs, false, None);
+    style.background_color = None;
+    style.inline_code = false;
     style
 }
 
-fn apply_tag_defaults(style: &mut TextStyle, tag: &str) {
-    match tag {
-        "b" | "strong" => style.bold = true,
-        "i" | "em" | "cite" | "var" => style.italic = true,
-        "code" | "kbd" | "samp" | "tt" => style.code = true,
-        _ => {}
+fn pre_text_style(cs: &ComputedStyle) -> TextStyle {
+    let scale = cs
+        .font_size_scale
+        .map(|scale| (scale * 100.0).round().clamp(50.0, 250.0) as u16)
+        .unwrap_or(90);
+    TextStyle {
+        bold: cs.font_weight.is_some_and(|weight| weight >= 600),
+        italic: cs.is_italic,
+        code: true,
+        first_line_indent: false,
+        font_kind: FontKind::Monospace,
+        font_size_percent: scale,
+        text_color: cs.text_color.map(StyleColor::from_rgba_f32),
+        background_color: None,
+        inline_code: false,
+        text_align: TextAlign::Left,
+    }
+}
+
+fn block_style_from_computed(
+    cs: &ComputedStyle,
+    default_scale_percent: u16,
+    preserve_whitespace: bool,
+) -> BlockStyle {
+    let px = |value: f32| -> u16 { value.round().clamp(0.0, 256.0) as u16 };
+    BlockStyle {
+        background_color: cs.background_color.map(StyleColor::from_rgba_f32),
+        border_color: cs
+            .border_left
+            .map(|border| StyleColor::from_rgba_f32(border.color)),
+        border_width: cs
+            .border_left
+            .map(|border| border.width.round().clamp(0.0, 64.0) as u16)
+            .unwrap_or(0),
+        border_radius: cs.border_radius.round().clamp(0.0, 64.0) as u16,
+        padding: [
+            px(cs.padding[0]),
+            px(cs.padding[1]),
+            px(cs.padding[2]),
+            px(cs.padding[3]),
+        ],
+        margin_vertical: [px(cs.margin_vertical[0]), px(cs.margin_vertical[1])],
+        font_size_percent: cs
+            .font_size_scale
+            .map(|scale| (scale * 100.0).round().clamp(50.0, 250.0) as u16)
+            .unwrap_or(default_scale_percent),
+        preserve_whitespace,
+        text_align: cs.text_align,
     }
 }
 
 fn collect_inline_items(
     arena: &DomArena,
-    rules: &[CssStyleRule],
+    rules: &StyleRuleMap,
     node: usize,
-    parent_style: TextStyle,
+    parent_cs: Option<&ComputedStyle>,
+    parent_inline_bg: Option<StyleColor>,
+    preserve: bool,
     out: &mut Vec<InlineItem>,
 ) {
     match &arena.nodes[node].data {
-        NodeData::Text(text) => out.push(InlineItem::Span(RawSpan {
-            text: text.clone(),
-            style: parent_style,
-        })),
+        NodeData::Text(text) => {
+            let style = parent_cs
+                .map(|cs| text_style_from_computed(cs, false, parent_inline_bg))
+                .unwrap_or_default();
+            out.push(InlineItem::Span(RawSpan {
+                text: normalize_text(text, preserve),
+                style,
+            }));
+        }
         NodeData::Element { name, .. } => {
             let tag = local_tag(name);
             if is_skip_tag(&tag) {
@@ -687,7 +948,9 @@ fn collect_inline_items(
             if tag == "br" {
                 out.push(InlineItem::Span(RawSpan {
                     text: "\u{000B}".to_string(),
-                    style: parent_style,
+                    style: parent_cs
+                        .map(block_text_style)
+                        .unwrap_or_default(),
                 }));
                 return;
             }
@@ -701,9 +964,55 @@ fn collect_inline_items(
                 out.push(InlineItem::Divider);
                 return;
             }
-            let style = compute_element_style(arena, rules, node, parent_style);
+            let cs = compute_element_style(arena, rules, node, parent_cs);
+            let is_inline_code = tag == "code";
+            let next_bg = cs
+                .background_color
+                .map(StyleColor::from_rgba_f32)
+                .or(parent_inline_bg);
+            let child_preserve = preserve || cs.preserve_whitespace;
+
+            if is_inline_code {
+                let style = text_style_from_computed(&cs, true, next_bg);
+                let mut merged = style;
+                merged.code = true;
+                merged.font_kind = FontKind::Monospace;
+                // Inline code with only whitespace collapses to its children.
+                for &child in &arena.nodes[node].children {
+                    match &arena.nodes[child].data {
+                        NodeData::Text(text) => {
+                            out.push(InlineItem::Span(RawSpan {
+                                text: normalize_text(text, child_preserve),
+                                style: merged,
+                            }));
+                        }
+                        NodeData::Element { .. } => {
+                            collect_inline_items(
+                                arena,
+                                rules,
+                                child,
+                                Some(&cs),
+                                next_bg,
+                                child_preserve,
+                                out,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+
             for &child in &arena.nodes[node].children {
-                collect_inline_items(arena, rules, child, style, out);
+                collect_inline_items(
+                    arena,
+                    rules,
+                    child,
+                    Some(&cs),
+                    next_bg,
+                    child_preserve,
+                    out,
+                );
             }
         }
         _ => {}
@@ -712,31 +1021,188 @@ fn collect_inline_items(
 
 fn collect_children_inline(
     arena: &DomArena,
-    rules: &[CssStyleRule],
+    rules: &StyleRuleMap,
     node: usize,
-    parent_style: TextStyle,
+    parent_cs: Option<&ComputedStyle>,
+    parent_inline_bg: Option<StyleColor>,
+    preserve: bool,
     out: &mut Vec<InlineItem>,
 ) {
     for &child in &arena.nodes[node].children {
-        collect_inline_items(arena, rules, child, parent_style, out);
+        collect_inline_items(
+            arena,
+            rules,
+            child,
+            parent_cs,
+            parent_inline_bg,
+            preserve,
+            out,
+        );
     }
 }
 
-fn collect_raw_text(arena: &DomArena, node: usize, out: &mut String) {
+fn collect_pre_node(
+    arena: &DomArena,
+    rules: &StyleRuleMap,
+    node: usize,
+    parent_cs: &ComputedStyle,
+    inherited_style: TextStyle,
+    out: &mut Vec<RawSpan>,
+) {
     match &arena.nodes[node].data {
-        NodeData::Text(text) => out.push_str(text),
+        NodeData::Text(text) => {
+            let normalized = normalize_pre_text(text);
+            if !normalized.is_empty() {
+                out.push(RawSpan {
+                    text: normalized,
+                    style: inherited_style,
+                });
+            }
+        }
         NodeData::Element { name, .. } => {
             let tag = local_tag(name);
-            if tag == "br" {
-                out.push('\n');
+            if is_skip_tag(&tag) {
                 return;
             }
+            if tag == "br" {
+                out.push(RawSpan {
+                    text: "\n".to_string(),
+                    style: inherited_style,
+                });
+                return;
+            }
+            if tag == "img" {
+                return;
+            }
+            let cs = compute_element_style(arena, rules, node, Some(parent_cs));
+            let mut style = pre_text_style(&cs);
+            // Preserve the base size and code flag even if a nested span sets
+            // a font shorthand that the lightweight mapper does not parse.
+            if inherited_style.font_size_percent > 0 && cs.font_size_scale.is_none() {
+                style.font_size_percent = inherited_style.font_size_percent;
+            }
             for &child in &arena.nodes[node].children {
-                collect_raw_text(arena, child, out);
+                collect_pre_node(arena, rules, child, &cs, style, out);
             }
         }
         _ => {}
     }
+}
+
+fn detect_code_language(arena: &DomArena, node: usize) -> Option<String> {
+    let from_attrs = |target: usize| -> Option<String> {
+        for attr in ["data-lang", "data-language", "lang"] {
+            if let Some(value) = attr_value(arena, target, attr) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+        if let Some(class) = attr_value(arena, target, "class") {
+            for part in class.split_whitespace() {
+                if let Some(lang) = part
+                    .strip_prefix("language-")
+                    .or_else(|| part.strip_prefix("lang-"))
+                {
+                    if !lang.is_empty() {
+                        return Some(lang.to_string());
+                    }
+                }
+            }
+        }
+        None
+    };
+    if let Some(language) = from_attrs(node) {
+        return Some(language);
+    }
+    // Search the first `<code>` descendant (skipping text nodes).
+    let mut stack = arena.nodes[node].children.clone();
+    stack.reverse();
+    while let Some(current) = stack.pop() {
+        if let NodeData::Element { name, .. } = &arena.nodes[current].data {
+            let tag = local_tag(name);
+            if let Some(language) = from_attrs(current) {
+                return Some(language);
+            }
+            if tag == "code" {
+                continue;
+            }
+        }
+        let mut children = arena.nodes[current].children.clone();
+        children.reverse();
+        stack.extend(children);
+    }
+    None
+}
+
+fn normalize_text(text: &str, preserve: bool) -> String {
+    if preserve {
+        normalize_pre_text(text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn normalize_pre_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\t' => out.push_str("    "),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn normalize_code_spans(raw: Vec<RawSpan>) -> Vec<RawSpan> {
+    let mut spans: Vec<RawSpan> = Vec::new();
+    for piece in raw {
+        if piece.text.is_empty() {
+            continue;
+        }
+        if let Some(last) = spans.last_mut() {
+            if last.style == piece.style {
+                last.text.push_str(&piece.text);
+                continue;
+            }
+        }
+        spans.push(piece);
+    }
+
+    // Strip leading newlines from the first spans.
+    while let Some(first) = spans.first_mut() {
+        let trimmed = first.text.trim_start_matches('\n');
+        if trimmed.is_empty() {
+            spans.remove(0);
+        } else {
+            if trimmed.len() != first.text.len() {
+                first.text = trimmed.to_string();
+            }
+            break;
+        }
+    }
+    // Strip trailing newlines from the last spans.
+    while let Some(last) = spans.last_mut() {
+        let trimmed = last.text.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            spans.pop();
+        } else {
+            if trimmed.len() != last.text.len() {
+                last.text = trimmed.to_string();
+            }
+            break;
+        }
+    }
+    spans.retain(|span| !span.text.is_empty());
+    spans
 }
 
 fn collect_css_text(arena: &DomArena, node: usize, out: &mut String) {
@@ -752,7 +1218,10 @@ fn collect_css_text(arena: &DomArena, node: usize, out: &mut String) {
     }
 }
 
-fn normalize_raw_spans(raw: &[RawSpan], block_indent: bool) -> Vec<RawSpan> {
+fn normalize_raw_spans(raw: &[RawSpan], block_indent: bool, preserve: bool) -> Vec<RawSpan> {
+    if preserve {
+        return normalize_preserved_spans(raw, block_indent);
+    }
     let mut out: Vec<RawSpan> = Vec::new();
     for piece in raw {
         let collapsed = collapse_inline_whitespace(&piece.text);
@@ -797,6 +1266,52 @@ fn normalize_raw_spans(raw: &[RawSpan], block_indent: bool) -> Vec<RawSpan> {
     out
 }
 
+fn normalize_preserved_spans(raw: &[RawSpan], block_indent: bool) -> Vec<RawSpan> {
+    let mut out: Vec<RawSpan> = Vec::new();
+    for piece in raw {
+        if piece.text.is_empty() {
+            continue;
+        }
+        let mut style = piece.style;
+        style.first_line_indent |= block_indent;
+        if let Some(last) = out.last_mut() {
+            if last.style == style {
+                last.text.push_str(&piece.text);
+                continue;
+            }
+        }
+        out.push(RawSpan {
+            text: piece.text.clone(),
+            style,
+        });
+    }
+    // Trim outer blank lines but keep indentation and interior blanks.
+    while let Some(first) = out.first_mut() {
+        let trimmed = first.text.trim_start_matches('\n');
+        if trimmed.is_empty() {
+            out.remove(0);
+        } else {
+            if trimmed.len() != first.text.len() {
+                first.text = trimmed.to_string();
+            }
+            break;
+        }
+    }
+    while let Some(last) = out.last_mut() {
+        let trimmed = last.text.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            out.pop();
+        } else {
+            if trimmed.len() != last.text.len() {
+                last.text = trimmed.to_string();
+            }
+            break;
+        }
+    }
+    out.retain(|span| !span.text.is_empty());
+    out
+}
+
 fn collapse_inline_whitespace(input: &str) -> String {
     let mut out = String::new();
     let mut pending_space = false;
@@ -826,8 +1341,21 @@ fn collapse_inline_whitespace(input: &str) -> String {
     out
 }
 
-fn trim_code_newlines(text: &str) -> &str {
-    text.trim_matches(|ch| ch == '\n' || ch == '\r')
+fn collect_raw_text(arena: &DomArena, node: usize, out: &mut String) {
+    match &arena.nodes[node].data {
+        NodeData::Text(text) => out.push_str(text),
+        NodeData::Element { name, .. } => {
+            let tag = local_tag(name);
+            if tag == "br" {
+                out.push('\n');
+                return;
+            }
+            for &child in &arena.nodes[node].children {
+                collect_raw_text(arena, child, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn attr_value(arena: &DomArena, node: usize, attr: &str) -> Option<String> {
@@ -889,9 +1417,6 @@ fn is_block_container(tag: &str) -> bool {
             | "nav"
             | "figure"
             | "figcaption"
-            | "ul"
-            | "ol"
-            | "li"
             | "dl"
             | "dt"
             | "dd"
@@ -910,7 +1435,10 @@ fn is_block_container(tag: &str) -> bool {
 
 fn is_block_element(tag: &str) -> bool {
     heading_level(tag).is_some()
-        || matches!(tag, "p" | "blockquote" | "pre" | "img" | "hr")
+        || matches!(
+            tag,
+            "p" | "blockquote" | "pre" | "img" | "hr" | "ul" | "ol" | "li"
+        )
         || is_block_container(tag)
 }
 
@@ -1157,4 +1685,78 @@ impl TreeSink for DomArena {
 /// Convenience helper sanitizing one XHTML chapter starting at offset zero.
 pub fn sanitize_xhtml(xhtml: &str) -> Vec<SemanticBlock> {
     Sanitizer::new().sanitize(xhtml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_preserves_tabs_blank_lines_and_syntax_colors() {
+        let xhtml = "<html><body><style>.kw { font-weight: 700; }</style>\
+<p>run <code>foo</code> now</p>\
+<pre><code class=\"language-rust\">fn main() {\n\t<span class=\"kw\" style=\"color:#0000ff\">let</span> x = 1;\n\n    y();\n}</code></pre>\
+<ol><li>first</li><li>second</li></ol></body></html>";
+        let blocks = sanitize_xhtml(xhtml);
+
+        let paragraph = blocks
+            .iter()
+            .find_map(|block| match block {
+                SemanticBlock::Paragraph { spans, .. } => Some(spans),
+                _ => None,
+            })
+            .expect("paragraph must exist");
+        let inline = paragraph
+            .iter()
+            .find(|span| span.text == "foo")
+            .expect("inline code span must exist");
+        assert!(inline.style.inline_code);
+        assert!(inline.style.code);
+
+        let (text, spans, language, style) = blocks
+            .iter()
+            .find_map(|block| match block {
+                SemanticBlock::CodeBlock {
+                    text,
+                    spans,
+                    language,
+                    style,
+                    ..
+                } => Some((text.as_str(), spans, language.clone(), *style)),
+                _ => None,
+            })
+            .expect("code block must exist");
+        assert_eq!(language.as_deref(), Some("rust"));
+        assert!(style.preserve_whitespace);
+        assert!(style.background_color.is_some());
+        assert!(text.contains("    let x = 1;"), "tab must expand to 4 spaces: {text:?}");
+        assert!(text.contains("\n\n"), "blank code line must be kept: {text:?}");
+        let keyword = spans
+            .iter()
+            .find(|span| span.text.contains("let"))
+            .expect("keyword span must exist");
+        assert!(keyword.style.bold);
+        assert_eq!(keyword.style.text_color, Some(StyleColor::rgba(0, 0, 255, 255)));
+
+        let list_items: Vec<BlockKind> = blocks
+            .iter()
+            .filter_map(|block| block.block_kind())
+            .filter(|kind| matches!(kind, BlockKind::ListItem { .. }))
+            .collect();
+        assert_eq!(list_items.len(), 2);
+        assert_eq!(
+            list_items[0],
+            BlockKind::ListItem {
+                ordered: true,
+                index: 1
+            }
+        );
+        assert_eq!(
+            list_items[1],
+            BlockKind::ListItem {
+                ordered: true,
+                index: 2
+            }
+        );
+    }
 }

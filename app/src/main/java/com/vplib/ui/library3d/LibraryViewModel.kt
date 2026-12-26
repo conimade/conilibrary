@@ -1,14 +1,8 @@
 package com.vplib.ui.library3d
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -17,7 +11,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -54,7 +47,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.vplib.TextSelectionDto
 import uniffi.vplib.VplibRuntimeInterface
-import kotlin.math.roundToInt
 
 /** Reading lifecycle values persisted in Room books.status. */
 object ReaderBookStatus {
@@ -709,10 +701,10 @@ class LibraryViewModel(
  *  - L2 renders [LibraryScreen] chrome above the shared surface.
  *  - Selecting a book opens details; "开始阅读" calls
  *    [LibraryViewModel.openBookInReader] and mounts the reader overlays
- *    ([ReaderOverlayHost] plus the exit bar) above the still-mounted surface.
- *  - Pressing "返回书架" persists progress/status/sync_log, invokes
- *    apply_incremental_sync and returns to L2 with the pinned shelf and spine
- *    ribbon immediately updated.
+ *    ([ReaderOverlayHost]) above the still-mounted surface.
+ *  - Edge swipes / system back while reading persist progress/status/sync_log,
+ *    invoke apply_incremental_sync and return to L2 with the pinned shelf and
+ *    spine ribbon immediately updated; a second back on L2 leaves to desktop.
  */
 @Composable
 fun LibraryViewModelHost(
@@ -815,6 +807,9 @@ fun LibraryViewModelHost(
                 )
             }
         } else {
+            // System back / either-edge back gesture (go back once) returns to the
+            // bookshelf; a second consecutive back on L2 then leaves to desktop.
+            BackHandler { viewModel.exitReader() }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -837,6 +832,7 @@ fun LibraryViewModelHost(
                         onTextSelected = { selection ->
                             eventBus.emit(LibraryUiEvent.TextSelected(selection))
                         },
+                        onExitReader = { viewModel.exitReader() },
                     )
                 }
                 ReaderOverlayHost(
@@ -846,32 +842,6 @@ fun LibraryViewModelHost(
                     deviceId = deviceId,
                     visualProvider = readerVisualProvider,
                 )
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(12.dp)
-                        .testTag("reader_session_bar"),
-                    shape = RoundedCornerShape(12.dp),
-                    tonalElevation = 6.dp,
-                    shadowElevation = 6.dp,
-                    color = MaterialTheme.colorScheme.surface,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(
-                            onClick = { viewModel.exitReader() },
-                            modifier = Modifier.testTag("reader_exit_button"),
-                        ) {
-                            Text("返回书架")
-                        }
-                        Text(
-                            text = "${session.progress.roundToInt().coerceIn(0, 100)}% · 第${session.chapterIndex + 1}章",
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier
-                                .padding(end = 12.dp)
-                                .testTag("reader_session_progress"),
-                        )
-                    }
-                }
             }
         }
     }

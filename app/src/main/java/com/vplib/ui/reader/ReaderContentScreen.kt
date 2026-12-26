@@ -4,9 +4,11 @@ import android.net.Uri
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,10 +20,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,20 +38,28 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import com.vplib.data.parser.ReaderFontOption
 import com.vplib.data.parser.ReaderFontStore
 import com.vplib.ui.library3d.LibrarySurfaceView
@@ -63,12 +75,20 @@ val READER_INK = Color(0xFF2B2118)
 
 private const val READER_LOG_TAG = "VplibReader"
 
+/** One chapter entry in the reader's expandable index (table of contents). */
+private data class ReaderIndexEntry(
+    val chapterIndex: Int,
+    val title: String,
+    val pageIndex: Int,
+)
+
 /**
  * L3 page renderer: parchment page with chapter title, paginated body text,
  * page indicator, tap zones and horizontal swipe page turns.
  *
- * Tapping the central 30% band of the page toggles the reading-settings menu
- * (font size, font selection, and importing fonts from any document directory).
+ * Tapping the central 30% band of the page opens the index popup (table of
+ * contents); its top-right gear opens reading settings (font size, font
+ * selection, and importing fonts from any document directory).
  */
 @Composable
 fun ReaderContentScreen(
@@ -81,9 +101,14 @@ fun ReaderContentScreen(
     modifier: Modifier = Modifier,
     bookId: ULong = 0u,
     onTextSelected: ((TextSelectionDto) -> Unit)? = null,
+    onExitReader: (() -> Unit)? = null,
 ) {
     val changePage by rememberUpdatedState(onPageChange)
     val notifyTextSelected by rememberUpdatedState(onTextSelected)
+    val exitReader by rememberUpdatedState(onExitReader)
+    val density = LocalDensity.current
+    val edgeZonePx = with(density) { 28.dp.toPx() }
+    val edgeExitThresholdPx = with(density) { 64.dp.toPx() }
     val safeIndex = if (pages.isEmpty()) 0 else pageIndex.coerceIn(0, pages.size - 1)
     val page = pages.getOrNull(safeIndex)
 
@@ -94,6 +119,7 @@ fun ReaderContentScreen(
     var selectedFontId by remember { mutableStateOf(fontStore.loadFontId()) }
     var fonts by remember { mutableStateOf(fontStore.listFonts()) }
     var showMenu by remember { mutableStateOf(false) }
+    var showSettingsPage by remember { mutableStateOf(false) }
     var importStatus by remember { mutableStateOf<String?>(null) }
     var boxOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var textOriginInRoot by remember { mutableStateOf(Offset.Zero) }
@@ -130,6 +156,20 @@ fun ReaderContentScreen(
     val fontFamily = remember(selectedFontId, fonts) {
         resolveReaderFontFamily(selectedFontId, fonts)
     }
+    val chapterEntries = remember(pages, bookTitle) {
+        pages.mapIndexedNotNull { index, readerPage ->
+            val previous = pages.getOrNull(index - 1)
+            if (previous != null && previous.chapterIndex == readerPage.chapterIndex) {
+                null
+            } else {
+                ReaderIndexEntry(
+                    chapterIndex = readerPage.chapterIndex,
+                    title = readerPage.chapterTitle.ifBlank { bookTitle },
+                    pageIndex = index,
+                )
+            }
+        }
+    }
 
     fun changeFontSize(delta: Int) {
         val next = (fontSizeSp + delta).coerceIn(
@@ -154,24 +194,63 @@ fun ReaderContentScreen(
             .fillMaxSize()
             .background(READER_PARCHMENT)
             .testTag("reader_content_page")
-            .pointerInput(safeIndex, pages.size) {
-                var totalDrag = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = {
-                        totalDrag = 0f
+            .pointerInput(safeIndex, pages.size, showMenu) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startX = down.position.x
+                    val startY = down.position.y
+                    val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                    val edgeSide = when {
+                        showMenu -> 0
+                        startX <= edgeZonePx -> 1
+                        startX >= widthPx - edgeZonePx -> 2
+                        else -> 0
+                    }
+                    var totalDrag = 0f
+                    var horizontalDrag = false
+                    var aborted = false
+                    val touchSlop = viewConfiguration.touchSlop
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        val dx = change.position.x - startX
+                        val dy = change.position.y - startY
+                        if (!horizontalDrag) {
+                            if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
+                                aborted = true
+                                break
+                            }
+                            if (abs(dx) > touchSlop) {
+                                horizontalDrag = true
+                                totalDrag = dx
+                                change.consume()
+                            }
+                        } else {
+                            totalDrag = dx
+                            change.consume()
+                        }
+                        if (horizontalDrag) {
+                            LibrarySurfaceView.notifyActiveUserActivity()
+                        }
+                        if (!change.pressed) break
+                    }
+                    if (horizontalDrag && !aborted) {
                         LibrarySurfaceView.notifyActiveUserActivity()
-                    },
-                    onDragEnd = {
-                        LibrarySurfaceView.notifyActiveUserActivity()
-                        if (totalDrag < -80f) changePage(1)
-                        else if (totalDrag > 80f) changePage(-1)
-                        totalDrag = 0f
-                    },
-                    onHorizontalDrag = { _, amount ->
-                        totalDrag += amount
-                        LibrarySurfaceView.notifyActiveUserActivity()
-                    },
-                )
+                        val edgeExit = (edgeSide == 1 && totalDrag > edgeExitThresholdPx) ||
+                            (edgeSide == 2 && totalDrag < -edgeExitThresholdPx)
+                        if (!showMenu && edgeExit) {
+                            Log.i(
+                                READER_LOG_TAG,
+                                "VplibReader: exit to shelf via swipe edge=$edgeSide drag=$totalDrag",
+                            )
+                            exitReader?.invoke()
+                        } else if (!showMenu && totalDrag < -80f) {
+                            changePage(1)
+                        } else if (!showMenu && totalDrag > 80f) {
+                            changePage(-1)
+                        }
+                    }
+                }
             }
             .onGloballyPositioned { boxOriginInRoot = it.positionInRoot() }
             .pointerInput(safeIndex, pages.size, showMenu, page?.text) {
@@ -184,8 +263,9 @@ fun ReaderContentScreen(
                         val fx = offset.x / width
                         val fy = offset.y / height
                         when {
-                            // Central 30% band opens the reading-settings menu.
+                            // Central 30% band opens the reading popup (index first).
                             fx in 0.35f..0.65f && fy in 0.15f..0.85f -> {
+                                showSettingsPage = false
                                 showMenu = true
                                 importStatus = null
                                 Log.i(
@@ -274,7 +354,7 @@ fun ReaderContentScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = 78.dp, start = 24.dp, end = 24.dp, bottom = 14.dp),
+                        .padding(top = 78.dp, start = 24.dp, end = 24.dp, bottom = 4.dp),
                 ) {
                     Text(
                         text = page.chapterTitle.ifBlank { bookTitle },
@@ -304,26 +384,25 @@ fun ReaderContentScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextButton(
-                            onClick = { changePage(-1) },
+                        ReaderFooterAction(
+                            label = "上一页",
                             enabled = safeIndex > 0,
+                            onClick = { changePage(-1) },
                             modifier = Modifier.testTag("reader_prev_page"),
-                        ) {
-                            Text("上一页", color = Color(0xFF7A5230), fontSize = 12.sp)
-                        }
+                        )
                         Text(
                             text = "第 ${safeIndex + 1} / ${pages.size} 页",
                             color = Color(0xFF7A5230),
                             fontSize = 12.sp,
+                            fontWeight = FontWeight.Light,
                             modifier = Modifier.testTag("reader_page_indicator"),
                         )
-                        TextButton(
-                            onClick = { changePage(1) },
+                        ReaderFooterAction(
+                            label = "下一页",
                             enabled = safeIndex < pages.size - 1,
+                            onClick = { changePage(1) },
                             modifier = Modifier.testTag("reader_next_page"),
-                        ) {
-                            Text("下一页", color = Color(0xFF7A5230), fontSize = 12.sp)
-                        }
+                        )
                     }
                 }
             }
@@ -338,6 +417,7 @@ fun ReaderContentScreen(
                     .pointerInput(Unit) {
                         detectTapGestures {
                             showMenu = false
+                            showSettingsPage = false
                             Log.i(READER_LOG_TAG, "VplibReader: settings menu closed via scrim")
                         }
                     }
@@ -354,23 +434,122 @@ fun ReaderContentScreen(
                     .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 18.dp)
                     .testTag("reader_settings_menu"),
             ) {
+                if (!showSettingsPage) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "目录索引",
+                            color = READER_INK,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.testTag("reader_index_title"),
+                        )
+                        IconButton(
+                            onClick = {
+                                showSettingsPage = true
+                                Log.i(READER_LOG_TAG, "VplibReader: settings page opened from index gear")
+                            },
+                            modifier = Modifier
+                                .testTag("reader_settings_gear")
+                                .semantics { contentDescription = "阅读设置" },
+                        ) {
+                            GearIcon()
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    if (chapterEntries.isEmpty()) {
+                        Text(
+                            text = "暂无目录",
+                            color = Color(0xFF9A8468),
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(vertical = 6.dp),
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp)
+                                .verticalScroll(rememberScrollState())
+                                .testTag("reader_index_list"),
+                        ) {
+                            chapterEntries.forEach { entry ->
+                                val isCurrentChapter = entry.chapterIndex == page.chapterIndex
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            if (isCurrentChapter) Color(0xFFEAD9BC) else Color.Transparent,
+                                            RoundedCornerShape(8.dp),
+                                        )
+                                        .clickable {
+                                            Log.i(
+                                                READER_LOG_TAG,
+                                                "VplibReader: index jump chapter=${entry.chapterIndex} page=${entry.pageIndex}",
+                                            )
+                                            showMenu = false
+                                            val delta = entry.pageIndex - safeIndex
+                                            if (delta != 0) changePage(delta)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 10.dp)
+                                        .testTag("reader_index_entry_${entry.chapterIndex}"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = entry.title,
+                                        color = READER_INK,
+                                        fontSize = 15.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = "第 ${entry.pageIndex + 1} 页",
+                                        color = Color(0xFF7A5230),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Light,
+                                        modifier = Modifier.padding(start = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    return@Column
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "阅读设置",
-                        color = READER_INK,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.testTag("reader_settings_title"),
-                    )
-                    TextButton(onClick = { showMenu = false }) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { showSettingsPage = false },
+                            modifier = Modifier.testTag("reader_settings_back"),
+                        ) {
+                            Text("目录", color = Color(0xFF7A5230), fontSize = 15.sp)
+                        }
+                        Text(
+                            text = "阅读设置",
+                            color = READER_INK,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.testTag("reader_settings_title"),
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            showMenu = false
+                            showSettingsPage = false
+                        },
+                        modifier = Modifier.testTag("reader_settings_done"),
+                    ) {
                         Text("完成", color = Color(0xFF7A5230), fontSize = 15.sp)
                     }
                 }
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
 
                 // Font size controls.
                 Row(
@@ -506,6 +685,48 @@ fun ReaderContentScreen(
             }
         }
     }
+}
+
+/** Gear icon opening the reader typography settings page from the index panel. */
+@Composable
+private fun GearIcon(tint: Color = Color(0xFF7A5230)) {
+    Canvas(modifier = Modifier.size(24.dp)) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val outer = size.minDimension * 0.46f
+        val body = size.minDimension * 0.30f
+        val toothHalfWidth = size.minDimension * 0.085f
+        repeat(8) { index ->
+            rotate(degrees = index * 45f, pivot = center) {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(center.x - toothHalfWidth, center.y - outer),
+                    size = Size(toothHalfWidth * 2f, outer - body + toothHalfWidth),
+                    cornerRadius = CornerRadius(toothHalfWidth, toothHalfWidth),
+                )
+            }
+        }
+        drawCircle(color = tint, radius = body, center = center)
+        drawCircle(color = Color(0xFFFBF3E4), radius = body * 0.42f, center = center)
+    }
+}
+
+/** Compact, light-weight footer action placed close to the screen bottom edge. */
+@Composable
+private fun ReaderFooterAction(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = label,
+        color = if (enabled) Color(0xFF7A5230) else Color(0x597A5230),
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Light,
+        modifier = modifier
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    )
 }
 
 /** Maps the persisted font id to a Compose font family. */

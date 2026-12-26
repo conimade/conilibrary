@@ -1,0 +1,152 @@
+package com.vplib.ui.reader
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
+import com.vplib.data.parser.ReaderPage
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class ReaderContentScreenTest {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val samplePages = listOf(
+        ReaderPage(chapterIndex = 0, startCharOffset = 0, chapterTitle = "第一章", text = "第一页正文"),
+        ReaderPage(chapterIndex = 1, startCharOffset = 0, chapterTitle = "第二章", text = "第二页正文"),
+        ReaderPage(chapterIndex = 1, startCharOffset = 420, chapterTitle = "第二章", text = "第三页正文"),
+    )
+
+    @Test
+    fun centerMenuExpandsBookIndexAndJumpsToChapter() {
+        var pageIndex by mutableStateOf(0)
+        composeRule.setContent {
+            MaterialTheme {
+                ReaderContentScreen(
+                    bookTitle = "测试书",
+                    pages = samplePages,
+                    pageIndex = pageIndex,
+                    loading = false,
+                    error = null,
+                    onPageChange = { delta ->
+                        pageIndex = (pageIndex + delta).coerceIn(0, samplePages.lastIndex)
+                    },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("reader_page_indicator").assertTextContains("第 1 / 3 页")
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            click(Offset(width * 0.5f, height * 0.5f))
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag("reader_settings_menu").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("reader_index_title").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_index_list").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_index_entry_0").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("reader_settings_title").fetchSemanticsNodes().let {
+            assertTrue(it.isEmpty())
+        }
+
+        // Gear at top-right of the index opens the typography settings page.
+        composeRule.onNodeWithTag("reader_settings_gear").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_settings_gear").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag("reader_settings_title").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("reader_settings_title").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_font_size_up").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_import_font").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("reader_index_list").fetchSemanticsNodes().let {
+            assertTrue(it.isEmpty())
+        }
+
+        // Back returns to the index; tapping a chapter jumps to its first page.
+        composeRule.onNodeWithTag("reader_settings_back").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag("reader_index_list").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("reader_index_entry_1").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(1, pageIndex)
+        composeRule.onNodeWithTag("reader_page_indicator").assertTextContains("第 2 / 3 页")
+        composeRule.onAllNodesWithTag("reader_settings_menu").fetchSemanticsNodes().let {
+            assertTrue(it.isEmpty())
+        }
+    }
+
+    @Test
+    fun bodyHorizontalSwipesTurnPages() {
+        var pageIndex by mutableStateOf(1)
+        composeRule.setContent {
+            MaterialTheme {
+                ReaderContentScreen(
+                    bookTitle = "测试书",
+                    pages = samplePages,
+                    pageIndex = pageIndex,
+                    loading = false,
+                    error = null,
+                    onPageChange = { delta ->
+                        pageIndex = (pageIndex + delta).coerceIn(0, samplePages.lastIndex)
+                    },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            swipeLeft(startX = width * 0.5f, endX = width * 0.2f, durationMillis = 200)
+        }
+        composeRule.waitForIdle()
+        assertEquals(2, pageIndex)
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            swipeRight(startX = width * 0.2f, endX = width * 0.6f, durationMillis = 200)
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, pageIndex)
+    }
+
+    @Test
+    fun rightEdgeSwipeLeftExitsReader() {
+        var exitCount by mutableStateOf(0)
+        composeRule.setContent {
+            MaterialTheme {
+                ReaderContentScreen(
+                    bookTitle = "测试书",
+                    pages = samplePages,
+                    pageIndex = 1,
+                    loading = false,
+                    error = null,
+                    onPageChange = {},
+                    onExitReader = { exitCount += 1 },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            swipeLeft(startX = width - 1f, endX = width * 0.4f, durationMillis = 200)
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, exitCount)
+    }
+}

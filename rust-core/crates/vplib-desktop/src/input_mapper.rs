@@ -251,7 +251,12 @@ impl InputMapper {
             scene.set_overview_pose(CameraPose::from_l1_camera(camera));
         } else {
             self.pending_l1_pan = Vec2::ZERO;
-            self.l1_drag = None;
+            if self.l1_drag.take().is_some() {
+                camera.cancel_drag();
+            }
+            if camera.is_dragging() {
+                camera.cancel_drag();
+            }
         }
         self.refresh_hover(scene, deck);
     }
@@ -323,6 +328,7 @@ impl InputMapper {
                     });
                     self.pending_l1_pan = Vec2::ZERO;
                     camera.stop_inertia();
+                    camera.begin_drag();
                     InputEffect::None
                 }
                 SceneState::ShelfViewL2 => {
@@ -347,14 +353,17 @@ impl InputMapper {
                 };
                 if scene.state() != SceneState::OverviewL1 {
                     self.pending_l1_pan = Vec2::ZERO;
+                    camera.cancel_drag();
                     return InputEffect::None;
                 }
                 if drag.travelled <= L1_CLICK_DRAG_THRESHOLD_PX {
                     // A click should not drift the camera by a pixel.
                     self.pending_l1_pan = Vec2::ZERO;
+                    camera.cancel_drag();
                     return self.click_l1(topology, scene, camera, overlay);
                 }
                 self.flush_l1_pan(camera, DEFAULT_FRAME_DT);
+                camera.end_drag();
                 InputEffect::None
             }
         }
@@ -842,6 +851,10 @@ mod tests {
         assert!(moved_focus != start_focus);
         // Dragging right moves the map right, so the camera focus moves west.
         assert!(moved_focus.x < start_focus.x);
+        // While the button is held the map stays locked to the pointer; the
+        // sampled inertia velocity must not be integrated yet.
+        input.update(1.0 / 60.0, &mut scene, &mut camera, &deck);
+        assert_eq!(camera.focus_xz(), moved_focus);
 
         let release = input.on_mouse_button(
             ElementState::Released,

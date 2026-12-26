@@ -14,6 +14,8 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeRight
 import androidx.test.core.app.ApplicationProvider
 import com.vplib.data.db.AppDatabase
 import com.vplib.data.db.BookEntity
@@ -350,7 +352,12 @@ class LibraryViewModelTest {
                 .fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag("reader_session_overlay").assertIsDisplayed()
-        composeRule.onNodeWithTag("reader_exit_button").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("reader_exit_button").fetchSemanticsNodes().let {
+            assertTrue(it.isEmpty())
+        }
+        composeRule.onAllNodesWithTag("reader_session_bar").fetchSemanticsNodes().let {
+            assertTrue(it.isEmpty())
+        }
         assertEquals(listOf(101uL), runtime.openReaderCalls)
         // Same Surface stayed mounted while L2 chrome swapped to L3 overlays.
         assertEquals(1, surfaceMounts)
@@ -365,7 +372,9 @@ class LibraryViewModelTest {
                 progress = 55.0,
             )
         }
-        composeRule.onNodeWithTag("reader_session_progress").assertTextContains("55% · 第3章")
+        assertEquals(55.0, viewModel.state.value.readerSession?.progress ?: -1.0, 0.0)
+        assertEquals(2, viewModel.state.value.readerSession?.chapterIndex)
+        assertEquals(88, viewModel.state.value.readerSession?.charOffset)
 
         // L3 划线/批注 through the UniFFI on_text_selected callback.
         composeRule.waitForIdle()
@@ -397,9 +406,11 @@ class LibraryViewModelTest {
         assertEquals(88, note.startCharOffset)
         assertEquals(92, note.endCharOffset)
 
-        // 收起书页返回 L2：exit button persists progress/status/sync_log, calls
+        // 收起书页返回 L2：左右边缘滑动退出，persists progress/status/sync_log, calls
         // apply_incremental_sync and pins the book with a live ribbon.
-        composeRule.onNodeWithTag("reader_exit_button").performClick()
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            swipeRight(startX = 1f, endX = width * 0.6f, durationMillis = 200)
+        }
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithTag("pinned_book_101", useUnmergedTree = true)
                 .fetchSemanticsNodes().isNotEmpty()

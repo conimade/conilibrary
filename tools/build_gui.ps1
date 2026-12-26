@@ -336,7 +336,10 @@ function Wait-ProgressUiClosed {
     if ($null -eq $Ui -or $null -eq $Ui.Form) { return }
     while (-not $Ui.Form.IsDisposed) {
         [System.Windows.Forms.Application]::DoEvents()
-        Start-Sleep -Milliseconds 50
+        # 不要用 Start-Sleep：Windows PowerShell 5.1 的 Start-Sleep 会驱动自己的
+        # 管道/消息循环，吞掉任务栏和 Alt+Tab 发来的恢复窗口（WM_SYSCOMMAND）
+        # 消息，导致最小化后的进度窗口无法还原。
+        [System.Threading.Thread]::Sleep(50)
     }
     [System.Windows.Forms.Application]::DoEvents()
 }
@@ -508,7 +511,9 @@ function Invoke-WithProgress {
     $lastTail = ''
     $lastRefresh = [DateTime]::MinValue
     while (-not $process.HasExited) {
-        Start-Sleep -Milliseconds 150
+        # 使用 Thread.Sleep 而不是 Start-Sleep：进度窗口通过 DoEvents 手动泵消息，
+        # Start-Sleep 会吞掉任务栏/Alt+Tab 的窗口恢复消息，导致最小化后无法恢复。
+        [System.Threading.Thread]::Sleep(150)
         if ($null -ne $Ui) {
             $seconds = [int]((Get-Date) - $start).TotalSeconds
             $Ui.Elapsed.Text = '已用时 ' + $seconds + ' 秒'

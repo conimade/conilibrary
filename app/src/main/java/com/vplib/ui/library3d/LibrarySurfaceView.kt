@@ -29,8 +29,17 @@ class LibrarySurfaceView @JvmOverloads constructor(
     defStyleAttr: Int = 0,
 ) : SurfaceView(context, attrs, defStyleAttr), SurfaceHolder.Callback {
 
+    init {
+        System.loadLibrary("rust_core")
+    }
+
     private var nativeHandle: Long = 0L
     private var destroyed: Boolean = false
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var lastDragX: Float = 0f
+    private var lastDragY: Float = 0f
+    private var dragInProgress: Boolean = false
+    private var dragSuppressed: Boolean = false
 
     /** Invoked on the UI thread when a tap hits a 3D landmark such as `service_desk`. */
     var onLandmarkClicked: ((String) -> Unit)? = null
@@ -75,7 +84,12 @@ class LibrarySurfaceView @JvmOverloads constructor(
     private val scaleDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean = true
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                // Pinch takes over; never let the single-finger pan fling.
+                cancelActiveDrag()
+                dragSuppressed = true
+                return true
+            }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val handle = nativeHandle
@@ -119,12 +133,19 @@ class LibrarySurfaceView @JvmOverloads constructor(
                 distanceY: Float,
             ): Boolean {
                 // Single-finger drag only; pinch gestures are handled by ScaleGestureDetector.
-                if (scaleDetector.isInProgress || e2.pointerCount != 1) return false
+                if (dragSuppressed || scaleDetector.isInProgress || e2.pointerCount != 1) {
+                    return false
+                }
                 val handle = nativeHandle
                 if (handle != 0L) {
-                    val dx = if (e1 != null) e2.x - e1.x else -distanceX
-                    val dy = if (e1 != null) e2.y - e1.y else -distanceY
-                    nativeOnDrag(handle, dx, dy, e2.x, e2.y)
+                    val index = e2.findPointerIndex(activePointerId)
+                    if (index >= 0) {
+                        val x = e2.getX(index)
+                        val y = e2.getY(index)
+                        if (x != lastDragX || y != lastDragY) {
+                            nativeOnDrag(handle, x, y, e2.eventTime)
+                        }
+                    }
                 }
                 return true
             }
@@ -175,13 +196,68 @@ class LibrarySurfaceView @JvmOverloads constructor(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (nativeHandle == 0L) return super.onTouchEvent(event)
+        val handle = nativeHandle
+        if (handle == 0L) return super.onTouchEvent(event)
+        val action = event.actionMasked
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
+                lastDragX = event.x
+                lastDragY = event.y
+                dragSuppressed = false
+                dragInProgress = true
+                nativeOnDragBegin(handle, lastDragX, lastDragY, event.eventTime)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // A second finger starts a pinch: cancel the pan without fling.
+                cancelActiveDrag()
+                dragSuppressed = true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // Re-anchor on the remaining finger so the next move cannot jump.
+                cancelActiveDrag()
+                dragSuppressed = true
+                val newIndex = if (event.actionIndex == 0) 1 else 0
+                if (newIndex < event.pointerCount) {
+                    activePointerId = event.getPointerId(newIndex)
+                    lastDragX = event.getX(newIndex)
+                    lastDragY = event.getY(newIndex)
+                }
+            }
+        }
         val scaleHandled = scaleDetector.onTouchEvent(event)
         val gestureHandled = gestureDetector.onTouchEvent(event)
-        if (event.actionMasked == MotionEvent.ACTION_UP) {
-            performClick()
+        when (action) {
+            MotionEvent.ACTION_MOVE -> {
+                val index = event.findPointerIndex(activePointerId)
+                if (index >= 0) {
+                    lastDragX = event.getX(index)
+                    lastDragY = event.getY(index)
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (dragInProgress) {
+                    nativeOnDragEnd(handle, event.eventTime)
+                    dragInProgress = false
+                }
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                performClick()
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                cancelActiveDrag()
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+            }
         }
         return scaleHandled || gestureHandled || true
+    }
+
+    private fun cancelActiveDrag() {
+        if (!dragInProgress) return
+        dragInProgress = false
+        val handle = nativeHandle
+        if (handle != 0L) {
+            nativeOnDragCancel(handle)
+        }
     }
 
     override fun performClick(): Boolean {
@@ -210,13 +286,10 @@ class LibrarySurfaceView @JvmOverloads constructor(
     private external fun nativeOnSizeChanged(handle: Long, width: Int, height: Int)
     private external fun nativeOnSingleTap(handle: Long, x: Float, y: Float)
     private external fun nativeOnLongPress(handle: Long, x: Float, y: Float)
-    private external fun nativeOnDrag(
-        handle: Long,
-        dx: Float,
-        dy: Float,
-        x: Float,
-        y: Float,
-    )
+    private external fun nativeOnDragBegin(handle: Long, x: Float, y: Float, timeMs: Long)
+    private external fun nativeOnDrag(handle: Long, x: Float, y: Float, timeMs: Long)
+    private external fun nativeOnDragEnd(handle: Long, timeMs: Long)
+    private external fun nativeOnDragCancel(handle: Long)
     private external fun nativeOnPinch(
         handle: Long,
         scale: Float,
@@ -228,10 +301,6 @@ class LibrarySurfaceView @JvmOverloads constructor(
     companion object {
         @Volatile
         private var activeInstance: LibrarySurfaceView? = null
-
-        init {
-            System.loadLibrary("rust_core")
-        }
 
         /** Wakes the active shared wgpu surface from Compose overlay gestures. */
         fun notifyActiveUserActivity() {

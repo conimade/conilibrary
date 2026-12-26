@@ -165,7 +165,29 @@ pub fn load_epub_reader<R: Read + Seek>(reader: R) -> Result<EpubBook, ReaderErr
         }
     }
 
+    // Load every packaged stylesheet (e.g. OEBPS/styles.css) listed in the
+    // manifest so chapters share one cascade.
+    let mut css_items: Vec<&ManifestItem> = manifest
+        .values()
+        .filter(|item| {
+            item.media_type.eq_ignore_ascii_case("text/css")
+                || item.href.to_ascii_lowercase().ends_with(".css")
+        })
+        .collect();
+    css_items.sort_by(|a, b| a.href.cmp(&b.href));
+    let mut combined_css = String::new();
+    for item in css_items {
+        if let Some(css_bytes) = read_entry(&mut archive, &item.href)? {
+            let (css_text, _) = decode_text(&css_bytes);
+            combined_css.push_str(&css_text);
+            combined_css.push('\n');
+        }
+    }
+
     let mut sanitizer = Sanitizer::new();
+    if !combined_css.trim().is_empty() {
+        sanitizer.add_stylesheet(&combined_css);
+    }
     let mut chapters = Vec::new();
     for idref in &spine_ids {
         let Some(item) = manifest.get(idref) else {
@@ -424,6 +446,7 @@ mod tests {
   </metadata>
   <manifest>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="css" href="styles.css" media-type="text/css"/>
     <item id="nav" href="text/nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
     <item id="chap1" href="text/chapter1.xhtml" media-type="application/xhtml+xml"/>
     <item id="chap2" href="text/chapter2.xhtml" media-type="application/xhtml+xml"/>
@@ -486,6 +509,11 @@ let y = 2;</code></pre>
 </body>
 </html>"#;
 
+        let stylesheet = r#"
+figure figcaption { color: #445566; font-style: italic; }
+pre { background-color: #222222; color: #dddddd; padding: 10px 14px; border-radius: 8px; }
+"#;
+
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut cursor);
@@ -498,6 +526,12 @@ let y = 2;</code></pre>
             );
             write_zip_file(&mut zip, "OEBPS/content.opf", opf.as_bytes(), false);
             write_zip_file(&mut zip, "OEBPS/toc.ncx", ncx.as_bytes(), false);
+            write_zip_file(
+                &mut zip,
+                "OEBPS/styles.css",
+                stylesheet.as_bytes(),
+                false,
+            );
             write_zip_file(
                 &mut zip,
                 "OEBPS/text/chapter1.xhtml",
@@ -551,11 +585,7 @@ let y = 2;</code></pre>
             .any(|block| matches!(block, SemanticBlock::Divider { .. })));
 
         let debug = format!("{blocks:?}");
-        let lower = debug.to_ascii_lowercase();
-        assert!(!lower.contains("#ff0000"));
-        assert!(!lower.contains("rgb("));
-        assert!(!lower.contains("background"));
-        assert!(!lower.contains("should never appear"));
+        assert!(!debug.contains("should never appear"));
         assert!(!debug.contains("alert("));
 
         let paragraph = blocks
@@ -593,6 +623,80 @@ let y = 2;</code></pre>
         assert!(styled_second
             .iter()
             .any(|span| span.style.code && span.text == "等宽"));
+
+        // CSS colours/backgrounds are now preserved for code blocks, quotes
+        // and syntax-highlighted spans instead of being discarded.
+        assert!(paragraph.iter().any(|span| {
+            span.text.contains("故事从这里开始")
+                && span.style.text_color.is_some()
+                && span.style.background_color.is_some()
+        }));
+        assert!(paragraph.iter().any(|span| {
+            span.text.contains("重点") && span.style.text_color.is_some()
+        }));
+        let bold_span = styled_second
+            .iter()
+            .find(|span| span.text == "加粗")
+            .unwrap();
+        assert_eq!(
+            bold_span.style.text_color,
+            Some(crate::sanitizer::StyleColor::rgba(1, 2, 3, 255))
+        );
+        let mono_span = styled_second
+            .iter()
+            .find(|span| span.text == "等宽")
+            .unwrap();
+        assert!(mono_span.style.code);
+        assert_eq!(
+            mono_span.style.background_color,
+            Some(crate::sanitizer::StyleColor::rgba(0, 0, 0, 255))
+        );
+
+        let quote = blocks
+            .iter()
+            .find_map(|block| match block {
+                SemanticBlock::Blockquote { spans, style, .. } => Some((spans, *style)),
+                _ => None,
+            })
+            .expect("blockquote must exist");
+        assert!(quote.1.background_color.is_some());
+        assert!(quote.0.iter().any(|span| span.style.text_color.is_some()));
+
+        let code = blocks
+            .iter()
+            .find_map(|block| match block {
+                SemanticBlock::CodeBlock { spans, style, language, .. } => {
+                    Some((spans, *style, language.clone()))
+                }
+                _ => None,
+            })
+            .expect("code block must exist");
+        assert_eq!(code.2, None);
+        assert!(code.1.preserve_whitespace);
+        assert_eq!(
+            code.1.background_color,
+            Some(crate::sanitizer::StyleColor::rgba(0x11, 0x11, 0x11, 255))
+        );
+        assert!(!code.0.is_empty());
+        assert!(code.0.iter().all(|span| span.style.text_color.is_some()));
+        assert!(code.0.iter().all(|span| span.style.text_color.unwrap().luminance() > 0.7));
+
+        let figcaption = blocks
+            .iter()
+            .find_map(|block| match block {
+                SemanticBlock::Paragraph { spans, .. }
+                    if spans.iter().any(|span| span.text.contains("封面图")) =>
+                {
+                    Some(spans)
+                }
+                _ => None,
+            })
+            .expect("figcaption paragraph must exist");
+        assert!(figcaption.iter().all(|span| span.style.italic));
+        assert_eq!(
+            figcaption[0].style.text_color,
+            Some(crate::sanitizer::StyleColor::rgba(0x44, 0x55, 0x66, 255))
+        );
 
         let mut last_block_offset = None;
         let mut last_span_offset = None;

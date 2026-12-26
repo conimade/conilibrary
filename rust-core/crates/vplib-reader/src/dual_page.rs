@@ -13,7 +13,8 @@
 use crate::layout::{find_page_for_offset, LayoutConfig, PageLayout};
 use crate::paginator::{AnchorRelocation, Paginator};
 use crate::render_pass::{
-    build_page_plan, ColoredRect, ImagePlacement, PageContent, PageRenderPlan, ReaderChrome,
+    build_page_plan, ColoredRect, DecorationQuad, ImagePlacement, PageContent, PageRenderPlan,
+    ReaderChrome,
     ReaderTheme, Rect, RgbaColor, TextLinePlan, WavyStroke,
 };
 
@@ -431,6 +432,11 @@ fn merge_spread_side(
         side_width,
         side_height,
     );
+    for quad in &source.decoration_quads {
+        if let Some(rect) = clip_offset_rect(quad.rect, dx, side_width, side_height) {
+            target.decoration_quads.push(DecorationQuad { rect, ..*quad });
+        }
+    }
     merge_colored_rects(
         &mut target.image_placeholder_rects,
         &source.image_placeholder_rects,
@@ -529,6 +535,7 @@ pub fn compose_spread_plan(
             .unwrap_or([0.0, 0.0]),
         background: theme.background,
         highlight_rects: Vec::new(),
+        decoration_quads: Vec::new(),
         underline_strokes: Vec::new(),
         divider_rects: Vec::new(),
         image_rects: Vec::new(),
@@ -836,6 +843,7 @@ mod tests {
             width: 312.0,
             height: 576.0,
             lines,
+            block_boxes: Vec::new(),
         }
     }
 

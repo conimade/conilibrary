@@ -3,6 +3,7 @@ package com.vplib.ui.library3d
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -32,6 +33,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -39,6 +42,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -133,6 +141,7 @@ private fun stablePositive(hash: Int): Int = hash and 0x7FFFFFFF
 
 /** Builds a deterministic, tightly packed row of decorative filler spines. */
 private fun generateFillerSpines(
+    categoryId: Int,
     unit: Int,
     tier: Int,
     categoryColor: Color,
@@ -147,7 +156,7 @@ private fun generateFillerSpines(
         hsl,
     )
     val categoryHue = hsl[0]
-    val cellSeed = stableHash("filler-$unit-$tier", unit * 37 + tier * 101)
+    val cellSeed = stableHash("filler-$categoryId-$unit-$tier", categoryId * 131 + unit * 37 + tier * 101)
     val spines = ArrayList<FillerSpine>(16)
     var cursor = 0f
     var index = 0
@@ -390,10 +399,10 @@ fun L2ShelfScreen(
     val categoryBooks = remember(books, categoryId) {
         books.filter { it.categoryId == categoryId }
     }
-    val categoryIndex = sortedCategories.indexOfFirst { it.id == categoryId }
     val tiers = remember(categoryBooks) { layoutSpines(categoryBooks) }
     val laidOutCount = remember(tiers) { tiers.sumOf { it.size } }
     val density = LocalDensity.current
+    val focusRequester = remember { FocusRequester() }
 
     var zoom by remember(categoryId) { mutableStateOf(1f) }
     var pan by remember(categoryId) { mutableStateOf(Offset.Zero) }
@@ -404,13 +413,32 @@ fun L2ShelfScreen(
         pan = Offset.Zero
     }
 
-    fun switchBy(delta: Int) {
+    fun switchBy(delta: Int, source: String = "gesture") {
         if (sortedCategories.isEmpty()) return
-        val base = if (categoryIndex >= 0) categoryIndex else 0
-        val next = (base + delta).mod(sortedCategories.size)
-        val target = sortedCategories[next].id
-        android.util.Log.i("VplibL2", "shelf_switch adjacent shelf from=$categoryId to=$target")
+        // Neighbour switching stays inside the current A-E zone and clamps at
+        // the boundary instead of wrapping into another zone.
+        val zoneCategories = sortedCategories.filter { it.zone == zone }
+        val zoneList = if (zoneCategories.isNotEmpty()) zoneCategories else sortedCategories
+        val base = zoneList.indexOfFirst { it.id == categoryId }
+        if (base < 0) return
+        val next = base + delta
+        if (next !in zoneList.indices) {
+            android.util.Log.i(
+                "VplibL2",
+                "shelf_switch boundary category=$categoryId zone=$zone delta=$delta source=$source",
+            )
+            return
+        }
+        val target = zoneList[next].id
+        android.util.Log.i(
+            "VplibL2",
+            "shelf_switch adjacent shelf from=$categoryId to=$target zone=$zone source=$source",
+        )
         onSelectCategory(target)
+    }
+
+    LaunchedEffect(categoryId) {
+        runCatching { focusRequester.requestFocus() }
     }
 
     LaunchedEffect(categoryId, categoryBooks.size, highlightedBookId) {
@@ -427,7 +455,7 @@ fun L2ShelfScreen(
         pan = Offset.Zero
         android.util.Log.i(
             "VplibL2",
-            "L2 shelf front view category=$categoryId name=$categoryName " +
+            "L2 shelf front view category=$categoryId name=$categoryName zone=$zone " +
                 "5x6 grid slots=30 books=${categoryBooks.size} laid_out=$laidOutCount " +
                 "spine_only=true perspective3d=true spines rendered",
         )
@@ -437,7 +465,23 @@ fun L2ShelfScreen(
         modifier = modifier
             .fillMaxSize()
             .background(SHELF_BACK_WALL)
-            .testTag("l2_shelf"),
+            .testTag("l2_shelf")
+            .focusRequester(focusRequester)
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.DirectionLeft -> {
+                        switchBy(-1, source = "key")
+                        true
+                    }
+                    Key.DirectionRight -> {
+                        switchBy(1, source = "key")
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .focusable(),
     ) {
         Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 8.dp)) {
             Surface(
@@ -714,8 +758,8 @@ fun L2ShelfScreen(
                                     for (tier in 0 until SHELF_TIERS) {
                                         val tierIndex = unit * SHELF_TIERS + tier
                                         val spines = tiers[tierIndex]
-                                        val fillers = remember(unit, tier, color) {
-                                            generateFillerSpines(unit, tier, color)
+                                        val fillers = remember(categoryId, unit, tier, color) {
+                                            generateFillerSpines(categoryId, unit, tier, color)
                                         }
                                         Column(
                                             modifier = Modifier
@@ -765,7 +809,13 @@ fun L2ShelfScreen(
                                                             categoryColor = color,
                                                             unitYaw = unitYaw * 0.45f,
                                                             highlighted = placement.book.id == highlightedBookId,
-                                                            onClick = { onBookClick(placement.book) },
+                                                            onClick = {
+                                                                android.util.Log.i(
+                                                                    "VplibL2",
+                                                                    "spine selected book=${placement.book.id} category=$categoryId",
+                                                                )
+                                                                onBookClick(placement.book)
+                                                            },
                                                         )
                                                     }
                                                 }

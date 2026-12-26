@@ -1,0 +1,29 @@
+问题: 就是点进这个 APP 以后，然后首页的这个图书馆的视图，我手指拖动它的移动太变态了，就是它不是跟着手指乱窜
+
+
+这种“手指拖动时视角乱窜、不跟手”的问题，通常是由以下 4 个典型原因导致的（重点排查 Android 手势与 vplib-scene 相机控制器的坐标映射）：
+由于我目前只能读取仓库首页的 README.md 概览，无法直接查看 rust-core/crates/vplib-scene 和 app/ 下的具体源码，你可以按以下方向快速定位： [1] (https://github.com/conimade/conilibrary)
+
+1. 屏幕像素坐标与 3D 世界坐标的换算比例失真（最常见）
+
+• 原因：Android 触摸事件传递下来的是物理像素（px），但 vplib-scene 相机控制器可能直接把 delta_x / delta_y 当成了 3D 世界单位，或者乘了一个固定常数，而没有根据当前相机高度/距离（Zoom 级别）、FOV（视场角）以及屏幕分辨率/DPI 动态计算“每像素对应多少世界距离”。
+• 表现：在高分辨率手机上滑动一点点，相机就飞出几百米；或者缩放层级不同时，滑动速度完全不对。
+• 排查与修复：使用射线与地面/书架平面的交点差值（Ray-Plane Intersection Delta）来计算平移量，或者根据公式 world_per_px = (2.0 * camera_distance * tan(fov / 2.0)) / viewport_height 动态缩放位移。
+
+2. Compose 手势传参时“累计偏移”与“单帧增量”混淆
+
+• 原因：在 Jetpack Compose（pointerInput / detectDragGestures）或 Android MotionEvent 中，如果把手指按下以来的总位移（Total Offset）当成了单次回调的增量（Delta）传给 Rust 的 vplib-scene 状态机，会导致每一帧都在累加位移，产生指数级“乱窜”或抖动。
+• 排查与修复：检查 Android 端 JNI 调用处的回调参数，确保传入 Rust 的是 current_pos - last_pos（单帧增量），并在 ACTION_DOWN / ACTION_POINTER_UP（多指切换）时重置 last_pos。
+
+3. 相机坐标系方向与相机朝向（Yaw/Pitch）未对齐
+
+• 原因：如果首页 L1 俯视视角存在一定的俯仰角（Pitch）或偏航角（Yaw），而拖动时直接修改相机的 X / Z 世界坐标，没有投影到相机当前的 Right（右向量）和 Forward（水平前向量）上，就会出现“往左滑却斜着飞”的不跟手现象。
+• 排查与修复：确保平移方向由相机当前的水平右方向 cam_right 和水平前方向 cam_forward 线性组合而成，并且拖动场景时相机移动方向应与手指滑动方向相反（模拟“抓着地面拖动”的直觉）。
+
+4. 双指缩放/旋转与单指拖拽冲突（多点触控跳变）
+
+• 原因：双指缩放结束、其中一根手指先抬起时，另一根手指的坐标瞬间成为主触点，如果状态机没有重置参考点，会产生一帧巨大的 delta 跳跃，导致画面瞬间瞬移。
+• 排查与修复：监听触控点数量（pointerCount）变化，一旦触控点数改变，清空当帧的平移增量并重新锚定起始坐标。
+如果你能贴出以下任意一段代码，我可以直接帮你改好并给出精确的修复方案：
+• rust-core/crates/vplib-scene 中处理相机平移/拖拽的代码
+• app/（Android 端）中接收触摸手势并调用 JNI/UniFFI 的代码

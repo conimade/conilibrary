@@ -19,7 +19,7 @@
         Invoke-UiNodeTap -Node $start | Out-Null
         $readerWait = Wait-UiMatch -TimeoutSec 5 -Name 'tet15-reader' -Predicate {
             param($h)
-            return (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReturnShelf)
+            return (Find-UiLabelNode -Hierarchy $h -Pattern $script:PatReaderPageIndicator)
         }
         if (-not $readerWait.Matched) {
             throw ("Tapping start-reading did not open the L3 reader on the same surface. Labels: " + (Get-UiLabelSummary -Hierarchy $readerWait.Hierarchy))

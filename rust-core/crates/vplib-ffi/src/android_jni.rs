@@ -260,7 +260,10 @@ impl SurfaceLifecycle {
 pub enum InputEvent {
     SingleTap { x: f32, y: f32 },
     LongPress { x: f32, y: f32 },
-    Drag { dx: f32, dy: f32, x: f32, y: f32 },
+    DragBegin { x: f32, y: f32, time_ms: i64 },
+    Drag { x: f32, y: f32, time_ms: i64 },
+    DragEnd { time_ms: i64 },
+    DragCancel,
     Pinch { scale: f32, focus_x: f32, focus_y: f32 },
     Viewport { width: u32, height: u32 },
     /// Compose overlays (L2 shelf, L3 reader) report interactions so the
@@ -495,10 +498,31 @@ impl AndroidRenderDelegate {
                         self.scene_events.deliver(hit);
                     }
                 }
-                InputEvent::Drag { dx, dy, .. } => {
+                InputEvent::DragBegin { x, y, time_ms } => {
                     if let Some(context) = self.context.as_mut() {
                         if context.mode() == RenderMode::Library3D {
-                            context.handle_drag(dx, dy);
+                            context.handle_drag_begin(x, y, time_ms);
+                        }
+                    }
+                }
+                InputEvent::Drag { x, y, time_ms } => {
+                    if let Some(context) = self.context.as_mut() {
+                        if context.mode() == RenderMode::Library3D {
+                            context.handle_drag(x, y, time_ms);
+                        }
+                    }
+                }
+                InputEvent::DragEnd { time_ms } => {
+                    if let Some(context) = self.context.as_mut() {
+                        if context.mode() == RenderMode::Library3D {
+                            context.handle_drag_end(time_ms);
+                        }
+                    }
+                }
+                InputEvent::DragCancel => {
+                    if let Some(context) = self.context.as_mut() {
+                        if context.mode() == RenderMode::Library3D {
+                            context.handle_drag_cancel();
                         }
                     }
                 }
@@ -845,17 +869,56 @@ pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeOnLo
 
 #[cfg(target_os = "android")]
 #[no_mangle]
+pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeOnDragBegin(
+    _env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    x: jfloat,
+    y: jfloat,
+    time_ms: jlong,
+) {
+    if let Some(bridge) = bridge_from_handle(handle) {
+        bridge.push_event(InputEvent::DragBegin { x, y, time_ms });
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
 pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeOnDrag(
     _env: JNIEnv,
     _this: JObject,
     handle: jlong,
-    dx: jfloat,
-    dy: jfloat,
     x: jfloat,
     y: jfloat,
+    time_ms: jlong,
 ) {
     if let Some(bridge) = bridge_from_handle(handle) {
-        bridge.push_event(InputEvent::Drag { dx, dy, x, y });
+        bridge.push_event(InputEvent::Drag { x, y, time_ms });
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeOnDragEnd(
+    _env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    time_ms: jlong,
+) {
+    if let Some(bridge) = bridge_from_handle(handle) {
+        bridge.push_event(InputEvent::DragEnd { time_ms });
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_vplib_ui_library3d_LibrarySurfaceView_nativeOnDragCancel(
+    _env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) {
+    if let Some(bridge) = bridge_from_handle(handle) {
+        bridge.push_event(InputEvent::DragCancel);
     }
 }
 
@@ -991,7 +1054,18 @@ mod tests {
     fn bridge_forwards_gesture_events_in_order() {
         let bridge = SurfaceBridge::new();
         bridge.push_event(InputEvent::Viewport { width: 1080, height: 2400 });
-        bridge.push_event(InputEvent::Drag { dx: 12.0, dy: -4.0, x: 100.0, y: 200.0 });
+        bridge.push_event(InputEvent::DragBegin {
+            x: 90.0,
+            y: 204.0,
+            time_ms: 1000,
+        });
+        bridge.push_event(InputEvent::Drag {
+            x: 100.0,
+            y: 200.0,
+            time_ms: 1016,
+        });
+        bridge.push_event(InputEvent::DragEnd { time_ms: 1032 });
+        bridge.push_event(InputEvent::DragCancel);
         bridge.push_event(InputEvent::Pinch { scale: 1.25, focus_x: 540.0, focus_y: 1200.0 });
         bridge.push_event(InputEvent::LongPress { x: 50.0, y: 60.0 });
         bridge.push_event(InputEvent::SingleTap { x: 70.0, y: 80.0 });
@@ -1001,7 +1075,18 @@ mod tests {
             events,
             vec![
                 InputEvent::Viewport { width: 1080, height: 2400 },
-                InputEvent::Drag { dx: 12.0, dy: -4.0, x: 100.0, y: 200.0 },
+                InputEvent::DragBegin {
+                    x: 90.0,
+                    y: 204.0,
+                    time_ms: 1000,
+                },
+                InputEvent::Drag {
+                    x: 100.0,
+                    y: 200.0,
+                    time_ms: 1016,
+                },
+                InputEvent::DragEnd { time_ms: 1032 },
+                InputEvent::DragCancel,
                 InputEvent::Pinch { scale: 1.25, focus_x: 540.0, focus_y: 1200.0 },
                 InputEvent::LongPress { x: 50.0, y: 60.0 },
                 InputEvent::SingleTap { x: 70.0, y: 80.0 },

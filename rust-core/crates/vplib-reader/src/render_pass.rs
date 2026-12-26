@@ -23,11 +23,13 @@ use glyphon::{
 use thiserror::Error;
 
 use crate::dual_page::{compose_spread_plan, SpreadPageContent};
-use crate::layout::{LayoutLine, LayoutLineKind, PageLayout};
-use crate::sanitizer::TextStyle;
+use crate::layout::{LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout};
+use crate::sanitizer::StyleColor;
 
 /// Embedded WGSL shader for the two-page curl / cover / scroll composite.
 pub const PAGE_CURL_WGSL: &str = include_str!("../shaders/page_curl.wgsl");
+/// Embedded WGSL shader for instanced SDF rounded rectangles.
+pub const QUAD_WGSL: &str = include_str!("../shaders/quad.wgsl");
 /// Height of the optional header status bar in page pixels.
 pub const HEADER_BAR_HEIGHT: f32 = 30.0;
 /// Height of the optional footer status bar in page pixels.
@@ -705,6 +707,19 @@ pub struct ColoredRect {
     pub color: RgbaColor,
 }
 
+/// One rounded-rectangle decoration instance for the SDF quad pipeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecorationQuad {
+    pub rect: Rect,
+    pub bg_color: RgbaColor,
+    pub border_color: RgbaColor,
+    pub border_width: f32,
+    /// Corner radius of the top corners in pixels.
+    pub corner_radius: f32,
+    /// Corner radius of the bottom corners in pixels.
+    pub corner_radius_bottom: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WavyStroke {
     pub x0: f32,
@@ -736,6 +751,9 @@ pub struct PageRenderPlan {
     pub content_origin: [f32; 2],
     pub background: RgbaColor,
     pub highlight_rects: Vec<ColoredRect>,
+    /// Rounded decoration quads (code block / blockquote boxes, inline-code
+    /// capsules) drawn below the text layer.
+    pub decoration_quads: Vec<DecorationQuad>,
     pub underline_strokes: Vec<WavyStroke>,
     pub divider_rects: Vec<ColoredRect>,
     pub image_rects: Vec<ImagePlacement>,
@@ -793,8 +811,93 @@ impl PageContent {
 }
 
 /// Converts style flags to a compact grouping key.
-fn style_key(style: TextStyle) -> (bool, bool, bool) {
-    (style.bold, style.italic, style.code)
+fn style_color_to_rgba(color: StyleColor) -> RgbaColor {
+    RgbaColor::new(color.0[0], color.0[1], color.0[2], color.0[3])
+}
+
+fn rgba_luminance(color: RgbaColor) -> f32 {
+    (0.299 * f32::from(color.r) + 0.587 * f32::from(color.g) + 0.114 * f32::from(color.b))
+        / 255.0
+}
+
+fn theme_is_dark(theme: &ReaderTheme) -> bool {
+    rgba_luminance(theme.background) < 0.5
+}
+
+/// Maps light EPUB backgrounds (e.g. `#f5f5f5`) to a dark neutral box in dark
+/// themes so code blocks do not glare inside night mode.
+fn adapt_block_background(color: RgbaColor, theme: &ReaderTheme) -> RgbaColor {
+    if theme_is_dark(theme) && rgba_luminance(color) > 0.55 {
+        RgbaColor::new(0x1E, 0x1E, 0x1E, color.a)
+    } else {
+        color
+    }
+}
+
+fn adapt_border_color(color: RgbaColor, theme: &ReaderTheme) -> RgbaColor {
+    if theme_is_dark(theme) && rgba_luminance(color) < 0.45 {
+        RgbaColor::new(0x66, 0x66, 0x66, color.a)
+    } else {
+        color
+    }
+}
+
+fn adapt_ink_color(color: RgbaColor, theme: &ReaderTheme) -> RgbaColor {
+    let luminance = rgba_luminance(color);
+    if theme_is_dark(theme) && luminance < 0.35 {
+        RgbaColor::new(0xD8, 0xD8, 0xD8, color.a)
+    } else if !theme_is_dark(theme) && luminance > 0.88 {
+        RgbaColor::new(0x3B, 0x2F, 0x23, color.a)
+    } else {
+        color
+    }
+}
+
+fn default_inline_code_bg(theme: &ReaderTheme) -> RgbaColor {
+    if theme_is_dark(theme) {
+        RgbaColor::new(255, 255, 255, 30)
+    } else {
+        RgbaColor::new(0, 0, 0, 18)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_inline_capsule(
+    quads: &mut Vec<DecorationQuad>,
+    glyphs: &[LayoutGlyph],
+    start: usize,
+    end: usize,
+    line_base_x: f32,
+    line_base_y: f32,
+    line_height: f32,
+    background: Option<StyleColor>,
+    theme: &ReaderTheme,
+) {
+    if end <= start || start >= glyphs.len() {
+        return;
+    }
+    let first = &glyphs[start];
+    let last = &glyphs[end - 1];
+    let x0 = line_base_x + first.x - 1.5;
+    let x1 = line_base_x + last.x + last.width.max(0.1) + 1.5;
+    let height = (line_height * 0.78).max(1.0);
+    let rect = Rect::new(
+        x0,
+        line_base_y + (line_height - height) * 0.5,
+        (x1 - x0).max(1.0),
+        height,
+    );
+    let color = background
+        .map(style_color_to_rgba)
+        .unwrap_or_else(|| default_inline_code_bg(theme));
+    quads.push(DecorationQuad {
+        rect,
+        bg_color: adapt_block_background(color, theme),
+        border_color: RgbaColor::new(0, 0, 0, 0),
+        border_width: 0.0,
+        corner_radius: 3.0,
+        corner_radius_bottom: 3.0,
+    });
 }
 
 /// Returns horizontal runs (absolute page x start/end) whose glyphs fall
@@ -860,17 +963,116 @@ pub fn build_page_plan(
     let padding_y = ((page_h - content_h) * 0.5).max(0.0);
 
     let mut highlight_rects = Vec::new();
+    let mut decoration_quads: Vec<DecorationQuad> = Vec::new();
     let mut underline_strokes = Vec::new();
     let mut divider_rects = Vec::new();
     let mut image_rects = Vec::new();
     let mut image_placeholder_rects = Vec::new();
     let mut text_lines = Vec::new();
 
+    // Code block / blockquote boxes and quote borders.
+    for block in &layout.block_boxes {
+        let rect = Rect::new(
+            padding_x + block.x,
+            padding_y + block.y,
+            block.width,
+            block.height,
+        );
+        let Some(clipped) = clip_rect(rect, [page_w, page_h]) else {
+            continue;
+        };
+        let radius = f32::from(block.style.border_radius);
+        let top_radius = if block.rounded_top { radius } else { 0.0 };
+        let bottom_radius = if block.rounded_bottom { radius } else { 0.0 };
+        if let Some(background) = block.style.background_color {
+            decoration_quads.push(DecorationQuad {
+                rect: clipped,
+                bg_color: adapt_block_background(style_color_to_rgba(background), theme),
+                border_color: RgbaColor::new(0, 0, 0, 0),
+                border_width: 0.0,
+                corner_radius: top_radius,
+                corner_radius_bottom: bottom_radius,
+            });
+        }
+        if block.style.border_width > 0 {
+            if let Some(border_color) = block.style.border_color {
+                let width = block
+                    .style
+                    .border_width_f32()
+                    .min(clipped.width * 0.5)
+                    .max(1.0);
+                decoration_quads.push(DecorationQuad {
+                    rect: Rect::new(clipped.x, clipped.y, width, clipped.height),
+                    bg_color: adapt_border_color(style_color_to_rgba(border_color), theme),
+                    border_color: RgbaColor::new(0, 0, 0, 0),
+                    border_width: 0.0,
+                    corner_radius: 0.0,
+                    corner_radius_bottom: 0.0,
+                });
+            }
+        }
+    }
+
     for line in &layout.lines {
         let line_base_x = padding_x + line.x;
         let line_base_y = padding_y + line.y;
         match &line.kind {
             LayoutLineKind::Text => {
+                // Determine whether this line sits on a dark block background
+                // (code block in night theme) so default ink stays readable.
+                let line_center_y = line_base_y + line.height * 0.5;
+                let line_bg_dark = layout.block_boxes.iter().any(|block| {
+                    let top = padding_y + block.y;
+                    let bottom = top + block.height;
+                    line_center_y >= top
+                        && line_center_y <= bottom
+                        && block
+                            .style
+                            .background_color
+                            .is_some_and(|background| {
+                                rgba_luminance(adapt_block_background(
+                                    style_color_to_rgba(background),
+                                    theme,
+                                )) < 0.45
+                            })
+                });
+
+                // Inline code capsules and highlighted inline spans.
+                let mut capsule_start: Option<usize> = None;
+                for (index, glyph) in line.glyphs.iter().enumerate() {
+                    let capsule = glyph.style.inline_code || glyph.style.background_color.is_some();
+                    if capsule {
+                        if capsule_start.is_none() {
+                            capsule_start = Some(index);
+                        }
+                    } else if let Some(start) = capsule_start.take() {
+                        push_inline_capsule(
+                            &mut decoration_quads,
+                            &line.glyphs,
+                            start,
+                            index,
+                            line_base_x,
+                            line_base_y,
+                            line.height,
+                            line.glyphs[start].style.background_color,
+                            theme,
+                        );
+                    }
+                }
+                if let Some(start) = capsule_start {
+                    push_inline_capsule(
+                        &mut decoration_quads,
+                        &line.glyphs,
+                        start,
+                        line.glyphs.len(),
+                        line_base_x,
+                        line_base_y,
+                        line.height,
+                        line.glyphs[start].style.background_color,
+                        theme,
+                    );
+                }
+
                 // Highlight rectangles.
                 for range in &content.highlights {
                     let color = range.color.unwrap_or(theme.highlight);
@@ -917,12 +1119,22 @@ pub fn build_page_plan(
                     }
                 }
 
-                // Body text spans grouped by consecutive style.
+                // Body text spans grouped by consecutive style and colour.
                 let mut spans: Vec<TextSpanPlan> = Vec::new();
                 for glyph in &line.glyphs {
-                    let key = style_key(glyph.style);
+                    let color = match glyph.style.text_color {
+                        Some(explicit) => adapt_ink_color(style_color_to_rgba(explicit), theme),
+                        None if line_bg_dark => RgbaColor::new(0xE6, 0xE6, 0xE6, 255),
+                        None => theme.foreground,
+                    };
+                    let bold = glyph.style.bold;
+                    let italic = glyph.style.italic;
+                    let code = glyph.style.code;
                     let extend = spans.last().is_some_and(|span| {
-                        (span.bold, span.italic, span.code) == key
+                        span.bold == bold
+                            && span.italic == italic
+                            && span.code == code
+                            && span.color == color
                     });
                     if extend {
                         if let Some(span) = spans.last_mut() {
@@ -931,10 +1143,10 @@ pub fn build_page_plan(
                     } else {
                         spans.push(TextSpanPlan {
                             text: glyph.ch.to_string(),
-                            bold: key.0,
-                            italic: key.1,
-                            code: key.2,
-                            color: theme.foreground,
+                            bold,
+                            italic,
+                            code,
+                            color,
                         });
                     }
                 }
@@ -1054,6 +1266,7 @@ pub fn build_page_plan(
         content_origin: [padding_x, padding_y],
         background: theme.background,
         highlight_rects,
+        decoration_quads,
         underline_strokes,
         divider_rects,
         image_rects,
@@ -1178,6 +1391,60 @@ fn push_wave_segment(
     vertices.push(vertex(a));
     vertices.push(vertex(c));
     vertices.push(vertex(d));
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct QuadUniform {
+    screen_size: [f32; 2],
+    _padding: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct QuadInstanceGpu {
+    rect: [f32; 4],
+    bg_color: [f32; 4],
+    border_color: [f32; 4],
+    border_width: f32,
+    corner_radius: f32,
+    corner_radius_bottom: f32,
+    _padding: f32,
+}
+
+impl QuadInstanceGpu {
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+            0 => Float32x4,
+            1 => Float32x4,
+            2 => Float32x4,
+            3 => Float32,
+            4 => Float32,
+            5 => Float32
+        ];
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &ATTRIBUTES,
+        }
+    }
+}
+
+/// Converts the CPU plan's decoration quads into instanced GPU data.
+pub(crate) fn build_quad_instances(plan: &PageRenderPlan) -> Vec<QuadInstanceGpu> {
+    plan.decoration_quads
+        .iter()
+        .filter(|quad| quad.rect.is_valid())
+        .map(|quad| QuadInstanceGpu {
+            rect: [quad.rect.x, quad.rect.y, quad.rect.width, quad.rect.height],
+            bg_color: quad.bg_color.to_linear(),
+            border_color: quad.border_color.to_linear(),
+            border_width: quad.border_width.max(0.0),
+            corner_radius: quad.corner_radius.max(0.0),
+            corner_radius_bottom: quad.corner_radius_bottom.max(0.0),
+            _padding: 0.0,
+        })
+        .collect()
 }
 
 /// Converts the CPU plan's solid/wavy overlays into GPU overlay vertices.
@@ -1569,6 +1836,10 @@ pub struct ReaderRenderPass {
 
     overlay_pipeline: wgpu::RenderPipeline,
 
+    quad_pipeline: wgpu::RenderPipeline,
+    quad_uniform: wgpu::Buffer,
+    quad_bind_group: wgpu::BindGroup,
+
     image_pipeline: wgpu::RenderPipeline,
     image_bind_group_layout: wgpu::BindGroupLayout,
     image_sampler: wgpu::Sampler,
@@ -1673,6 +1944,59 @@ impl ReaderRenderPass {
             PAGE_TARGET_FORMAT,
             wgpu::BlendState::ALPHA_BLENDING,
         );
+
+        // ---- SDF rounded-rectangle decoration pipeline ----
+        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vplib-reader-quad-shader"),
+            source: wgpu::ShaderSource::Wgsl(QUAD_WGSL.into()),
+        });
+        let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vplib-reader-quad-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vplib-reader-quad-pipeline-layout"),
+            bind_group_layouts: &[&quad_bgl],
+            push_constant_ranges: &[],
+        });
+        let quad_vertex_layouts = [QuadInstanceGpu::layout()];
+        let quad_pipeline = build_pipeline(
+            device,
+            "vplib-reader-quad-pipeline",
+            &quad_shader,
+            &quad_layout,
+            &quad_vertex_layouts,
+            PAGE_TARGET_FORMAT,
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let quad_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vplib-reader-quad-uniform"),
+            size: size_of::<QuadUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let initial_quad = QuadUniform {
+            screen_size: [width as f32, height as f32],
+            _padding: [0.0, 0.0],
+        };
+        queue.write_buffer(&quad_uniform, 0, bytemuck::bytes_of(&initial_quad));
+        let quad_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vplib-reader-quad-bind-group"),
+            layout: &quad_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: quad_uniform.as_entire_binding(),
+            }],
+        });
 
         // ---- Image pipeline ----
         let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1848,6 +2172,9 @@ impl ReaderRenderPass {
             paper_bind_group,
             paper_uniform,
             overlay_pipeline,
+            quad_pipeline,
+            quad_uniform,
+            quad_bind_group,
             image_pipeline,
             image_bind_group_layout,
             image_sampler,
@@ -1961,6 +2288,11 @@ impl ReaderRenderPass {
         );
         let paper = paper_uniform_for_theme(&self.theme, width as f32, height as f32);
         queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&paper));
+        let quad = QuadUniform {
+            screen_size: [width as f32, height as f32],
+            _padding: [0.0, 0.0],
+        };
+        queue.write_buffer(&self.quad_uniform, 0, bytemuck::bytes_of(&quad));
         self.rebuild_all_plans();
     }
 
@@ -2263,6 +2595,21 @@ impl ReaderRenderPass {
             log::warn!("vplib-reader: glyphon text prepare failed: {err:?}");
         }
 
+        let quad_instances = build_quad_instances(&plan);
+        let quad_buffer = if quad_instances.is_empty() {
+            None
+        } else {
+            let bytes: &[u8] = bytemuck::cast_slice(&quad_instances);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vplib-reader-quad-instances"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytes);
+            Some(buffer)
+        };
+
         let overlay_vertices = build_overlay_vertices(&plan, page_size);
         let overlay_buffer = if overlay_vertices.is_empty() {
             None
@@ -2316,14 +2663,23 @@ impl ReaderRenderPass {
             pass.set_bind_group(0, &self.paper_bind_group, &[]);
             pass.draw(0..3, 0..1);
 
-            // 2. Highlights, placeholders, dividers, wavy underlines, chrome.
+            // 2. Decoration layer: instanced SDF rounded rectangles (code
+            // block / blockquote boxes and inline-code capsules).
+            if let Some(buffer) = quad_buffer.as_ref() {
+                pass.set_pipeline(&self.quad_pipeline);
+                pass.set_bind_group(0, &self.quad_bind_group, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..6, 0..quad_instances.len() as u32);
+            }
+
+            // 3. Highlights, placeholders, dividers, wavy underlines, chrome.
             if let Some(buffer) = overlay_buffer.as_ref() {
                 pass.set_pipeline(&self.overlay_pipeline);
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..overlay_vertices.len() as u32, 0..1);
             }
 
-            // 3. Uploaded inline images.
+            // 4. Uploaded inline images.
             if !image_draws.is_empty() {
                 pass.set_pipeline(&self.image_pipeline);
                 for (buffer, src) in &image_draws {
@@ -2335,7 +2691,7 @@ impl ReaderRenderPass {
                 }
             }
 
-            // 4. glyphon shaped text.
+            // 5. glyphon shaped text (always on top of decorations).
             if let Err(err) =
                 self.text_renderer
                     .render(&self.text_atlas, &self.text_viewport, &mut pass)
@@ -2400,7 +2756,7 @@ impl ReaderRenderPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::LayoutGlyph;
+    use crate::sanitizer::TextStyle;
 
     fn sample_page_layout() -> PageLayout {
         let style = TextStyle::default();
@@ -2504,6 +2860,7 @@ mod tests {
             width: 312.0,
             height: 576.0,
             lines: vec![line1, line2, image_line, divider_line],
+            block_boxes: Vec::new(),
         }
     }
 
@@ -2730,6 +3087,7 @@ mod tests {
             width: 312.0,
             height: 576.0,
             lines: Vec::new(),
+            block_boxes: Vec::new(),
         })
         .with_highlights(vec![HighlightRange::new(100, 200)])
         .with_underlines(vec![WavyUnderlineRange::new(100, 200)]);
@@ -2773,6 +3131,7 @@ mod tests {
             size: [100.0, 100.0],
             content_origin: [0.0, 0.0],
             background: theme.background,
+            decoration_quads: Vec::new(),
             highlight_rects: vec![ColoredRect {
                 rect: Rect::new(10.0, 20.0, 30.0, 40.0),
                 color: theme.highlight,
@@ -2807,6 +3166,113 @@ mod tests {
     }
 
     #[test]
+    fn plan_maps_block_boxes_and_inline_code_into_decoration_quads() {
+        use crate::layout::LayoutBlockBox;
+        use crate::sanitizer::{BlockStyle, StyleColor};
+
+        let inline_code = TextStyle {
+            code: true,
+            inline_code: true,
+            ..TextStyle::default()
+        };
+        let line = LayoutLine {
+            kind: LayoutLineKind::Text,
+            glyphs: vec![
+                LayoutGlyph {
+                    ch: 'a',
+                    char_offset: 0,
+                    x: 0.0,
+                    width: 10.0,
+                    style: inline_code,
+                    font_size: 18.0,
+                },
+                LayoutGlyph {
+                    ch: 'b',
+                    char_offset: 1,
+                    x: 10.0,
+                    width: 10.0,
+                    style: inline_code,
+                    font_size: 18.0,
+                },
+            ],
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 28.0,
+            font_size: 18.0,
+            char_offset_start: 0,
+            char_offset_end: 2,
+        };
+        let block_box = LayoutBlockBox {
+            x: 0.0,
+            y: 40.0,
+            width: 312.0,
+            height: 60.0,
+            style: BlockStyle {
+                background_color: Some(StyleColor::rgba(0xF5, 0xF5, 0xF5, 255)),
+                border_color: Some(StyleColor::rgba(0xAA, 0xAA, 0xAA, 255)),
+                border_width: 3,
+                border_radius: 6,
+                padding: [12, 16, 12, 16],
+                ..BlockStyle::default()
+            },
+            rounded_top: true,
+            rounded_bottom: false,
+        };
+        let layout = PageLayout {
+            chapter_index: 0,
+            page_index: 0,
+            char_offset_start: 0,
+            char_offset_end: 2,
+            width: 312.0,
+            height: 576.0,
+            lines: vec![line],
+            block_boxes: vec![block_box],
+        };
+
+        let light = build_page_plan(
+            &PageContent::new(layout.clone()),
+            &ReaderTheme::parchment(),
+            [360.0, 640.0],
+        );
+        // Block background + left border + inline capsule.
+        assert_eq!(light.decoration_quads.len(), 3);
+        let block = light.decoration_quads[0];
+        assert_eq!(block.rect, Rect::new(24.0, 32.0 + 40.0, 312.0, 60.0));
+        assert_eq!(block.bg_color, RgbaColor::new(0xF5, 0xF5, 0xF5, 255));
+        assert_eq!(block.corner_radius, 6.0);
+        assert_eq!(block.corner_radius_bottom, 0.0);
+        let border = light.decoration_quads[1];
+        assert_eq!(border.rect.width, 3.0);
+        assert_eq!(border.bg_color, RgbaColor::new(0xAA, 0xAA, 0xAA, 255));
+        let capsule = light.decoration_quads[2];
+        assert!(capsule.rect.y > 32.0 && capsule.rect.y < 64.0);
+        assert!(capsule.rect.width >= 22.0);
+        assert_eq!(capsule.corner_radius, 3.0);
+
+        let night = build_page_plan(
+            &PageContent::new(layout),
+            &ReaderTheme::night(),
+            [360.0, 640.0],
+        );
+        // Light CSS code background maps to a dark neutral block in night mode.
+        assert_eq!(
+            night.decoration_quads[0].bg_color,
+            RgbaColor::new(0x1E, 0x1E, 0x1E, 255)
+        );
+        assert_eq!(
+            adapt_border_color(RgbaColor::opaque(0x33, 0x33, 0x33), &ReaderTheme::night()),
+            RgbaColor::new(0x66, 0x66, 0x66, 255)
+        );
+
+        let gpu = build_quad_instances(&night);
+        assert_eq!(gpu.len(), 3);
+        assert_eq!(gpu[0].rect, [24.0, 72.0, 312.0, 60.0]);
+        assert_eq!(gpu[0].corner_radius, 6.0);
+        assert_eq!(gpu[0].corner_radius_bottom, 0.0);
+    }
+
+    #[test]
     fn paper_uniform_keeps_night_pure_black() {
         let night = ReaderTheme::night();
         let uniform = paper_uniform_for_theme(&night, 360.0, 640.0);
@@ -2838,6 +3304,7 @@ mod tests {
         validate_wgsl(PAPER_WGSL);
         validate_wgsl(OVERLAY_WGSL);
         validate_wgsl(IMAGE_WGSL);
+        validate_wgsl(QUAD_WGSL);
         assert!(PAGE_CURL_WGSL.contains("TexCurrent") || PAGE_CURL_WGSL.contains("tex_current"));
         assert!(PAGE_CURL_WGSL.contains("tex_next"));
         assert!(PAGE_CURL_WGSL.contains("mode_curl"));
