@@ -30,8 +30,12 @@ pub const BUNDLED_MONOSPACE_FAMILY: &str = "JetBrains Mono";
 pub struct LayoutConfig {
     pub viewport_width: f32,
     pub viewport_height: f32,
-    pub padding_x: f32,
-    pub padding_y: f32,
+    /// Independent safe-area insets (viewport pixels) reserved for headers,
+    /// footers and outer page margins around the content box.
+    pub padding_top: f32,
+    pub padding_bottom: f32,
+    pub padding_left: f32,
+    pub padding_right: f32,
     pub font_size: f32,
     pub line_height_multiplier: f32,
     pub image_height: f32,
@@ -45,6 +49,11 @@ pub struct LayoutConfig {
     /// When true draws non-selectable right-aligned line numbers in the code
     /// block's left gutter and indents the code body accordingly.
     pub show_code_line_numbers: bool,
+    /// True when each `PageLayout` represents one leaf of a dual-page spread.
+    /// In that mode even (left) pages start at `padding_left` and odd (right)
+    /// pages start at `padding_right` (the half-gutter shared at the spine),
+    /// so the two leaves never double the inner gutter margin.
+    pub dual_page: bool,
 }
 
 impl LayoutConfig {
@@ -52,8 +61,10 @@ impl LayoutConfig {
         Self {
             viewport_width: viewport_width.max(1.0),
             viewport_height: viewport_height.max(1.0),
-            padding_x: 0.0,
-            padding_y: 0.0,
+            padding_top: 0.0,
+            padding_bottom: 0.0,
+            padding_left: 0.0,
+            padding_right: 0.0,
             font_size: font_size.max(1.0),
             line_height_multiplier: 1.45,
             image_height: 160.0,
@@ -61,6 +72,7 @@ impl LayoutConfig {
             image_sizes: HashMap::new(),
             code_block_wrap: true,
             show_code_line_numbers: false,
+            dual_page: false,
         }
     }
 
@@ -84,9 +96,23 @@ impl LayoutConfig {
         self
     }
 
+    /// Compatibility helper: sets left/right to `x` and top/bottom to `y`.
     pub fn with_padding(mut self, x: f32, y: f32) -> Self {
-        self.padding_x = x.max(0.0);
-        self.padding_y = y.max(0.0);
+        let horizontal = x.max(0.0);
+        let vertical = y.max(0.0);
+        self.padding_left = horizontal;
+        self.padding_right = horizontal;
+        self.padding_top = vertical;
+        self.padding_bottom = vertical;
+        self
+    }
+
+    /// Sets all four independent safe-area insets.
+    pub fn with_insets(mut self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        self.padding_top = top.max(0.0);
+        self.padding_right = right.max(0.0);
+        self.padding_bottom = bottom.max(0.0);
+        self.padding_left = left.max(0.0);
         self
     }
 
@@ -101,11 +127,41 @@ impl LayoutConfig {
     }
 
     pub fn content_width(&self) -> f32 {
-        (self.viewport_width - 2.0 * self.padding_x).max(1.0)
+        (self.viewport_width - self.padding_left - self.padding_right).max(1.0)
     }
 
     pub fn content_height(&self) -> f32 {
-        (self.viewport_height - 2.0 * self.padding_y).max(1.0)
+        (self.viewport_height - self.padding_top - self.padding_bottom).max(1.0)
+    }
+
+    /// Marks the configuration as a dual-page spread column.
+    pub fn with_dual_page(mut self, dual_page: bool) -> Self {
+        self.dual_page = dual_page;
+        self
+    }
+
+    /// Standard viewport -> content-box conversion for a single page (or the
+    /// local viewport of one dual-page leaf).
+    pub fn viewport_to_content(&self, x: f32, y: f32) -> (f32, f32) {
+        (x - self.padding_left, y - self.padding_top)
+    }
+
+    /// Standard content-box -> viewport conversion for a single page (or the
+    /// local viewport of one dual-page leaf).
+    pub fn content_to_viewport(&self, x: f32, y: f32) -> (f32, f32) {
+        (x + self.padding_left, y + self.padding_top)
+    }
+
+    /// Content-box origin inside one paginated page viewport. In dual-page
+    /// mode the right leaf sits at the half-gutter (`padding_right`) inside its
+    /// own pane viewport.
+    fn page_origin(&self, page_index: usize) -> [f32; 2] {
+        let origin_x = if self.dual_page && page_index % 2 == 1 {
+            self.padding_right
+        } else {
+            self.padding_left
+        };
+        [origin_x, self.padding_top]
     }
 }
 
@@ -277,12 +333,35 @@ pub struct PageLayout {
     pub char_offset_end: u64,
     pub width: f32,
     pub height: f32,
+    /// Origin of the content box inside this page's viewport pane. In single
+    /// page mode the pane is the whole viewport; in dual-page mode it is the
+    /// left/right half-pane (right leaves include the shared half-gutter).
+    pub content_origin: [f32; 2],
     pub lines: Vec<LayoutLine>,
     /// Background boxes for code blocks, blockquotes and their page splits.
     pub block_boxes: Vec<LayoutBlockBox>,
 }
 
 impl PageLayout {
+    /// Standard viewport -> content-box conversion. Input coordinates are in
+    /// this page's viewport pane (full viewport for single page, half-pane for
+    /// a dual-page leaf).
+    pub fn viewport_to_content(&self, x: f32, y: f32) -> (f32, f32) {
+        (
+            x - self.content_origin[0],
+            y - self.content_origin[1],
+        )
+    }
+
+    /// Standard content-box -> viewport conversion (inverse of
+    /// [`PageLayout::viewport_to_content`]).
+    pub fn content_to_viewport(&self, x: f32, y: f32) -> (f32, f32) {
+        (
+            x + self.content_origin[0],
+            y + self.content_origin[1],
+        )
+    }
+
     pub fn contains_offset(&self, offset: u64) -> bool {
         offset >= self.char_offset_start
             && offset < self.char_offset_end.max(self.char_offset_start + 1)
@@ -821,6 +900,7 @@ pub fn paginate_chapter_cancellable(
             char_offset_end: fallback + 1,
             width: config.content_width(),
             height: config.content_height(),
+            content_origin: config.page_origin(0),
             lines: Vec::new(),
             block_boxes: Vec::new(),
         });
@@ -2092,6 +2172,7 @@ fn finish_page(
     chapter_index: usize,
     content_width: f32,
     content_height: f32,
+    content_origin: [f32; 2],
     placed: &mut Vec<PlacedLine>,
     pages: &mut Vec<PageLayout>,
 ) {
@@ -2137,18 +2218,25 @@ fn finish_page(
         } else {
             0.0
         };
-        // Split fragments reach the page edge so the two halves of one code
-        // block or quote read as one continuous box across the page turn.
+        // Split fragments reach the content-box edge so the two halves of one
+        // code block or quote read as one continuous box across the page turn.
+        // The content box is already inset by the header/footer safe areas
+        // (`padding_top` / `padding_bottom`); clamping both edges to
+        // `[0.0, content_height]` keeps fragment backgrounds strictly inside it
+        // so they never bleed past the content box into the header/footer band.
+        let max_box_y = content_height.max(0.0);
         let box_top = if continues_from_previous {
             0.0
         } else {
-            (first_line.y - padding_top).max(0.0)
+            first_line.y - padding_top
         };
         let box_bottom = if continues_to_next_page {
-            content_height
+            max_box_y
         } else {
             last_line.y + last_line.height + padding_bottom
         };
+        let box_top = box_top.clamp(0.0, max_box_y);
+        let box_bottom = box_bottom.clamp(box_top, max_box_y);
         if box_bottom > box_top {
             block_boxes.push(LayoutBlockBox {
                 x: 0.0,
@@ -2187,6 +2275,7 @@ fn finish_page(
         char_offset_end: end,
         width: content_width,
         height: content_height,
+        content_origin,
         lines,
         block_boxes,
     });
@@ -2575,10 +2664,12 @@ fn pack_pages(chapter_index: usize, flow: Vec<FlowLine>, config: &LayoutConfig) 
         };
         let mut broke = false;
         if !placed.is_empty() && needs_new_page {
+            let origin = config.page_origin(pages.len());
             finish_page(
                 chapter_index,
                 content_width,
                 content_height,
+                origin,
                 &mut placed,
                 &mut pages,
             );
@@ -2629,10 +2720,12 @@ fn pack_pages(chapter_index: usize, flow: Vec<FlowLine>, config: &LayoutConfig) 
         y = place_flow_line(&mut placed, flow_line, y, gap_before);
     }
 
+    let origin = config.page_origin(pages.len());
     finish_page(
         chapter_index,
         content_width,
         content_height,
+        origin,
         &mut placed,
         &mut pages,
     );
@@ -3017,6 +3110,7 @@ mod tests {
             char_offset_end: end,
             width: 200.0,
             height: 200.0,
+            content_origin: [0.0, 0.0],
             lines: Vec::new(),
             block_boxes: Vec::new(),
         };
@@ -4087,5 +4181,164 @@ mod tests {
                 None => reference_offsets = Some(offsets),
             }
         }
+    }
+
+    #[test]
+    fn split_block_boxes_stay_inside_content_box_and_clear_header_footer_insets() {
+        let config = LayoutConfig::new(400.0, 600.0, 18.0)
+            .with_insets(44.0, 24.0, 28.0, 24.0);
+        let content_height = config.content_height();
+        assert!((content_height - 528.0).abs() < 1e-4);
+        let mut text = String::new();
+        for index in 0..40 {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push_str(&format!("line_{index:02} = {index};"));
+        }
+        let block = sample_code_block(&text, 0);
+        let pages = paginate_chapter(0, &[block], &config, &TextMeasurer::shared(), None);
+        assert!(pages.len() >= 2, "code block must split across pages");
+        let mut saw_split_tail = false;
+        let mut saw_split_head = false;
+        for page in &pages {
+            assert!(
+                (page.height - content_height).abs() < 1e-4,
+                "page content height must exclude header/footer insets"
+            );
+            assert_eq!(page.content_origin[1], 44.0);
+            for box_ in &page.block_boxes {
+                assert!(box_.y >= -0.001, "box top must not go negative: {}", box_.y);
+                assert!(
+                    box_.y + box_.height <= content_height + 0.001,
+                    "box bottom {} must not exceed content height {content_height}",
+                    box_.y + box_.height
+                );
+                let viewport_top = page.content_origin[1] + box_.y;
+                let viewport_bottom = page.content_origin[1] + box_.y + box_.height;
+                assert!(
+                    viewport_top >= config.padding_top - 0.001,
+                    "fragment box must respect top safe area, got {viewport_top}"
+                );
+                assert!(
+                    viewport_bottom <= config.viewport_height - config.padding_bottom + 0.001,
+                    "fragment box must respect bottom safe area, got {viewport_bottom}"
+                );
+                if !box_.rounded_bottom {
+                    saw_split_tail = true;
+                    assert!(
+                        (box_.y + box_.height - content_height).abs() < 0.01,
+                        "split tail should reach content-box bottom, not past it"
+                    );
+                }
+                if !box_.rounded_top {
+                    saw_split_head = true;
+                    assert!(
+                        box_.y.abs() < 0.01,
+                        "split head should start at content-box top"
+                    );
+                }
+            }
+        }
+        assert!(saw_split_tail && saw_split_head);
+    }
+
+    #[test]
+    fn asymmetric_insets_define_content_box_and_survive_font_size_change() {
+        let config = LayoutConfig::new(400.0, 600.0, 18.0)
+            .with_insets(44.0, 24.0, 28.0, 24.0);
+        assert_eq!(config.padding_top, 44.0);
+        assert_eq!(config.padding_right, 24.0);
+        assert_eq!(config.padding_bottom, 28.0);
+        assert_eq!(config.padding_left, 24.0);
+        assert!((config.content_width() - 352.0).abs() < 1e-4);
+        assert!((config.content_height() - 528.0).abs() < 1e-4);
+
+        let resized = config.clone().with_font_size(26.0);
+        assert_eq!(resized.font_size, 26.0);
+        assert_eq!(resized.padding_top, 44.0);
+        assert_eq!(resized.padding_right, 24.0);
+        assert_eq!(resized.padding_bottom, 28.0);
+        assert_eq!(resized.padding_left, 24.0);
+        assert!((resized.content_width() - 352.0).abs() < 1e-4);
+        assert!((resized.content_height() - 528.0).abs() < 1e-4);
+
+        let symmetric = LayoutConfig::new(400.0, 600.0, 18.0).with_padding(20.0, 30.0);
+        assert_eq!(symmetric.padding_left, 20.0);
+        assert_eq!(symmetric.padding_right, 20.0);
+        assert_eq!(symmetric.padding_top, 30.0);
+        assert_eq!(symmetric.padding_bottom, 30.0);
+        assert!((symmetric.content_width() - 360.0).abs() < 1e-4);
+        assert!((symmetric.content_height() - 540.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn viewport_and_content_conversions_hit_first_glyph_with_asymmetric_insets() {
+        let config = LayoutConfig::new(400.0, 600.0, 18.0)
+            .with_insets(44.0, 24.0, 28.0, 24.0);
+        let (vx, vy) = config.content_to_viewport(12.0, 34.0);
+        assert!((vx - 36.0).abs() < 1e-4);
+        assert!((vy - 78.0).abs() < 1e-4);
+        assert_eq!(config.viewport_to_content(vx, vy), (12.0, 34.0));
+
+        let text = "第一行文字测试坐标映射。".repeat(12);
+        let block = paragraph_block(&text, 0);
+        let pages = paginate_chapter(0, &[block], &config, &TextMeasurer::shared(), None);
+        let page = &pages[0];
+        assert_eq!(page.content_origin, [24.0, 44.0]);
+        let line = page
+            .lines
+            .iter()
+            .find(|line| {
+                matches!(line.kind, LayoutLineKind::Text) && !line.glyphs.is_empty()
+            })
+            .expect("first text line");
+        let glyph = line
+            .glyphs
+            .iter()
+            .find(|glyph| !glyph.is_marker)
+            .expect("first selectable glyph");
+        let content_center = (
+            line.x + glyph.x + glyph.width * 0.5,
+            line.y + line.height * 0.5,
+        );
+        let viewport_center = page.content_to_viewport(content_center.0, content_center.1);
+        assert!((viewport_center.1 - (44.0 + content_center.1)).abs() < 1e-4);
+        let index = crate::selection::GlyphHitBoxIndex::from_page_layout(page, [400.0, 600.0]);
+        let hit = index
+            .hit_test(viewport_center.0, viewport_center.1)
+            .expect("viewport glyph center must hit");
+        assert_eq!(hit.char_offset, glyph.char_offset);
+        let (back_x, back_y) = page.viewport_to_content(viewport_center.0, viewport_center.1);
+        assert!((back_x - content_center.0).abs() < 1e-4);
+        assert!((back_y - content_center.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dual_page_origins_share_half_gutter_instead_of_doubling_margins() {
+        let config = crate::dual_page::dual_page_layout_config(1360.0, 910.0, 18.0);
+        assert!(config.dual_page);
+        let text = "跨页中缝留白不应加倍，左右页各占半个中缝。".repeat(160);
+        let block = paragraph_block(&text, 0);
+        let pages = paginate_chapter(0, &[block], &config, &TextMeasurer::shared(), None);
+        assert!(pages.len() >= 2, "long text must paginate across leaves");
+        let outer_left = config.padding_left;
+        let half_gutter = config.padding_right;
+        assert!(half_gutter > 0.0 && half_gutter < outer_left);
+        assert_eq!(pages[0].content_origin, [outer_left, config.padding_top]);
+        assert_eq!(pages[1].content_origin, [half_gutter, config.padding_top]);
+        // Absolute origins across the full 1360px spread: left leaf starts at
+        // outer_left, right leaf starts at page_mid_x + half_gutter.
+        let right_absolute = 680.0 + pages[1].content_origin[0];
+        assert!((right_absolute - (680.0 + half_gutter)).abs() < 1e-4);
+        let left = &pages[0];
+        let right = &pages[1];
+        let left_end = left.content_to_viewport(left.width, 0.0).0;
+        let right_start = right.content_to_viewport(0.0, 0.0).0;
+        assert!(left_end <= 680.0);
+        assert!((right_start - half_gutter).abs() < 1e-4);
+        // Content width is identical on both leaves, preventing one side from
+        // applying a full inner margin while the other applies another one.
+        assert!((left.width - right.width).abs() < 1e-4);
     }
 }

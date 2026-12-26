@@ -1095,10 +1095,8 @@ impl ReaderHud {
         };
         let pages = session.chapter_pages(chapter)?;
         let page = pages.get(page_index)?;
-        let page_size = spread.page_size();
-        let padding_x = ((page_size[0] - page.width) * 0.5).max(0.0);
-        let padding_y = ((page_size[1] - page.height) * 0.5).max(0.0);
-        query_code_block_at(page, local_x - padding_x, local_y - padding_y)
+        let (content_x, content_y) = page.viewport_to_content(local_x, local_y);
+        query_code_block_at(page, content_x, content_y)
     }
 
     /// Right-click on a code block in L3: queries the block and queues its
@@ -1654,14 +1652,11 @@ fn egui_color(color: RgbaColor) -> Color32 {
 
 fn point_on_overflow_code_row(
     page: &PageLayout,
-    page_size: [f32; 2],
+    _page_size: [f32; 2],
     local_x: f32,
     local_y: f32,
 ) -> bool {
-    let padding_x = ((page_size[0] - page.width) * 0.5).max(0.0);
-    let padding_y = ((page_size[1] - page.height) * 0.5).max(0.0);
-    let content_x = local_x - padding_x;
-    let content_y = local_y - padding_y;
+    let (content_x, content_y) = page.viewport_to_content(local_x, local_y);
     page.lines.iter().any(|line| {
         line.code_overflow
             && content_y >= line.y
@@ -2605,8 +2600,8 @@ mod tests {
         start: u64,
         end: u64,
     ) -> Vec<Rect> {
-        let padding_x = ((page_size[0] - page.width.max(1.0)) * 0.5).max(0.0);
-        let padding_y = ((page_size[1] - page.height.max(1.0)) * 0.5).max(0.0);
+        let _ = page_size;
+        let [padding_x, padding_y] = page.content_origin;
         let mut runs = Vec::new();
         for line in &page.lines {
             let mut current: Option<(f32, f32)> = None;
@@ -3213,11 +3208,10 @@ func main() {
         } else {
             spread.single_page_rect
         };
-        let page_size = spread.page_size();
-        let padding_x = ((page_size[0] - page.width) * 0.5).max(0.0);
-        let padding_y = ((page_size[1] - page.height) * 0.5).max(0.0);
-        let x = rect.x + padding_x + code_box.x + code_box.width * 0.5;
-        let y = rect.y + padding_y + code_box.y + code_box.height * 0.5;
+        let (local_x, local_y) =
+            page.content_to_viewport(code_box.x + code_box.width * 0.5, code_box.y + code_box.height * 0.5);
+        let x = rect.x + local_x;
+        let y = rect.y + local_y;
 
         let hit = hud.code_block_at(x, y).expect("code block under pointer");
         assert_eq!(hit.language.as_deref(), Some("go"));
@@ -3398,11 +3392,12 @@ func main() {
         } else {
             spread.single_page_rect
         };
-        let page_size = spread.page_size();
-        let padding_x = ((page_size[0] - numbered_page.width) * 0.5).max(0.0);
-        let padding_y = ((page_size[1] - numbered_page.height) * 0.5).max(0.0);
-        let x = rect.x + padding_x + numbered_box.x + numbered_box.width * 0.5;
-        let y = rect.y + padding_y + numbered_box.y + numbered_box.height * 0.5;
+        let (local_x, local_y) = numbered_page.content_to_viewport(
+            numbered_box.x + numbered_box.width * 0.5,
+            numbered_box.y + numbered_box.height * 0.5,
+        );
+        let x = rect.x + local_x;
+        let y = rect.y + local_y;
         let hit = hud.code_block_at(x, y).expect("code block under pointer");
         assert_eq!(hit.text, code);
         assert!((hit.char_offset as u64) == numbered_lines[0].glyphs[0].char_offset);

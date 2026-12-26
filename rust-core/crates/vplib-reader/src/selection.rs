@@ -167,15 +167,14 @@ fn clip_to_page(rect: Rect, page_size: [f32; 2]) -> Option<Rect> {
 impl GlyphHitBoxIndex {
     // Hit boxes stay aligned with glyph advances; capsule overhang is handled
     // in `hit_test` so selection visuals keep exact character bounds.
-    /// Builds the spatial index using the same page-centering math as the
-    /// render pass (layout content box centered inside the page).
+    /// Builds the spatial index using the page layout's canonical content-box
+    /// origin (the same origin used by the render pass and hit conversion).
     pub fn from_page_layout(page: &PageLayout, page_size: [f32; 2]) -> Self {
         let page_w = page_size[0].max(1.0);
         let page_h = page_size[1].max(1.0);
-        let layout_w = page.width.max(1.0);
-        let layout_h = page.height.max(1.0);
-        let padding_x = ((page_w - layout_w) * 0.5).max(0.0);
-        let padding_y = ((page_h - layout_h) * 0.5).max(0.0);
+        // content-box origin in viewport-pane coordinates
+        let padding_x = page.content_origin[0].max(0.0);
+        let padding_y = page.content_origin[1].max(0.0);
 
         let mut lines = Vec::new();
         for (line_index, line) in page.lines.iter().enumerate() {
@@ -1177,6 +1176,7 @@ mod tests {
             char_offset_end: 8,
             width: 312.0,
             height: 576.0,
+            content_origin: [24.0, 32.0],
             lines: vec![line1, line2],
             block_boxes: Vec::new(),
         }

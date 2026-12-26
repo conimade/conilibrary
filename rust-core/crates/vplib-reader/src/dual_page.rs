@@ -103,6 +103,27 @@ pub fn spread_mode_for_viewport(width: f32, height: f32) -> PageSpreadMode {
     }
 }
 
+/// Horizontal safe-area insets for a viewport mode: `(left, right)`.
+/// In dual-page mode `left` is the outer page margin and `right` is the
+/// half-gutter shared at the spine, so the right leaf reuses that same
+/// half-gutter as its local left origin instead of doubling the centre gap.
+fn horizontal_page_insets(
+    viewport_width: f32,
+    mode: PageSpreadMode,
+) -> (f32, f32) {
+    let page_width = mode.page_width(viewport_width);
+    let padding_x = if mode.is_dual() {
+        (page_width * 0.055).clamp(18.0, 42.0)
+    } else {
+        (viewport_width * 0.06).clamp(16.0, 36.0)
+    };
+    if mode.is_dual() {
+        (padding_x, padding_x * 0.5)
+    } else {
+        (padding_x, padding_x)
+    }
+}
+
 /// Typography/layout configuration adapted to the viewport: in dual-page mode
 /// each column is paginated into half the viewport width so text never flows
 /// across the spine hinge.
@@ -119,12 +140,10 @@ pub fn dual_page_layout_config(width: f32, height: f32, font_size: f32) -> Layou
     };
     let mode = spread_mode_for_viewport(viewport_w, viewport_h);
     let page_width = mode.page_width(viewport_w);
-    let padding_x = if mode.is_dual() {
-        (page_width * 0.055).clamp(18.0, 42.0)
-    } else {
-        (viewport_w * 0.06).clamp(16.0, 36.0)
-    };
-    LayoutConfig::new(page_width, viewport_h, font_size).with_padding(padding_x, 32.0)
+    let (left, right) = horizontal_page_insets(viewport_w, mode);
+    LayoutConfig::new(page_width, viewport_h, font_size)
+        .with_insets(32.0, right, 32.0, left)
+        .with_dual_page(mode.is_dual())
 }
 
 /// Resolved viewport rectangles for the current page spread mode.
@@ -836,7 +855,16 @@ impl AdaptiveSpreadLayout {
     ) -> Option<SpreadReflow> {
         let previous_mode = self.mode;
         let mode = spread_mode_for_viewport(width, height);
-        let mut config = dual_page_layout_config(width, height, font_size);
+        // Always derive the new layout from the active configuration so user
+        // insets survive font-size, toggles and viewport changes.
+        let mut config = self.config.clone();
+        config.viewport_width = mode.page_width(width).max(1.0);
+        config.viewport_height = height.max(1.0);
+        let (left, right) = horizontal_page_insets(width, mode);
+        config.padding_left = left;
+        config.padding_right = right;
+        config.dual_page = mode.is_dual();
+        let mut config = config.with_font_size(font_size);
         config.code_block_wrap = code_block_wrap;
         config.show_code_line_numbers = show_code_line_numbers;
         if self.mode == mode
@@ -923,6 +951,7 @@ mod tests {
             char_offset_end: end,
             width: 312.0,
             height: 576.0,
+            content_origin: [184.0, 167.0],
             lines,
             block_boxes: Vec::new(),
         }

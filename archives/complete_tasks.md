@@ -663,3 +663,27 @@
   - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs` 及工作区内引用默认行高的测试
   - **解决方式**：核查全工作区受默认行高（`1.6 -> 1.45`）与段间距（`0.35 -> 0.65`）影响的既有断言（`mixed_inline_styles_keep_uniform_line_spacing` 等已按 1.45 / 0.65 更新并通过），无需额外改动；执行 `cargo test --workspace` 全量通过，`cargo clippy --workspace --all-targets` 无新增警告（`layout.rs` 零告警）。
   - **验收标准**：全工作区测试 100% 通过，无新增编译 / clippy 警告。
+
+## 阅读页面四向边距与坐标系统一修复（`T-MARGIN-01` ~ `T-MARGIN-03`）
+
+- [x] **T-MARGIN-01：升级 `LayoutConfig` 支持非对称四向安全边距并防止重建配置时边距丢失**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`、`rust-core/crates/vplib-reader/src/dual_page.rs`
+  - **完成方式**：`LayoutConfig` 新增独立的 `padding_top` / `padding_bottom` / `padding_left` / `padding_right` 字段，保留 `with_padding(x, y)` 兼容方法（左右=`x`、上下=`y`），新增 `with_insets(top, right, bottom, left)`；`content_width()` / `content_height()` 按四向边距计算。`AdaptiveSpreadLayout::apply_with_toggles` 改为克隆当前 `LayoutConfig` 后修改视口尺寸、字号与代码块开关，避免字号/窗口变化时重置边距。新增 `asymmetric_insets_define_content_box_and_survive_font_size_change` 单元测试。
+  - **验收标准**：`cargo check --workspace` 与 `cargo test --workspace` 通过。
+
+## [x] T-MARGIN-02：统一渲染层与手势交互层的“视口坐标 ↔ 内容框坐标”单向转换契约
+
+* **目标文件**：
+  * `rust-core/crates/vplib-reader/src/layout.rs`（提供标准坐标转换辅助方法）
+  * `rust-core/crates/vplib-reader/src/selection.rs`（或划词命中模块）
+  * `rust-core/crates/vplib-renderer/src/` 与 `rust-core/crates/vplib-desktop/src/`（页面渲染与鼠标/触摸拾取入口）
+* **完成情况**：
+  1. 在 `LayoutConfig` 与 `PageLayout` 上新增 `viewport_to_content` / `content_to_viewport` 互逆转换方法，`PageLayout` 记录 `content_origin` 作为唯一内容框原点。
+  2. 单页内容框原点为 `(padding_left, padding_top)`；双页左右页分别复用 `padding_left`（外侧边距）与 `padding_right`（半个中缝 gutter），右侧叶绝对原点为 `page_mid_x + gutter * 0.5`，避免中缝边距加倍。
+  3. 渲染层 `build_page_plan`、划词命中 `GlyphHitBoxIndex::from_page_layout`、桌面端 `code_block_at` / 溢出代码行判定均统一读取 `content_origin` 或调用转换方法，移除了分散的居中加减边距计算。
+  4. 新增 `viewport_and_content_conversions_hit_first_glyph_with_asymmetric_insets` 与 `dual_page_origins_share_half_gutter_instead_of_doubling_margins` 单元测试，验证非对称边距与双页中缝坐标命中。
+
+- [x] **T-MARGIN-03：限制跨页装饰背景框不越界侵入上下页眉/页脚安全区并全量验收**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/layout.rs`
+  - **完成方式**：`finish_page` 中将跨页/普通背景框的 `box_top` 与 `box_bottom` 统一钳制在 `[0.0, content_height]` 内容框边界内（先钳制 `max_box_y = content_height.max(0.0)`，再保证 `box_top <= box_bottom`），前半截底部停在内容框下沿、后半截顶部从内容框上沿开始；内容框已由 `padding_top` / `padding_bottom` 安全区内缩，背景框不再向负方向或超出 `content_height` 溢出，页眉/页脚隔离带保持干净。新增 `split_block_boxes_stay_inside_content_box_and_clear_header_footer_insets` 单元测试覆盖非对称四向边距下的跨页代码块背景框。
+  - **验收标准**：`cargo clippy --workspace --all-targets` 执行成功（无新增告警）；`cargo test --workspace` 全部测试 100% 通过。

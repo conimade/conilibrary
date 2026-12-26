@@ -1095,9 +1095,11 @@ pub fn build_page_plan(
     let page_h = page_size[1].max(1.0);
     let layout = &content.layout;
     let content_w = layout.width.max(1.0);
-    let content_h = layout.height.max(1.0);
-    let padding_x = ((page_w - content_w) * 0.5).max(0.0);
-    let padding_y = ((page_h - content_h) * 0.5).max(0.0);
+    // Content-box origin comes from the page layout itself (single-page
+    // insets or the left/right dual-page pane origins), never re-derived by
+    // centering assumptions in the render layer.
+    let padding_x = layout.content_origin[0].max(0.0);
+    let padding_y = layout.content_origin[1].max(0.0);
 
     let mut highlight_rects = Vec::new();
     let mut decoration_quads: Vec<DecorationQuad> = Vec::new();
@@ -3174,6 +3176,7 @@ mod tests {
             char_offset_end: 7,
             width: 312.0,
             height: 576.0,
+            content_origin: [24.0, 32.0],
             lines: vec![line1, line2, image_line, divider_line],
             block_boxes: Vec::new(),
         }
@@ -3401,6 +3404,7 @@ mod tests {
             char_offset_end: 11,
             width: 312.0,
             height: 576.0,
+            content_origin: [24.0, 32.0],
             lines: Vec::new(),
             block_boxes: Vec::new(),
         })
@@ -3520,6 +3524,7 @@ mod tests {
             char_offset_end: 1,
             width: 312.0,
             height: 576.0,
+            content_origin: [24.0, 32.0],
             lines: vec![line],
             block_boxes: vec![LayoutBlockBox {
                 x: 0.0,
@@ -3638,6 +3643,7 @@ mod tests {
             char_offset_end: 2,
             width: 312.0,
             height: 576.0,
+            content_origin: [24.0, 32.0],
             lines: vec![line],
             block_boxes: vec![block_box],
         };
@@ -3812,6 +3818,7 @@ mod tests {
             char_offset_end: 4,
             width: 300.0,
             height: 400.0,
+            content_origin: [0.0, 0.0],
             lines: vec![LayoutLine {
                 kind: LayoutLineKind::Text,
                 glyphs,
@@ -3864,7 +3871,8 @@ mod tests {
             char_offset: 5,
             char_len: text.chars().count() as u64,
         };
-        let config = LayoutConfig::new(180.0, 600.0, 18.0)
+        let config = LayoutConfig::new(240.0, 640.0, 18.0)
+            .with_insets(20.0, 30.0, 20.0, 30.0)
             .with_code_block_wrap(false)
             .with_code_line_numbers(true);
         let pages = paginate_chapter(0, &[block], &config, &TextMeasurer::shared(), None);
@@ -3893,7 +3901,7 @@ mod tests {
         assert_eq!(numbers[0].text(), "1");
         assert_eq!(numbers[1].text(), "2");
         assert!(numbers.iter().all(|line| line.spans.iter().all(|span| span.code)));
-        let padding_x = (page_size[0] - page.width) * 0.5;
+        let padding_x = page.content_origin[0];
         for (line, number_plan) in page.lines.iter().zip(&numbers) {
             let gap = crate::layout::code_line_number_gap(line.font_size);
             let right_edge = number_plan.x + number_plan.max_width.unwrap_or(0.0);
