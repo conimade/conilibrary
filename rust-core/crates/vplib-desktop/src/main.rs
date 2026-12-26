@@ -921,7 +921,14 @@ impl ApplicationHandler<()> for DesktopApp {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.controller.scene.state() == SceneState::ReadingL3 {
-                    if self.reader.paging_keys_enabled() {
+                    // Scrolling over the floating HUD (TOC panel, toolbar,
+                    // selection toolbar, note editor) must only scroll the
+                    // egui widget and never turn pages; page/chapter jumps
+                    // are reserved for explicit clicks.
+                    if self.reader.wheel_turns_pages_at(
+                        self.cursor_logical.map(|[x, _]| x).unwrap_or(-1.0),
+                        self.cursor_logical.map(|[_, y]| y).unwrap_or(-1.0),
+                    ) {
                         let shift = self.modifiers.state().shift_key();
                         match delta {
                             MouseScrollDelta::LineDelta(x, y) => {

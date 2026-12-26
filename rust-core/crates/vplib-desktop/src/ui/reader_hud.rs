@@ -1753,6 +1753,14 @@ impl ReaderHud {
         true
     }
 
+    /// True when a wheel event at a viewport point should turn pages.
+    /// Scrolling over floating HUD widgets (TOC panel, toolbar, selection
+    /// toolbar, note editor) only scrolls that widget and never turns pages;
+    /// page/chapter jumps are reserved for explicit clicks.
+    pub fn wheel_turns_pages_at(&self, x: f32, y: f32) -> bool {
+        self.paging_keys_enabled() && !self.pointer_over_ui(x, y)
+    }
+
     /// Handles one scroll delta in L3: positive scrolls back, negative forward.
     pub fn handle_wheel_delta(&mut self, delta_y: f32) -> bool {
         if !delta_y.is_finite() || delta_y == 0.0 || self.is_editing_note() {
@@ -3545,6 +3553,20 @@ mod tests {
         // The floating toolbar supplies highlight/underline/note/bookmark actions.
         assert!(fixture.hud.dismiss_selection());
         assert!(!fixture.hud.selection_toolbar_visible());
+    }
+
+    #[test]
+    fn wheel_over_toc_panel_region_does_not_turn_pages() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        // Wheel over the reading canvas still turns pages.
+        assert!(fixture.hud.wheel_turns_pages_at(400.0, 460.0));
+        // Simulate the TOC/settings panel HUD region registered on draw.
+        fixture.hud.ui_regions.push([1000.0, 200.0, 1330.0, 700.0]);
+        assert!(!fixture.hud.wheel_turns_pages_at(1150.0, 450.0));
+        // Outside the panel the wheel keeps paging.
+        assert!(fixture.hud.wheel_turns_pages_at(400.0, 460.0));
+        // Unknown cursor position must not be treated as over UI.
+        assert!(fixture.hud.wheel_turns_pages_at(-1.0, -1.0));
     }
 
     #[test]
