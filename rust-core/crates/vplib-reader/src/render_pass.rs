@@ -23,7 +23,9 @@ use glyphon::{
 use thiserror::Error;
 
 use crate::dual_page::{compose_spread_plan, SpreadPageContent};
-use crate::layout::{LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout};
+use crate::layout::{
+    script_baseline_shift, LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout,
+};
 use crate::sanitizer::StyleColor;
 
 /// Embedded WGSL shader for the two-page curl / cover / scroll composite.
@@ -842,15 +844,78 @@ fn adapt_border_color(color: RgbaColor, theme: &ReaderTheme) -> RgbaColor {
     }
 }
 
-fn adapt_ink_color(color: RgbaColor, theme: &ReaderTheme) -> RgbaColor {
-    let luminance = rgba_luminance(color);
-    if theme_is_dark(theme) && luminance < 0.35 {
-        RgbaColor::new(0xD8, 0xD8, 0xD8, color.a)
-    } else if !theme_is_dark(theme) && luminance > 0.88 {
-        RgbaColor::new(0x3B, 0x2F, 0x23, color.a)
+fn srgb_to_linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
     } else {
-        color
+        ((value + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// WCAG relative luminance of an opaque colour (alpha is ignored).
+fn wcag_luminance(color: RgbaColor) -> f32 {
+    0.2126 * srgb_to_linear(color.r)
+        + 0.7152 * srgb_to_linear(color.g)
+        + 0.0722 * srgb_to_linear(color.b)
+}
+
+/// WCAG contrast ratio between two colours, in `1.0..=21.0`.
+fn contrast_ratio(first: RgbaColor, second: RgbaColor) -> f32 {
+    let a = wcag_luminance(first);
+    let b = wcag_luminance(second);
+    let (high, low) = if a >= b { (a, b) } else { (b, a) };
+    (high + 0.05) / (low + 0.05)
+}
+
+fn mix_rgb(from: RgbaColor, to: RgbaColor, amount: f32) -> RgbaColor {
+    let t = amount.clamp(0.0, 1.0);
+    let blend = |start: u8, end: u8| -> u8 {
+        (f32::from(start) + (f32::from(end) - f32::from(start)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    RgbaColor::new(
+        blend(from.r, to.r),
+        blend(from.g, to.g),
+        blend(from.b, to.b),
+        from.a,
+    )
+}
+
+/// Keeps explicit EPUB text readable: when contrast against the effective
+/// background is below WCAG AA, tint the colour toward white (dark themes) or
+/// black (light themes) just enough to reach the target. Tinting keeps the
+/// hue, so dark navy `#000080` becomes light blue instead of flat grey.
+fn adapt_ink_color(
+    color: RgbaColor,
+    theme: &ReaderTheme,
+    background: RgbaColor,
+    large_text: bool,
+) -> RgbaColor {
+    let target = if large_text { 3.0 } else { 4.5 };
+    if contrast_ratio(color, background) >= target {
+        return color;
+    }
+    let anchor = if theme_is_dark(theme) {
+        RgbaColor::new(255, 255, 255, color.a)
+    } else {
+        RgbaColor::new(0, 0, 0, color.a)
+    };
+    let mut low = 0.0f32;
+    let mut high = 1.0f32;
+    let mut best = anchor;
+    for _ in 0..24 {
+        let mid = (low + high) * 0.5;
+        let candidate = mix_rgb(color, anchor, mid);
+        if contrast_ratio(candidate, background) >= target {
+            best = candidate;
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    best
 }
 
 fn default_inline_code_bg(theme: &ReaderTheme) -> RgbaColor {
@@ -858,6 +923,54 @@ fn default_inline_code_bg(theme: &ReaderTheme) -> RgbaColor {
         RgbaColor::new(255, 255, 255, 30)
     } else {
         RgbaColor::new(0, 0, 0, 18)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_plan_span(
+    spans: &mut Vec<TextSpanPlan>,
+    ch: char,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    color: RgbaColor,
+) {
+    let extend = spans.last().is_some_and(|span| {
+        span.bold == bold
+            && span.italic == italic
+            && span.code == code
+            && span.color == color
+    });
+    if extend {
+        if let Some(span) = spans.last_mut() {
+            span.text.push(ch);
+        }
+    } else {
+        spans.push(TextSpanPlan {
+            text: ch.to_string(),
+            bold,
+            italic,
+            code,
+            color,
+        });
+    }
+}
+
+fn script_text_line(
+    spans: Vec<TextSpanPlan>,
+    x: f32,
+    y: f32,
+    font_size: f32,
+    line_height: f32,
+) -> TextLinePlan {
+    TextLinePlan {
+        spans,
+        x,
+        y,
+        font_size: font_size.max(1.0),
+        line_height: line_height.max(font_size.max(1.0) * 1.05),
+        role: TextRole::Body,
+        max_width: None,
     }
 }
 
@@ -1120,35 +1233,74 @@ pub fn build_page_plan(
                 }
 
                 // Body text spans grouped by consecutive style and colour.
+                let effective_background = if line_bg_dark {
+                    RgbaColor::new(0x1E, 0x1E, 0x1E, 255)
+                } else {
+                    theme.background
+                };
                 let mut spans: Vec<TextSpanPlan> = Vec::new();
+                let mut script_lines: Vec<TextLinePlan> = Vec::new();
+                let mut script_spans: Vec<TextSpanPlan> = Vec::new();
+                let mut script_x = 0.0f32;
+                let mut script_shift = 0.0f32;
+                let mut script_font_size = line.font_size.max(1.0);
                 for glyph in &line.glyphs {
                     let color = match glyph.style.text_color {
-                        Some(explicit) => adapt_ink_color(style_color_to_rgba(explicit), theme),
+                        Some(explicit) => adapt_ink_color(
+                            style_color_to_rgba(explicit),
+                            theme,
+                            effective_background,
+                            glyph.font_size >= 24.0
+                                || (glyph.style.bold && glyph.font_size >= 18.66),
+                        ),
                         None if line_bg_dark => RgbaColor::new(0xE6, 0xE6, 0xE6, 255),
                         None => theme.foreground,
                     };
                     let bold = glyph.style.bold;
                     let italic = glyph.style.italic;
                     let code = glyph.style.code;
-                    let extend = spans.last().is_some_and(|span| {
-                        span.bold == bold
-                            && span.italic == italic
-                            && span.code == code
-                            && span.color == color
-                    });
-                    if extend {
-                        if let Some(span) = spans.last_mut() {
-                            span.text.push(glyph.ch);
+                    let glyph_shift =
+                        script_baseline_shift(&glyph.style, glyph.font_size.max(1.0));
+                    if glyph_shift.abs() > 0.01 {
+                        let new_run = script_spans.is_empty()
+                            || (script_shift - glyph_shift).abs() > 0.01;
+                        if new_run {
+                            if !script_spans.is_empty() {
+                                script_lines.push(script_text_line(
+                                    std::mem::take(&mut script_spans),
+                                    script_x,
+                                    line_base_y + script_shift,
+                                    script_font_size,
+                                    line.height,
+                                ));
+                            }
+                            script_x = line_base_x + glyph.x;
+                            script_shift = glyph_shift;
+                            script_font_size = glyph.font_size.max(1.0);
                         }
-                    } else {
-                        spans.push(TextSpanPlan {
-                            text: glyph.ch.to_string(),
-                            bold,
-                            italic,
-                            code,
-                            color,
-                        });
+                        script_font_size = script_font_size.max(glyph.font_size.max(1.0));
+                        push_plan_span(&mut script_spans, glyph.ch, bold, italic, code, color);
+                        continue;
                     }
+                    if !script_spans.is_empty() {
+                        script_lines.push(script_text_line(
+                            std::mem::take(&mut script_spans),
+                            script_x,
+                            line_base_y + script_shift,
+                            script_font_size,
+                            line.height,
+                        ));
+                    }
+                    push_plan_span(&mut spans, glyph.ch, bold, italic, code, color);
+                }
+                if !script_spans.is_empty() {
+                    script_lines.push(script_text_line(
+                        script_spans,
+                        script_x,
+                        line_base_y + script_shift,
+                        script_font_size,
+                        line.height,
+                    ));
                 }
                 if !spans.is_empty() {
                     text_lines.push(TextLinePlan {
@@ -1161,6 +1313,7 @@ pub fn build_page_plan(
                         max_width: Some((content_w - line.x).max(1.0)),
                     });
                 }
+                text_lines.extend(script_lines);
             }
             LayoutLineKind::Image { src } => {
                 let rect = Rect::new(
@@ -1185,6 +1338,14 @@ pub fn build_page_plan(
                 divider_rects.push(ColoredRect {
                     rect: Rect::new(x, y, width, 1.5),
                     color: theme.foreground.with_alpha(90),
+                });
+            }
+            LayoutLineKind::TableDivider => {
+                let width = line.width.max(1.0);
+                let y = line_base_y + line.height * 0.5 - 0.5;
+                divider_rects.push(ColoredRect {
+                    rect: Rect::new(line_base_x, y, width, 1.0),
+                    color: theme.foreground.with_alpha(70),
                 });
             }
         }
@@ -1535,6 +1696,26 @@ impl ImageVertex {
     }
 }
 
+/// Fits an image box inside `outer` while preserving its intrinsic aspect
+/// ratio, centered on both axes.
+pub fn fit_aspect_rect(outer: Rect, intrinsic: [u32; 2]) -> Rect {
+    let [intrinsic_w, intrinsic_h] = intrinsic;
+    if intrinsic_w == 0 || intrinsic_h == 0 || !outer.is_valid() {
+        return outer;
+    }
+    let scale = (outer.width / intrinsic_w as f32)
+        .min(outer.height / intrinsic_h as f32)
+        .max(0.0001);
+    let width = (intrinsic_w as f32 * scale).min(outer.width).max(1.0);
+    let height = (intrinsic_h as f32 * scale).min(outer.height).max(1.0);
+    Rect::new(
+        outer.x + (outer.width - width) * 0.5,
+        outer.y + (outer.height - height) * 0.5,
+        width,
+        height,
+    )
+}
+
 fn build_image_vertices(placement: &ImagePlacement, page_size: [f32; 2]) -> [ImageVertex; 6] {
     let rect = placement.rect;
     let tl = to_ndc(rect.x, rect.y, page_size);
@@ -1753,6 +1934,8 @@ pub enum ImageUploadError {
 struct ImageResource {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
 }
 
 fn build_pipeline(
@@ -2451,6 +2634,8 @@ impl ReaderRenderPass {
             ImageResource {
                 _texture: texture,
                 bind_group,
+                width,
+                height,
             },
         );
         self.page_dirty[0] = true;
@@ -2627,10 +2812,14 @@ impl ReaderRenderPass {
 
         let mut image_draws: Vec<(wgpu::Buffer, String)> = Vec::new();
         for placement in &plan.image_rects {
-            if !self.images.contains_key(&placement.src) {
+            let Some(image) = self.images.get(&placement.src) else {
                 continue;
-            }
-            let vertices = build_image_vertices(placement, page_size);
+            };
+            let fitted = ImagePlacement {
+                src: placement.src.clone(),
+                rect: fit_aspect_rect(placement.rect, [image.width, image.height]),
+            };
+            let vertices = build_image_vertices(&fitted, page_size);
             let bytes: &[u8] = bytemuck::cast_slice(&vertices);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vplib-reader-image-vertices"),
@@ -3273,6 +3462,43 @@ mod tests {
     }
 
     #[test]
+    fn night_ink_keeps_hue_while_reaching_wcag_contrast() {
+        let night = ReaderTheme::night();
+        let background = RgbaColor::new(0x1E, 0x1E, 0x1E, 255);
+        // Deep navy is unreadable on the dark code box; it must become a
+        // lighter blue (blue channel dominates), not flat grey.
+        let navy = RgbaColor::opaque(0x00, 0x00, 0x80);
+        let adapted = adapt_ink_color(navy, &night, background, false);
+        assert!(
+            contrast_ratio(adapted, background) >= 4.5,
+            "contrast: {}",
+            contrast_ratio(adapted, background)
+        );
+        assert!(
+            adapted.b > adapted.r && adapted.b > adapted.g,
+            "blue hue must be preserved: {adapted:?}"
+        );
+        assert_ne!(adapted, RgbaColor::opaque(0xD8, 0xD8, 0xD8));
+        // Readable colours stay unchanged.
+        let light = RgbaColor::opaque(0xE6, 0xE6, 0xE6);
+        assert_eq!(adapt_ink_color(light, &night, background, false), light);
+        // Large text only needs 3:1.
+        let mid = RgbaColor::opaque(0x80, 0x80, 0x80);
+        let large = adapt_ink_color(mid, &night, background, true);
+        assert!(contrast_ratio(large, background) >= 3.0);
+        // Light theme: near-white text is darkened while keeping its warm hue.
+        let paper = ReaderTheme::parchment();
+        let near_white = RgbaColor::opaque(0xFF, 0xFC, 0xF0);
+        let darkened = adapt_ink_color(near_white, &paper, paper.background, false);
+        assert!(contrast_ratio(darkened, paper.background) >= 4.5);
+        assert!(
+            darkened.r >= darkened.b,
+            "warm hue must be preserved: {darkened:?}"
+        );
+        assert!(wcag_luminance(darkened) < wcag_luminance(near_white));
+    }
+
+    #[test]
     fn paper_uniform_keeps_night_pure_black() {
         let night = ReaderTheme::night();
         let uniform = paper_uniform_for_theme(&night, 360.0, 640.0);
@@ -3312,5 +3538,82 @@ mod tests {
         assert!(PAGE_CURL_WGSL.contains("mode_vertical_scroll"));
         assert!(PAGE_CURL_WGSL.contains("mode_spread_curl"));
         assert!(PAGE_CURL_WGSL.contains("spine_gutter_shadow"));
+    }
+
+    #[test]
+    fn superscript_and_subscript_spans_render_on_shifted_smaller_lines() {
+        let mut glyphs = vec![LayoutGlyph {
+            ch: 'x',
+            char_offset: 0,
+            x: 0.0,
+            width: 18.0,
+            style: TextStyle::default(),
+            font_size: 18.0,
+        }];
+        let mut sup = TextStyle::default();
+        sup.superscript = true;
+        glyphs.push(LayoutGlyph {
+            ch: '2',
+            char_offset: 1,
+            x: 18.0,
+            width: 12.6,
+            style: sup,
+            font_size: 12.6,
+        });
+        glyphs.push(LayoutGlyph {
+            ch: 'y',
+            char_offset: 2,
+            x: 30.6,
+            width: 18.0,
+            style: TextStyle::default(),
+            font_size: 18.0,
+        });
+        let mut sub = TextStyle::default();
+        sub.subscript = true;
+        glyphs.push(LayoutGlyph {
+            ch: '1',
+            char_offset: 3,
+            x: 48.6,
+            width: 12.6,
+            style: sub,
+            font_size: 12.6,
+        });
+        let layout = PageLayout {
+            chapter_index: 0,
+            page_index: 0,
+            char_offset_start: 0,
+            char_offset_end: 4,
+            width: 300.0,
+            height: 400.0,
+            lines: vec![LayoutLine {
+                kind: LayoutLineKind::Text,
+                glyphs,
+                x: 0.0,
+                y: 0.0,
+                width: 61.2,
+                height: 28.8,
+                font_size: 18.0,
+                char_offset_start: 0,
+                char_offset_end: 4,
+            }],
+            block_boxes: Vec::new(),
+        };
+        let theme = ReaderTheme::parchment();
+        let plan = build_page_plan(&PageContent::new(layout), &theme, [300.0, 400.0]);
+        let body: Vec<&TextLinePlan> = plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::Body)
+            .collect();
+        assert_eq!(body.len(), 3, "main text plus one line per script run");
+        let main = body.iter().find(|line| line.text() == "xy").expect("main line");
+        assert!((main.font_size - 18.0).abs() < 0.01);
+        let sup_line = body.iter().find(|line| line.text() == "2").expect("sup line");
+        assert!((sup_line.font_size - 12.6).abs() < 0.01);
+        assert!(sup_line.y < main.y, "superscript is drawn above the baseline");
+        assert!((sup_line.x - 18.0).abs() < 0.01);
+        let sub_line = body.iter().find(|line| line.text() == "1").expect("sub line");
+        assert!((sub_line.font_size - 12.6).abs() < 0.01);
+        assert!(sub_line.y > main.y, "subscript is drawn below the baseline");
     }
 }

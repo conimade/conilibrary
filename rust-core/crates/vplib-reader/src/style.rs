@@ -56,6 +56,9 @@ pub struct ComputedStyle {
     pub preserve_whitespace: bool,
     pub text_align: TextAlign,
     pub first_line_indent: bool,
+    /// Inline `<sup>` / `<sub>` markers (inherited into nested inline children).
+    pub superscript: bool,
+    pub subscript: bool,
 }
 
 /// Lightweight flattened element description used for selector matching.
@@ -64,6 +67,14 @@ pub struct ElementInfo {
     pub tag: String,
     pub id: Option<String>,
     pub classes: Vec<String>,
+    /// Lower-case attribute name/value pairs for attribute selectors.
+    pub attrs: Vec<(String, String)>,
+    /// Zero-based index among element siblings (for `:first-child`).
+    pub sibling_index: usize,
+    /// Element sibling count including this element (0 = unknown).
+    pub sibling_count: usize,
+    /// Preceding element siblings in document order (nearest last) for `+` / `~`.
+    pub previous_siblings: Vec<ElementInfo>,
 }
 
 impl ElementInfo {
@@ -74,6 +85,55 @@ impl ElementInfo {
             classes: class_attr
                 .map(|value| value.split_whitespace().map(|c| c.to_string()).collect())
                 .unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// Attaches element attributes (names are normalised to lower-case).
+    pub fn with_attributes(mut self, attrs: &[(String, String)]) -> Self {
+        self.attrs = attrs
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect();
+        self
+    }
+
+    /// Sets the element's position among its element siblings.
+    pub fn with_sibling_position(mut self, index: usize, count: usize) -> Self {
+        self.sibling_index = index;
+        self.sibling_count = count;
+        self
+    }
+
+    /// Attaches preceding element siblings for `+` / `~` combinators.
+    pub fn with_previous_siblings(mut self, siblings: Vec<ElementInfo>) -> Self {
+        self.previous_siblings = siblings;
+        self
+    }
+
+    /// Looks up an attribute value by case-insensitive name.
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AttributeSelector {
+    name: String,
+    value: Option<String>,
+}
+
+impl AttributeSelector {
+    fn matches(&self, element: &ElementInfo) -> bool {
+        let Some(actual) = element.attr(&self.name) else {
+            return false;
+        };
+        match &self.value {
+            Some(expected) => actual == expected,
+            None => true,
         }
     }
 }
@@ -83,29 +143,119 @@ struct CompoundSelector {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
+    attrs: Vec<AttributeSelector>,
+    not: Vec<CompoundSelector>,
+    first_child: bool,
+    last_child: bool,
     universal: bool,
 }
 
 impl CompoundSelector {
     fn parse(raw: &str) -> Option<Self> {
-        if raw.is_empty() || raw.contains(':') || raw.contains('[') {
+        let raw = raw.trim();
+        if raw.is_empty() {
             return None;
         }
         let mut selector = CompoundSelector::default();
-        let mut buffer = String::new();
-        let mut kind: Option<char> = None;
-        for ch in raw.chars() {
-            if ch == '.' || ch == '#' {
-                flush_compound_part(&mut selector, kind, &mut buffer);
-                kind = Some(ch);
-            } else {
-                buffer.push(ch);
+        let chars: Vec<char> = raw.chars().collect();
+        let mut index = 0usize;
+        let mut saw_tag = false;
+        while index < chars.len() {
+            match chars[index] {
+                '.' => {
+                    index += 1;
+                    let class = read_compound_ident(&chars, &mut index);
+                    if class.is_empty() {
+                        return None;
+                    }
+                    selector.classes.push(class);
+                }
+                '#' => {
+                    index += 1;
+                    let id = read_compound_ident(&chars, &mut index);
+                    if id.is_empty() {
+                        return None;
+                    }
+                    selector.id = Some(id);
+                }
+                '[' => {
+                    let close = chars[index + 1..].iter().position(|&ch| ch == ']')?
+                        + index
+                        + 1;
+                    let content: String = chars[index + 1..close].iter().collect();
+                    selector.attrs.push(parse_attribute_selector(&content)?);
+                    index = close + 1;
+                }
+                ':' => {
+                    index += 1;
+                    let start = index;
+                    while index < chars.len()
+                        && (chars[index].is_ascii_alphanumeric() || chars[index] == '-')
+                    {
+                        index += 1;
+                    }
+                    let pseudo: String = chars[start..index]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    match pseudo.as_str() {
+                        "first-child" => selector.first_child = true,
+                        "last-child" => selector.last_child = true,
+                        "not" => {
+                            if chars.get(index) != Some(&'(') {
+                                return None;
+                            }
+                            let content_start = index + 1;
+                            let mut depth = 0i32;
+                            let mut cursor = index;
+                            while cursor < chars.len() {
+                                match chars[cursor] {
+                                    '(' => depth += 1,
+                                    ')' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                cursor += 1;
+                            }
+                            if depth != 0 || cursor >= chars.len() {
+                                return None;
+                            }
+                            let inner: String =
+                                chars[content_start..cursor].iter().collect();
+                            selector.not.push(CompoundSelector::parse(&inner)?);
+                            index = cursor + 1;
+                        }
+                        _ => return None,
+                    }
+                }
+                '*' => {
+                    selector.universal = true;
+                    index += 1;
+                }
+                _ => {
+                    if saw_tag {
+                        return None;
+                    }
+                    let tag = read_compound_ident(&chars, &mut index);
+                    if tag.is_empty() {
+                        return None;
+                    }
+                    selector.tag = Some(tag.to_ascii_lowercase());
+                    saw_tag = true;
+                }
             }
         }
-        flush_compound_part(&mut selector, kind, &mut buffer);
         if selector.tag.is_none()
             && selector.id.is_none()
             && selector.classes.is_empty()
+            && selector.attrs.is_empty()
+            && selector.not.is_empty()
+            && !selector.first_child
+            && !selector.last_child
             && !selector.universal
         {
             return None;
@@ -129,32 +279,92 @@ impl CompoundSelector {
                 return false;
             }
         }
+        for attribute in &self.attrs {
+            if !attribute.matches(element) {
+                return false;
+            }
+        }
+        if self.first_child && element.sibling_count > 0 && element.sibling_index != 0 {
+            return false;
+        }
+        if self.last_child
+            && element.sibling_count > 0
+            && element.sibling_index + 1 < element.sibling_count
+        {
+            return false;
+        }
+        for negated in &self.not {
+            if negated.matches(element) {
+                return false;
+            }
+        }
         true
     }
 
     fn specificity(&self) -> (u32, u32, u32) {
         let ids = u32::from(self.id.is_some());
-        let classes = self.classes.len() as u32;
+        let mut classes = self.classes.len() as u32
+            + self.attrs.len() as u32
+            + u32::from(self.first_child)
+            + u32::from(self.last_child);
+        for negated in &self.not {
+            let (inner_ids, inner_classes, _) = negated.specificity();
+            classes += inner_ids * 100 + inner_classes.max(1);
+        }
         let tags = u32::from(self.tag.is_some());
         (ids, classes, tags)
     }
+
+    fn uses_sibling_context(&self) -> bool {
+        self.first_child
+            || self.last_child
+            || self
+                .not
+                .iter()
+                .any(CompoundSelector::uses_sibling_context)
+    }
 }
 
-fn flush_compound_part(selector: &mut CompoundSelector, kind: Option<char>, buffer: &mut String) {
-    if buffer.is_empty() {
-        return;
+fn read_compound_ident(chars: &[char], index: &mut usize) -> String {
+    let start = *index;
+    while *index < chars.len()
+        && !matches!(chars[*index], '.' | '#' | '[' | ':' | '(' | ')')
+    {
+        *index += 1;
     }
-    match kind {
-        Some('.') => selector.classes.push(std::mem::take(buffer)),
-        Some('#') => selector.id = Some(std::mem::take(buffer)),
-        _ => {
-            if buffer == "*" {
-                selector.universal = true;
-            } else {
-                selector.tag = Some(buffer.to_ascii_lowercase());
-            }
-            buffer.clear();
+    chars[start..*index].iter().collect()
+}
+
+fn parse_attribute_selector(content: &str) -> Option<AttributeSelector> {
+    let content = content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    if let Some((name, value)) = content.split_once('=') {
+        let name = name.trim();
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|ch| matches!(ch, '~' | '^' | '$' | '*' | '|' | '!'))
+        {
+            return None;
         }
+        let value = value.trim().trim_matches('"').trim_matches('\'').to_string();
+        Some(AttributeSelector {
+            name: name.to_ascii_lowercase(),
+            value: Some(value),
+        })
+    } else {
+        if content
+            .chars()
+            .any(|ch| matches!(ch, '~' | '^' | '$' | '*' | '|' | '!' | ' '))
+        {
+            return None;
+        }
+        Some(AttributeSelector {
+            name: content.to_ascii_lowercase(),
+            value: None,
+        })
     }
 }
 
@@ -162,6 +372,8 @@ fn flush_compound_part(selector: &mut CompoundSelector, kind: Option<char>, buff
 enum Combinator {
     Descendant,
     Child,
+    AdjacentSibling,
+    GeneralSibling,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -173,28 +385,32 @@ struct CssSelector {
 impl CssSelector {
     fn parse(raw: &str) -> Option<Self> {
         let raw = raw.trim();
-        if raw.is_empty()
-            || raw.contains(':')
-            || raw.contains('[')
-            || raw.contains('+')
-            || raw.contains('~')
-        {
+        if raw.is_empty() {
             return None;
         }
-        let normalized = raw.replace('>', " > ");
+        let normalized = raw
+            .replace('>', " > ")
+            .replace('+', " + ")
+            .replace('~', " ~ ");
         let tokens: Vec<&str> = normalized.split_whitespace().collect();
         if tokens.is_empty() {
             return None;
         }
         let mut parts: Vec<CompoundSelector> = Vec::new();
         let mut combinators: Vec<Combinator> = Vec::new();
-        let mut pending_child = false;
+        let mut pending: Option<Combinator> = None;
         for token in tokens {
-            if token == ">" {
-                if parts.is_empty() || pending_child {
+            let combinator = match token {
+                ">" => Some(Combinator::Child),
+                "+" => Some(Combinator::AdjacentSibling),
+                "~" => Some(Combinator::GeneralSibling),
+                _ => None,
+            };
+            if let Some(combinator) = combinator {
+                if parts.is_empty() || pending.is_some() {
                     return None;
                 }
-                pending_child = true;
+                pending = Some(combinator);
                 continue;
             }
             let compound = CompoundSelector::parse(token)?;
@@ -202,16 +418,13 @@ impl CssSelector {
                 if combinators.len() != parts.len() - 1 {
                     return None;
                 }
-                combinators.push(if pending_child {
-                    Combinator::Child
-                } else {
-                    Combinator::Descendant
-                });
+                combinators.push(pending.take().unwrap_or(Combinator::Descendant));
+            } else if pending.is_some() {
+                return None;
             }
             parts.push(compound);
-            pending_child = false;
         }
-        if parts.is_empty() || pending_child || combinators.len() + 1 != parts.len() {
+        if parts.is_empty() || pending.is_some() || combinators.len() + 1 != parts.len() {
             return None;
         }
         Some(CssSelector {
@@ -224,42 +437,38 @@ impl CssSelector {
         if chain.is_empty() || self.parts.is_empty() {
             return false;
         }
-        let mut chain_idx = chain.len() - 1;
-        let mut part_idx = self.parts.len() - 1;
-        if !self.parts[part_idx].matches(&chain[chain_idx]) {
+        let last = chain.len() - 1;
+        self.match_from(self.parts.len() - 1, &chain[last], &chain[..last])
+    }
+
+    /// Matches `parts[part_idx]` (and everything to its left) against
+    /// `element` with its ancestors given root-to-parent order.
+    fn match_from(&self, part_idx: usize, element: &ElementInfo, ancestors: &[ElementInfo]) -> bool {
+        if !self.parts[part_idx].matches(element) {
             return false;
         }
-        while part_idx > 0 {
-            let combinator = self.combinators[part_idx - 1];
-            part_idx -= 1;
-            if chain_idx == 0 {
-                return false;
-            }
-            match combinator {
-                Combinator::Child => {
-                    chain_idx -= 1;
-                    if !self.parts[part_idx].matches(&chain[chain_idx]) {
-                        return false;
-                    }
-                }
-                Combinator::Descendant => {
-                    let mut found = None;
-                    let mut cursor = chain_idx;
-                    while cursor > 0 {
-                        cursor -= 1;
-                        if self.parts[part_idx].matches(&chain[cursor]) {
-                            found = Some(cursor);
-                            break;
-                        }
-                    }
-                    match found {
-                        Some(index) => chain_idx = index,
-                        None => return false,
-                    }
-                }
-            }
+        if part_idx == 0 {
+            return true;
         }
-        true
+        let left = part_idx - 1;
+        match self.combinators[left] {
+            Combinator::Child => match ancestors.split_last() {
+                Some((parent, rest)) => self.match_from(left, parent, rest),
+                None => false,
+            },
+            Combinator::Descendant => (0..ancestors.len())
+                .rev()
+                .any(|index| self.match_from(left, &ancestors[index], &ancestors[..index])),
+            Combinator::AdjacentSibling => element
+                .previous_siblings
+                .last()
+                .is_some_and(|sibling| self.match_from(left, sibling, ancestors)),
+            Combinator::GeneralSibling => element
+                .previous_siblings
+                .iter()
+                .rev()
+                .any(|sibling| self.match_from(left, sibling, ancestors)),
+        }
     }
 
     fn specificity(&self) -> (u32, u32, u32) {
@@ -271,6 +480,18 @@ impl CssSelector {
             total.2 += tags;
         }
         total
+    }
+
+    fn uses_sibling_context(&self) -> bool {
+        self.combinators.iter().any(|combinator| {
+            matches!(
+                combinator,
+                Combinator::AdjacentSibling | Combinator::GeneralSibling
+            )
+        }) || self
+            .parts
+            .iter()
+            .any(CompoundSelector::uses_sibling_context)
     }
 }
 
@@ -375,14 +596,17 @@ impl StylePatch {
 struct CssStyleRule {
     selector: CssSelector,
     patch: StylePatch,
+    important: StylePatch,
     order: u64,
 }
 
-/// Indexed stylesheet rules with simplified tag / class / descendant selectors.
+/// Indexed stylesheet rules with simplified tag / class / descendant / child /
+/// attribute / pseudo-class / sibling selectors and `!important` ordering.
 #[derive(Debug, Clone, Default)]
 pub struct StyleRuleMap {
     rules: Vec<CssStyleRule>,
     next_order: u64,
+    sibling_context: bool,
 }
 
 impl StyleRuleMap {
@@ -398,6 +622,11 @@ impl StyleRuleMap {
         self.rules.len()
     }
 
+    /// True when some rule needs sibling position or preceding-sibling data.
+    pub fn needs_sibling_context(&self) -> bool {
+        self.sibling_context
+    }
+
     /// Parses a CSS stylesheet and appends its whitelisted rules.
     pub fn extend_from_css(&mut self, css: &str) {
         if css.trim().is_empty() {
@@ -410,8 +639,8 @@ impl StyleRuleMap {
             let CssRule::Style(style_rule) = rule else {
                 continue;
             };
-            let patch = patch_from_declaration_block(&style_rule.declarations);
-            if patch.is_empty() {
+            let (patch, important) = patch_from_declaration_block(&style_rule.declarations);
+            if patch.is_empty() && important.is_empty() {
                 continue;
             }
             let selector_text = style_rule
@@ -420,11 +649,13 @@ impl StyleRuleMap {
                 .unwrap_or_default();
             for selector_part in selector_text.split(',') {
                 if let Some(selector) = CssSelector::parse(selector_part.trim()) {
+                    self.sibling_context |= selector.uses_sibling_context();
                     let order = self.next_order;
                     self.next_order += 1;
                     self.rules.push(CssStyleRule {
                         selector,
                         patch: patch.clone(),
+                        important: important.clone(),
                         order,
                     });
                 }
@@ -450,18 +681,32 @@ impl StyleRuleMap {
             style.text_color = parent.text_color;
             style.preserve_whitespace = parent.preserve_whitespace;
             style.text_align = parent.text_align;
+            style.superscript = parent.superscript;
+            style.subscript = parent.subscript;
         }
         let tag = chain.last().map(|element| element.tag.as_str()).unwrap_or("");
         user_agent_patch(tag).apply_to(&mut style);
-        for rule in &self.rules {
-            if rule.selector.matches_chain(chain) {
-                rule.patch.apply_to(&mut style);
-            }
+        let matched: Vec<usize> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.selector.matches_chain(chain))
+            .map(|(index, _)| index)
+            .collect();
+        for &index in &matched {
+            self.rules[index].patch.apply_to(&mut style);
         }
-        if let Some(inline) = inline_style {
-            let patch = parse_inline_style(inline);
-            patch.apply_to(&mut style);
+        let (inline_normal, inline_important) = match inline_style {
+            Some(inline) => parse_inline_style(inline),
+            None => (StylePatch::default(), StylePatch::default()),
+        };
+        inline_normal.apply_to(&mut style);
+        // Author `!important` rules beat normal rules and normal inline styles;
+        // inline `!important` beats everything else.
+        for &index in &matched {
+            self.rules[index].important.apply_to(&mut style);
         }
+        inline_important.apply_to(&mut style);
         style
     }
 }
@@ -513,27 +758,36 @@ fn user_agent_patch(tag: &str) -> StylePatch {
     patch
 }
 
-fn parse_inline_style(style: &str) -> StylePatch {
+/// Parses an inline `style` attribute into normal and `!important` patches.
+fn parse_inline_style(style: &str) -> (StylePatch, StylePatch) {
     if style.trim().is_empty() {
-        return StylePatch::default();
+        return (StylePatch::default(), StylePatch::default());
     }
     let Ok(attribute) =
         lightningcss::stylesheet::StyleAttribute::parse(style, ParserOptions::default())
     else {
-        return StylePatch::default();
+        return (StylePatch::default(), StylePatch::default());
     };
     patch_from_declaration_block(&attribute.declarations)
 }
 
-fn patch_from_declaration_block(block: &lightningcss::declaration::DeclarationBlock<'_>) -> StylePatch {
-    let mut patch = StylePatch::default();
-    for (property, _important) in block.iter() {
+fn patch_from_declaration_block(
+    block: &lightningcss::declaration::DeclarationBlock<'_>,
+) -> (StylePatch, StylePatch) {
+    let mut normal = StylePatch::default();
+    let mut important = StylePatch::default();
+    for (property, is_important) in block.iter() {
         let Ok(text) = property.to_css_string(false, PrinterOptions::default()) else {
             continue;
         };
-        apply_declaration_text(&mut patch, &text);
+        let target = if is_important {
+            &mut important
+        } else {
+            &mut normal
+        };
+        apply_declaration_text(target, &text);
     }
-    patch
+    (normal, important)
 }
 
 fn apply_declaration_text(patch: &mut StylePatch, declaration: &str) {
@@ -1122,5 +1376,102 @@ mod tests {
         assert_eq!(code.font_family, Some(FontKind::Monospace));
         let quote = map.resolve_inherited(&chain(&[("blockquote", None, None)]), None, None);
         assert!(quote.border_left.is_some());
+    }
+
+    #[test]
+    fn supports_attribute_pseudo_and_sibling_selectors() {
+        let mut map = StyleRuleMap::new();
+        map.extend_from_css(
+            r#"
+            div.note > p { font-style: italic; }
+            p + p { color: #ff0000; }
+            h2 ~ p { font-weight: 700; }
+            p:first-child { text-align: center; }
+            p:last-child { text-align: right; }
+            p:not(.skip) { background-color: #eeeeee; }
+            p[data-kind="lead"] { color: #00ff00; }
+            p[data-flag] { text-indent: 2em; }
+            "#,
+        );
+        assert!(map.needs_sibling_context());
+
+        let child = chain(&[
+            ("body", None, None),
+            ("div", None, Some("note")),
+            ("p", None, None),
+        ]);
+        let child_style = map.resolve_inherited(&child, None, None);
+        assert!(child_style.is_italic);
+
+        let parent = ElementInfo::from_parts("div", None, None);
+        let first = ElementInfo::from_parts("p", None, None).with_sibling_position(0, 2);
+        let second = ElementInfo::from_parts("p", None, None)
+            .with_sibling_position(1, 2)
+            .with_previous_siblings(vec![
+                ElementInfo::from_parts("h2", None, None),
+                first.clone(),
+            ]);
+        let first_style = map.resolve_inherited(&[parent.clone(), first], None, None);
+        let second_style = map.resolve_inherited(&[parent.clone(), second], None, None);
+
+        // `p + p` only hits the second paragraph.
+        assert_ne!(first_style.text_color, Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(second_style.text_color, Some([1.0, 0.0, 0.0, 1.0]));
+        // `h2 ~ p` bolds a later paragraph sibling.
+        assert_eq!(first_style.font_weight, None);
+        assert_eq!(second_style.font_weight, Some(700));
+        // `:first-child` / `:last-child`.
+        assert_eq!(first_style.text_align, TextAlign::Center);
+        assert_eq!(second_style.text_align, TextAlign::Right);
+        // `:not(.skip)`.
+        assert!(first_style.background_color.is_some());
+        let skipped = chain(&[("p", None, Some("skip"))]);
+        let skipped_style = map.resolve_inherited(&skipped, None, None);
+        assert!(skipped_style.background_color.is_none());
+
+        // Attribute presence and value selectors.
+        let mut lead = chain(&[("p", None, None)]);
+        lead[0] = lead[0]
+            .clone()
+            .with_attributes(&[("data-kind".to_string(), "lead".to_string())]);
+        let lead_style = map.resolve_inherited(&lead, None, None);
+        assert_eq!(lead_style.text_color, Some([0.0, 1.0, 0.0, 1.0]));
+        let mut flagged = chain(&[("p", None, None)]);
+        flagged[0] = flagged[0]
+            .clone()
+            .with_attributes(&[("data-flag".to_string(), String::new())]);
+        let flagged_style = map.resolve_inherited(&flagged, None, None);
+        assert!(flagged_style.first_line_indent);
+    }
+
+    #[test]
+    fn important_rules_override_normal_rules_and_inline_styles() {
+        let mut map = StyleRuleMap::new();
+        map.extend_from_css(
+            r#"
+            p { color: #0000ff !important; }
+            .note { color: #ff0000; }
+            .lead { color: #00ff00 !important; }
+            "#,
+        );
+        let node = chain(&[("p", None, Some("note"))]);
+        // Author !important beats a normal inline style.
+        let style = map.resolve_inherited(&node, Some("color: #00ff00"), None);
+        assert_eq!(style.text_color, Some([0.0, 0.0, 1.0, 1.0]));
+        // Inline !important beats author !important.
+        let style = map.resolve_inherited(&node, Some("color: #123456 !important"), None);
+        assert_eq!(
+            style.text_color,
+            Some([
+                0x12 as f32 / 255.0,
+                0x34 as f32 / 255.0,
+                0x56 as f32 / 255.0,
+                1.0
+            ])
+        );
+        // Higher-specificity !important wins.
+        let lead = chain(&[("p", None, Some("note lead"))]);
+        let style = map.resolve_inherited(&lead, None, None);
+        assert_eq!(style.text_color, Some([0.0, 1.0, 0.0, 1.0]));
     }
 }

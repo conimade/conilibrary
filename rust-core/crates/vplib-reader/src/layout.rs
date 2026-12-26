@@ -36,6 +36,8 @@ pub struct LayoutConfig {
     pub line_height_multiplier: f32,
     pub image_height: f32,
     pub divider_height: f32,
+    /// Intrinsic pixel sizes of chapter images keyed by resource `src`.
+    pub image_sizes: HashMap<String, [u32; 2]>,
 }
 
 impl LayoutConfig {
@@ -49,7 +51,16 @@ impl LayoutConfig {
             line_height_multiplier: 1.6,
             image_height: 160.0,
             divider_height: 24.0,
+            image_sizes: HashMap::new(),
         }
+    }
+
+    /// Registers an image's intrinsic pixel size so its box keeps aspect ratio.
+    pub fn with_image_size(mut self, src: impl Into<String>, width: u32, height: u32) -> Self {
+        if width > 0 && height > 0 {
+            self.image_sizes.insert(src.into(), [width, height]);
+        }
+        self
     }
 
     pub fn with_padding(mut self, x: f32, y: f32) -> Self {
@@ -102,6 +113,8 @@ pub enum LayoutLineKind {
     Text,
     Image { src: String },
     Divider,
+    /// Thin full-width rule under one table row.
+    TableDivider,
 }
 
 /// One line positioned inside a page.
@@ -533,6 +546,15 @@ struct FlowBlock {
 }
 
 #[derive(Debug, Clone)]
+struct TableFlowMeta {
+    table_id: u64,
+    row_id: u64,
+    is_header: bool,
+    row_first: bool,
+    row_last: bool,
+}
+
+#[derive(Debug, Clone)]
 struct FlowLine {
     kind: LayoutLineKind,
     glyphs: Vec<LayoutGlyph>,
@@ -546,6 +568,10 @@ struct FlowLine {
     char_offset_start: u64,
     char_offset_end: u64,
     block: Option<FlowBlock>,
+    table: Option<TableFlowMeta>,
+    /// Height of the lines that must follow this line on the same page
+    /// (heading keep-with-next); `0.0` when unused.
+    keep_with_next: f32,
 }
 
 /// Paginate one chapter (no cancellation).
@@ -613,8 +639,10 @@ fn build_flow_lines(
 ) -> Option<Vec<FlowLine>> {
     let base_size = config.font_size.max(1.0);
     let mut flow: Vec<FlowLine> = Vec::new();
+    let table_runs = build_table_runs(blocks);
+    let mut heading_ranges: Vec<(usize, usize)> = Vec::new();
 
-    for block in blocks {
+    for (block_index, block) in blocks.iter().enumerate() {
         if cancel() {
             return None;
         }
@@ -639,9 +667,9 @@ fn build_flow_lines(
                 }
                 SemanticBlock::Image { .. } => base_size * 0.7,
                 SemanticBlock::Divider { .. } => base_size * 0.5,
-                SemanticBlock::Paragraph { .. } | SemanticBlock::ListItem { .. } => {
-                    base_size * 0.35
-                }
+                SemanticBlock::Paragraph { .. }
+                | SemanticBlock::ListItem { .. }
+                | SemanticBlock::TableRow { .. } => base_size * 0.35,
             }
         };
 
@@ -679,6 +707,10 @@ fn build_flow_lines(
                     .first()
                     .map(|span| span.style.first_line_indent)
                     .unwrap_or(false);
+                let left_indent = spans
+                    .first()
+                    .map(|span| f32::from(span.style.left_indent_em_x10) / 10.0 * base_size)
+                    .unwrap_or(0.0);
                 let chars = collect_inline_chars(spans, base_style, base_size, measurer);
                 let force = anchor_offset == Some(*char_offset);
                 append_inline_block(
@@ -686,7 +718,7 @@ fn build_flow_lines(
                     &chars,
                     config,
                     base_size,
-                    0.0,
+                    left_indent,
                     0.0,
                     if first_line_indent { base_size * 2.0 } else { 0.0 },
                     force,
@@ -694,6 +726,8 @@ fn build_flow_lines(
                 );
             }
             SemanticBlock::ListItem {
+                ordered,
+                index,
                 spans,
                 char_offset,
                 ..
@@ -703,16 +737,54 @@ fn build_flow_lines(
                     .first()
                     .map(|span| span.style.first_line_indent)
                     .unwrap_or(false);
-                let chars = collect_inline_chars(spans, base_style, base_size, measurer);
+                let marker = if *ordered {
+                    format!("{index}. ")
+                } else {
+                    "\u{2022} ".to_string()
+                };
+                let mut marker_style = spans
+                    .first()
+                    .map(|span| span.style)
+                    .unwrap_or_default();
+                marker_style.code = false;
+                marker_style.inline_code = false;
+                marker_style.background_color = None;
+                let marker_size = base_size * marker_style.font_scale();
+                let marker_widths = measurer.measure_chars(&marker, marker_style, marker_size);
+                let mut marker_advance = 0.0f32;
+                let mut chars = Vec::new();
+                for (marker_index, ch) in marker.chars().enumerate() {
+                    let width = marker_widths
+                        .get(marker_index)
+                        .copied()
+                        .unwrap_or(marker_size * 0.5);
+                    marker_advance += width;
+                    chars.push(TextChar {
+                        ch,
+                        style: marker_style,
+                        char_offset: *char_offset,
+                        width,
+                        font_size: marker_size,
+                    });
+                }
+                chars.extend(collect_inline_chars(spans, base_style, base_size, measurer));
+                let body_indent = base_size * 1.5;
                 let force = anchor_offset == Some(*char_offset);
+                // Hanging indent: first line starts at body_indent (marker +
+                // text), wrapped lines align with the body text start.
                 append_inline_block(
                     &mut flow,
                     &chars,
                     config,
                     base_size,
-                    base_size * 1.5,
+                    body_indent + marker_advance,
                     0.0,
-                    if first_line_indent { base_size * 2.0 } else { 0.0 },
+                    -marker_advance
+                        + if first_line_indent {
+                            base_size * 2.0
+                        } else {
+                            0.0
+                        },
                     force,
                     anchor_offset,
                 );
@@ -805,14 +877,44 @@ fn build_flow_lines(
                 );
                 flow.extend(temp);
             }
-            SemanticBlock::Image { src, char_offset, .. } => {
+            SemanticBlock::Image {
+                src,
+                width,
+                height,
+                char_offset,
+                ..
+            } => {
                 let force = anchor_offset == Some(*char_offset);
+                let content_width = config.content_width();
+                let intrinsic = config
+                    .image_sizes
+                    .get(src)
+                    .copied()
+                    .or_else(|| match (width, height) {
+                        (Some(w), Some(h)) if *w > 0 && *h > 0 => Some([*w, *h]),
+                        _ => None,
+                    });
+                let (image_width, image_height) = match intrinsic {
+                    Some([intrinsic_w, intrinsic_h]) => {
+                        let max_width = content_width;
+                        let max_height = (config.content_height() * 0.8).max(1.0);
+                        let scale = (max_width / intrinsic_w as f32)
+                            .min(max_height / intrinsic_h as f32)
+                            .max(0.0001);
+                        (
+                            (intrinsic_w as f32 * scale).min(max_width).max(1.0),
+                            (intrinsic_h as f32 * scale).min(max_height).max(1.0),
+                        )
+                    }
+                    None => (content_width, config.image_height.max(1.0)),
+                };
+                let image_x = ((content_width - image_width) * 0.5).max(0.0);
                 flow.push(FlowLine {
                     kind: LayoutLineKind::Image { src: src.clone() },
                     glyphs: Vec::new(),
-                    x: 0.0,
-                    width: config.content_width(),
-                    height: config.image_height.max(1.0),
+                    x: image_x,
+                    width: image_width,
+                    height: image_height,
                     font_size: base_size,
                     space_before: 0.0,
                     space_after: 0.0,
@@ -820,7 +922,51 @@ fn build_flow_lines(
                     char_offset_start: *char_offset,
                     char_offset_end: *char_offset + 1,
                     block: None,
+                    keep_with_next: 0.0,
+                    table: None,
                 });
+            }
+            SemanticBlock::TableRow {
+                cells,
+                header,
+                char_offset,
+                char_len,
+            } => {
+                let run = table_runs.get(&block_index).cloned().unwrap_or(TableRunLayout {
+                    table_id: *char_offset,
+                    column_count: cells.len().max(1),
+                    fractions: vec![1.0 / cells.len().max(1) as f32; cells.len().max(1)],
+                });
+                let column_count = run.column_count.max(cells.len()).max(1);
+                let column_gap = base_size * 0.75;
+                let usable = (config.content_width()
+                    - column_gap * column_count.saturating_sub(1) as f32)
+                    .max(1.0);
+                let column_widths: Vec<f32> = (0..column_count)
+                    .map(|column| {
+                        let fraction = run.fractions.get(column).copied().unwrap_or(0.0);
+                        (usable * fraction).max(1.0)
+                    })
+                    .collect();
+                let force = anchor_offset == Some(*char_offset);
+                append_table_row(
+                    &mut flow,
+                    cells,
+                    *header,
+                    run.table_id,
+                    *char_offset,
+                    &column_widths,
+                    column_gap,
+                    config,
+                    base_size,
+                    measurer,
+                    force,
+                );
+                let row_end = *char_offset + (*char_len).max(1);
+                for line in &mut flow[first_new_index..] {
+                    line.char_offset_start = *char_offset;
+                    line.char_offset_end = row_end;
+                }
             }
             SemanticBlock::Divider { char_offset, .. } => {
                 let force = anchor_offset == Some(*char_offset);
@@ -837,6 +983,8 @@ fn build_flow_lines(
                     char_offset_start: *char_offset,
                     char_offset_end: *char_offset + 1,
                     block: None,
+                    keep_with_next: 0.0,
+                    table: None,
                 });
             }
         }
@@ -883,6 +1031,33 @@ fn build_flow_lines(
 
         if let Some(first) = flow.get_mut(first_new_index) {
             first.space_before += block_gap;
+        }
+        if matches!(block, SemanticBlock::Heading { .. }) {
+            heading_ranges.push((first_new_index, flow.len()));
+        }
+    }
+
+    // Keep each heading on the same page as the first line that follows it.
+    for (start, end) in heading_ranges {
+        if start >= end || end >= flow.len() {
+            continue;
+        }
+        let mut heading_height = 0.0f32;
+        for index in start..end {
+            if index > start {
+                heading_height += flow[index].space_before;
+            }
+            heading_height += flow[index].height + flow[index].space_after;
+        }
+        let next = &flow[end];
+        let keep = heading_height + next.space_before + next.height;
+        if flow[end].force_page_break {
+            // The following block is anchored to a new page: carry the heading
+            // to that page instead of leaving it alone at the page bottom.
+            flow[end].force_page_break = false;
+            flow[start].force_page_break = true;
+        } else {
+            flow[start].keep_with_next = keep;
         }
     }
 
@@ -944,6 +1119,22 @@ fn attach_block_decor(
     lines[last_index].space_after += padding_bottom;
 }
 
+/// Extra glyph size factor for `<sup>` / `<sub>` spans.
+pub const SCRIPT_FONT_SCALE: f32 = 0.7;
+
+/// Baseline shift in pixels for superscript / subscript glyphs (negative is
+/// up). `font_size` is the already-scaled glyph font size.
+pub fn script_baseline_shift(style: &TextStyle, font_size: f32) -> f32 {
+    let em = font_size.max(1.0) / SCRIPT_FONT_SCALE;
+    if style.superscript {
+        -em * 0.35
+    } else if style.subscript {
+        em * 0.35
+    } else {
+        0.0
+    }
+}
+
 fn heading_scale(level: u8) -> f32 {
     match level {
         1 => 1.55,
@@ -970,7 +1161,12 @@ fn collect_inline_chars(
         if span.style.font_kind == FontKind::Serif && base_style.font_kind != FontKind::Serif {
             style.font_kind = base_style.font_kind;
         }
-        let span_size = font_size * style.font_scale();
+        let script_scale = if style.superscript || style.subscript {
+            SCRIPT_FONT_SCALE
+        } else {
+            1.0
+        };
+        let span_size = font_size * style.font_scale() * script_scale;
         let widths = measurer.measure_chars(&span.text, style, span_size);
         for (index, ch) in span.text.chars().enumerate() {
             let width = if ch == '\n' || ch == '\r' {
@@ -1199,18 +1395,22 @@ fn wrap_text_run(
         let mut fit_end = line_start;
         let mut width = 0.0f32;
         let mut prev: Option<char> = None;
+        let mut prev_style: Option<TextStyle> = None;
         while fit_end < count {
             let ch = chars[fit_end].ch;
             let base = chars[fit_end].width;
             let glyph_size = chars[fit_end].font_size;
             let (glyph_width, spacing) =
                 glyph_metrics(prev, ch, base, glyph_size, code_mode);
+            let spacing = spacing
+                + inline_code_spacing(prev_style, chars[fit_end].style, glyph_size, code_mode);
             let advance = glyph_width + spacing;
             if width + advance > avail + 0.001 && fit_end > line_start {
                 break;
             }
             width += advance;
             prev = Some(ch);
+            prev_style = Some(chars[fit_end].style);
             fit_end += 1;
         }
         if fit_end == line_start {
@@ -1271,10 +1471,13 @@ fn wrap_text_run(
         let mut glyphs = Vec::with_capacity(glyph_end - line_start);
         let mut x = 0.0f32;
         let mut prev: Option<char> = None;
+        let mut prev_style: Option<TextStyle> = None;
         let mut max_size = font_size;
         for item in chars.iter().take(glyph_end).skip(line_start) {
             let (glyph_width, spacing) =
                 glyph_metrics(prev, item.ch, item.width, item.font_size, code_mode);
+            let spacing = spacing
+                + inline_code_spacing(prev_style, item.style, item.font_size, code_mode);
             max_size = max_size.max(item.font_size);
             glyphs.push(LayoutGlyph {
                 ch: item.ch,
@@ -1286,6 +1489,7 @@ fn wrap_text_run(
             });
             x += spacing + glyph_width;
             prev = Some(item.ch);
+            prev_style = Some(item.style);
         }
         let line_height = max_size * config.line_height_multiplier;
         let char_offset_start = glyphs.first().map(|glyph| glyph.char_offset).unwrap_or(0);
@@ -1306,6 +1510,8 @@ fn wrap_text_run(
             char_offset_start,
             char_offset_end,
             block: None,
+            keep_with_next: 0.0,
+                    table: None,
         });
         if first_line && pending_force {
             pending_force = false;
@@ -1314,6 +1520,24 @@ fn wrap_text_run(
         first_line = false;
     }
     lines
+}
+
+/// Extra spacing (0.15em) where inline code meets normal prose.
+fn inline_code_spacing(
+    prev_style: Option<TextStyle>,
+    current_style: TextStyle,
+    font_size: f32,
+    code_mode: bool,
+) -> f32 {
+    if code_mode {
+        return 0.0;
+    }
+    match prev_style {
+        Some(previous) if previous.inline_code != current_style.inline_code => {
+            font_size.max(1.0) * 0.15
+        }
+        _ => 0.0,
+    }
 }
 
 fn glyph_metrics(
@@ -1444,6 +1668,8 @@ fn append_code_run(
                 char_offset_start: offset,
                 char_offset_end: offset + 1,
                 block: None,
+                keep_with_next: 0.0,
+                    table: None,
             });
             pending_force = false;
         }
@@ -1489,12 +1715,14 @@ fn finish_page(
         let first_line = &placed[start_index].line;
         let last_line = &placed[end_index].line;
         let rounded_top = block.starts_block;
-        let rounded_bottom = block
-            .ends_block
+        let ends_on_this_page = block.ends_block
             || placed[end_index]
                 .block
                 .as_ref()
                 .is_some_and(|last| last.ends_block);
+        let rounded_bottom = ends_on_this_page;
+        let continues_from_previous = !block.starts_block;
+        let continues_to_next_page = !ends_on_this_page;
         let padding_top = if rounded_top {
             block.style.padding_top()
         } else {
@@ -1505,8 +1733,18 @@ fn finish_page(
         } else {
             0.0
         };
-        let box_top = (first_line.y - padding_top).max(0.0);
-        let box_bottom = last_line.y + last_line.height + padding_bottom;
+        // Split fragments reach the page edge so the two halves of one code
+        // block or quote read as one continuous box across the page turn.
+        let box_top = if continues_from_previous {
+            0.0
+        } else {
+            (first_line.y - padding_top).max(0.0)
+        };
+        let box_bottom = if continues_to_next_page {
+            content_height
+        } else {
+            last_line.y + last_line.height + padding_bottom
+        };
         if box_bottom > box_top {
             block_boxes.push(LayoutBlockBox {
                 x: 0.0,
@@ -1544,6 +1782,273 @@ fn finish_page(
     });
 }
 
+#[derive(Debug, Clone)]
+struct TableRunLayout {
+    table_id: u64,
+    column_count: usize,
+    fractions: Vec<f32>,
+}
+
+/// Computes column-width fractions for every table row block. Column weights
+/// come from the longest cell text in each column across the whole table run,
+/// clamped to 15%..60% of the available width.
+fn build_table_runs(blocks: &[SemanticBlock]) -> HashMap<usize, TableRunLayout> {
+    let mut runs = HashMap::new();
+    let mut index = 0usize;
+    while index < blocks.len() {
+        let SemanticBlock::TableRow { char_offset, .. } = &blocks[index] else {
+            index += 1;
+            continue;
+        };
+        let start = index;
+        let mut end = index;
+        while end < blocks.len() && matches!(blocks[end], SemanticBlock::TableRow { .. }) {
+            end += 1;
+        }
+        let column_count = blocks[start..end]
+            .iter()
+            .filter_map(|block| match block {
+                SemanticBlock::TableRow { cells, .. } => Some(cells.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut weights = vec![1.0f32; column_count];
+        for block in &blocks[start..end] {
+            if let SemanticBlock::TableRow { cells, .. } = block {
+                for (column, cell) in cells.iter().enumerate() {
+                    if column >= column_count {
+                        break;
+                    }
+                    let chars: usize = cell.iter().map(|span| span.text.chars().count()).sum();
+                    if chars > 0 && chars as f32 > weights[column] {
+                        weights[column] = chars as f32;
+                    }
+                }
+            }
+        }
+        let fractions = table_column_fractions(&weights);
+        for row_index in start..end {
+            runs.insert(
+                row_index,
+                TableRunLayout {
+                    table_id: *char_offset,
+                    column_count,
+                    fractions: fractions.clone(),
+                },
+            );
+        }
+        index = end;
+    }
+    runs
+}
+
+fn table_column_fractions(weights: &[f32]) -> Vec<f32> {
+    let count = weights.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let min_fraction = 0.15f32.min(1.0 / count as f32);
+    let max_fraction = 0.60f32.max(1.0 / count as f32);
+    let weights: Vec<f32> = weights.iter().map(|weight| weight.max(0.01)).collect();
+    let mut fractions = vec![0.0f32; count];
+    let mut fixed = vec![false; count];
+    for _ in 0..=count {
+        let fixed_sum: f32 = (0..count)
+            .filter(|&index| fixed[index])
+            .map(|index| fractions[index])
+            .sum();
+        let budget = (1.0 - fixed_sum).max(0.0);
+        let free_total: f32 = (0..count)
+            .filter(|&index| !fixed[index])
+            .map(|index| weights[index])
+            .sum();
+        let free_count = (0..count).filter(|&index| !fixed[index]).count();
+        if free_count == 0 || budget <= 0.0 {
+            break;
+        }
+        let mut changed = false;
+        for index in 0..count {
+            if fixed[index] {
+                continue;
+            }
+            let share = if free_total > 0.0 {
+                budget * weights[index] / free_total
+            } else {
+                budget / free_count as f32
+            };
+            let clamped = share.clamp(min_fraction, max_fraction);
+            fractions[index] = clamped;
+            if clamped < share - 0.0001 {
+                // Hit the maximum width cap.
+                fixed[index] = true;
+                changed = true;
+            } else if clamped > share + 0.0001 {
+                if min_fraction * free_count as f32 <= budget + 0.0001 {
+                    fixed[index] = true;
+                    changed = true;
+                } else {
+                    // The minimum cannot be paid for everyone; stay proportional.
+                    fractions[index] = share;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // When the caps leave less than the full width (e.g. a two-column table
+    // with one column capped at 60%), keep the slack instead of exceeding caps.
+    let sum: f32 = fractions.iter().sum();
+    if sum > 1.0 + 0.0001 {
+        for fraction in &mut fractions {
+            *fraction /= sum;
+        }
+    }
+    fractions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_table_row(
+    flow: &mut Vec<FlowLine>,
+    cells: &[Vec<TextSpan>],
+    header: bool,
+    table_id: u64,
+    row_id: u64,
+    column_widths: &[f32],
+    column_gap: f32,
+    config: &LayoutConfig,
+    font_size: f32,
+    measurer: &TextMeasurer,
+    force_break_first: bool,
+) {
+    let content_width = config.content_width();
+    let column_count = column_widths.len();
+    let base_style = TextStyle::default();
+    let mut cell_lines: Vec<Vec<FlowLine>> = Vec::with_capacity(column_count);
+    let mut column_x = 0.0f32;
+    for (column, &column_width) in column_widths.iter().enumerate() {
+        let spans: &[TextSpan] = cells
+            .get(column)
+            .map(|spans| spans.as_slice())
+            .unwrap_or(&[]);
+        let chars = collect_inline_chars(spans, base_style, font_size, measurer);
+        let right_indent = (content_width - column_x - column_width).max(0.0);
+        let mut lines = wrap_text_run(
+            &chars,
+            config,
+            font_size,
+            column_x,
+            right_indent,
+            0.0,
+            false,
+            false,
+        );
+        for line in &mut lines {
+            // wrap_text_run keeps glyph x relative to line.x; table lines
+            // share one baseline row, so make glyph x absolute.
+            for glyph in &mut line.glyphs {
+                glyph.x += column_x;
+            }
+            line.x = column_x;
+        }
+        cell_lines.push(lines);
+        column_x += column_width + column_gap;
+    }
+    let visual_lines = cell_lines
+        .iter()
+        .map(|lines| lines.len())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    for visual in 0..visual_lines {
+        let mut glyphs: Vec<LayoutGlyph> = Vec::new();
+        let mut height = 0.0f32;
+        let mut line_font_size = font_size;
+        for lines in &cell_lines {
+            if let Some(cell_line) = lines.get(visual) {
+                glyphs.extend(cell_line.glyphs.iter().cloned());
+                height = height.max(cell_line.height);
+                line_font_size = line_font_size.max(cell_line.font_size);
+            }
+        }
+        if height <= 0.0 {
+            height = font_size * config.line_height_multiplier;
+        }
+        flow.push(FlowLine {
+            kind: LayoutLineKind::Text,
+            glyphs,
+            x: 0.0,
+            width: content_width,
+            height,
+            font_size: line_font_size,
+            space_before: 0.0,
+            space_after: 0.0,
+            force_page_break: force_break_first && visual == 0,
+            char_offset_start: row_id,
+            char_offset_end: row_id + 1,
+            block: None,
+            keep_with_next: 0.0,
+            table: Some(TableFlowMeta {
+                table_id,
+                row_id,
+                is_header: header,
+                row_first: visual == 0,
+                row_last: false,
+            }),
+        });
+    }
+    flow.push(FlowLine {
+        kind: LayoutLineKind::TableDivider,
+        glyphs: Vec::new(),
+        x: 0.0,
+        width: content_width,
+        height: (font_size * 0.5).max(6.0),
+        font_size,
+        space_before: 0.0,
+        space_after: 0.0,
+        force_page_break: false,
+        char_offset_start: row_id,
+        char_offset_end: row_id + 1,
+        block: None,
+        keep_with_next: 0.0,
+            table: Some(TableFlowMeta {
+            table_id,
+            row_id,
+            is_header: header,
+            row_first: false,
+            row_last: true,
+        }),
+    });
+}
+
+fn place_flow_line(
+    placed: &mut Vec<PlacedLine>,
+    flow_line: FlowLine,
+    y: f32,
+    gap: f32,
+) -> f32 {
+    let line_y = y + if placed.is_empty() { 0.0 } else { gap };
+    let space_after = flow_line.space_after;
+    placed.push(PlacedLine {
+        line: LayoutLine {
+            kind: flow_line.kind,
+            glyphs: flow_line.glyphs,
+            x: flow_line.x,
+            y: line_y,
+            width: flow_line.width,
+            height: flow_line.height,
+            font_size: flow_line.font_size,
+            char_offset_start: flow_line.char_offset_start,
+            char_offset_end: flow_line.char_offset_end,
+        },
+        block: flow_line.block,
+        space_after,
+    });
+    line_y + flow_line.height + space_after
+}
+
 fn pack_pages(chapter_index: usize, flow: Vec<FlowLine>, config: &LayoutConfig) -> Vec<PageLayout> {
     let content_width = config.content_width();
     let content_height = config.content_height();
@@ -1551,15 +2056,95 @@ fn pack_pages(chapter_index: usize, flow: Vec<FlowLine>, config: &LayoutConfig) 
     let mut placed: Vec<PlacedLine> = Vec::new();
     let mut y = 0.0f32;
 
-    for flow_line in flow {
-        let gap_before = if placed.is_empty() {
+    // Height needed to keep each table row (and a header row together with
+    // its first following data row) on one page.
+    let mut keep_heights: Vec<Option<f32>> = vec![None; flow.len()];
+    {
+        let mut index = 0usize;
+        while index < flow.len() {
+            let Some(meta) = flow[index].table.clone() else {
+                index += 1;
+                continue;
+            };
+            if !meta.row_first {
+                index += 1;
+                continue;
+            }
+            let key = (meta.table_id, meta.row_id);
+            let mut cursor = index;
+            let mut height = 0.0f32;
+            while cursor < flow.len() {
+                let same = flow[cursor]
+                    .table
+                    .as_ref()
+                    .is_some_and(|candidate| (candidate.table_id, candidate.row_id) == key);
+                if !same {
+                    break;
+                }
+                if cursor > index {
+                    height += flow[cursor].space_before;
+                }
+                height += flow[cursor].height + flow[cursor].space_after;
+                cursor += 1;
+            }
+            let mut keep = height;
+            if meta.is_header && cursor < flow.len() {
+                if let Some(next_meta) = flow[cursor].table.as_ref() {
+                    if next_meta.table_id == meta.table_id
+                        && !next_meta.is_header
+                        && next_meta.row_first
+                    {
+                        let next_key = (next_meta.table_id, next_meta.row_id);
+                        let mut next_height = flow[cursor].space_before;
+                        let mut next_cursor = cursor;
+                        while next_cursor < flow.len() {
+                            let same = flow[next_cursor].table.as_ref().is_some_and(|candidate| {
+                                (candidate.table_id, candidate.row_id) == next_key
+                            });
+                            if !same {
+                                break;
+                            }
+                            if next_cursor > cursor {
+                                next_height += flow[next_cursor].space_before;
+                            }
+                            next_height +=
+                                flow[next_cursor].height + flow[next_cursor].space_after;
+                            next_cursor += 1;
+                        }
+                        keep += next_height;
+                    }
+                }
+            }
+            keep_heights[index] = Some(keep);
+            index += 1;
+        }
+    }
+
+    let mut header_cache: Option<(u64, Vec<FlowLine>)> = None;
+    for (index, flow_line) in flow.into_iter().enumerate() {
+        let mut gap_before = if placed.is_empty() {
             0.0
         } else {
             flow_line.space_before
         };
-        let required = gap_before + flow_line.height;
-        if !placed.is_empty() && (flow_line.force_page_break || y + required > content_height + 0.01)
-        {
+        let keep = keep_heights[index];
+        let needs_new_page = if flow_line.force_page_break {
+            true
+        } else {
+            match keep {
+                Some(keep_height) if keep_height <= content_height + 0.01 => {
+                    y + gap_before + keep_height > content_height + 0.01
+                }
+                _ if flow_line.keep_with_next > 0.0
+                    && flow_line.keep_with_next <= content_height + 0.01 =>
+                {
+                    y + gap_before + flow_line.keep_with_next > content_height + 0.01
+                }
+                _ => y + gap_before + flow_line.height > content_height + 0.01,
+            }
+        };
+        let mut broke = false;
+        if !placed.is_empty() && needs_new_page {
             finish_page(
                 chapter_index,
                 content_width,
@@ -1568,30 +2153,50 @@ fn pack_pages(chapter_index: usize, flow: Vec<FlowLine>, config: &LayoutConfig) 
                 &mut pages,
             );
             y = 0.0;
+            gap_before = 0.0;
+            broke = true;
         }
-        let gap = if placed.is_empty() {
-            0.0
-        } else {
-            flow_line.space_before
-        };
-        let line_y = y + gap;
-        let space_after = flow_line.space_after;
-        placed.push(PlacedLine {
-            line: LayoutLine {
-                kind: flow_line.kind,
-                glyphs: flow_line.glyphs,
-                x: flow_line.x,
-                y: line_y,
-                width: flow_line.width,
-                height: flow_line.height,
-                font_size: flow_line.font_size,
-                char_offset_start: flow_line.char_offset_start,
-                char_offset_end: flow_line.char_offset_end,
-            },
-            block: flow_line.block,
-            space_after,
-        });
-        y = line_y + flow_line.height + space_after;
+        // Repeat the current table header at the top of a new page when a
+        // data row continues the same table across a page break.
+        if broke {
+            if let Some(meta) = flow_line.table.as_ref() {
+                if !meta.is_header {
+                    let cached = header_cache.take();
+                    match cached {
+                        Some((table_id, cached_lines))
+                            if table_id == meta.table_id && !cached_lines.is_empty() =>
+                        {
+                            for cached_line in cached_lines.clone() {
+                                let mut repeated = cached_line;
+                                repeated.table = None;
+                                repeated.force_page_break = false;
+                                y = place_flow_line(&mut placed, repeated, y, 0.0);
+                            }
+                            header_cache = Some((table_id, cached_lines));
+                            gap_before = flow_line.space_before;
+                        }
+                        Some((table_id, cached_lines)) if table_id == meta.table_id => {
+                            header_cache = Some((table_id, cached_lines));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Remember header lines so they can be redrawn on later pages.
+        if let Some(meta) = flow_line.table.as_ref() {
+            if meta.is_header {
+                if meta.row_first || header_cache.is_none() {
+                    header_cache = Some((meta.table_id, Vec::new()));
+                }
+                if let Some((table_id, lines)) = header_cache.as_mut() {
+                    if *table_id == meta.table_id {
+                        lines.push(flow_line.clone());
+                    }
+                }
+            }
+        }
+        y = place_flow_line(&mut placed, flow_line, y, gap_before);
     }
 
     finish_page(
@@ -1847,8 +2452,16 @@ mod tests {
         let first_box = &pages[0].block_boxes[0];
         assert!(first_box.rounded_top);
         assert!(!first_box.rounded_bottom, "split first fragment keeps top corners only");
+        assert!(
+            (first_box.y + first_box.height - config.content_height()).abs() < 0.01,
+            "split top fragment must reach the page bottom edge"
+        );
         let second_box = &pages[1].block_boxes[0];
         assert!(!second_box.rounded_top);
+        assert!(
+            second_box.y.abs() < 0.01,
+            "split bottom fragment must start at the page top edge"
+        );
         // The block starts on page 1 and continues; boxes exist on each page.
         let joined: String = pages.iter().map(|page| page.text()).collect();
         assert!(joined.contains("line_00"));
@@ -1975,5 +2588,492 @@ mod tests {
         // Blockquote text is indented past the left border and padding.
         let quote_line = page.lines.iter().find(|line| line.text().contains("引用")).unwrap();
         assert!(quote_line.x >= 17.0);
+    }
+
+    fn sample_list_item(text: &str, offset: u64, ordered: bool, index: usize) -> SemanticBlock {
+        SemanticBlock::ListItem {
+            ordered,
+            index,
+            spans: vec![TextSpan {
+                text: text.to_string(),
+                style: TextStyle::default(),
+                char_offset: offset,
+            }],
+            char_offset: offset,
+            char_len: text.chars().count() as u64,
+        }
+    }
+
+    #[test]
+    fn list_items_draw_markers_and_align_wrapped_lines() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(190.0, 400.0, 16.0);
+        let text = "列表项内容足够长以便自动折行到第二行并保持悬挂缩进对齐正文起始位置";
+
+        // Ordered list: marker is `1. `.
+        let ordered = sample_list_item(text, 10, true, 1);
+        let pages = paginate_chapter(0, &[ordered], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert!(lines.len() >= 2, "long list item must wrap");
+        assert!(lines[0].text().starts_with("1. "), "first line: {:?}", lines[0].text());
+        let marker_chars = "1. ".chars().count();
+        let body_x = lines[0].x + lines[0].glyphs[marker_chars].x;
+        assert!((lines[1].x - body_x).abs() < 0.6, "wrapped line {} vs body {}", lines[1].x, body_x);
+
+        // Unordered list: marker is `• `.
+        let unordered = sample_list_item(text, 100, false, 1);
+        let pages = paginate_chapter(0, &[unordered], &config, &measurer, None);
+        let lines = &pages[0].lines;
+        assert!(lines[0].text().starts_with("\u{2022} "));
+        let body_x = lines[0].x + lines[0].glyphs[2].x;
+        assert!((lines[1].x - body_x).abs() < 0.6);
+    }
+
+    #[test]
+    fn images_keep_aspect_ratio_and_stay_whole_on_page() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(360.0, 400.0, 16.0).with_image_size("images/wide.png", 800, 400);
+        let wide = SemanticBlock::Image {
+            src: "images/wide.png".to_string(),
+            width: None,
+            height: None,
+            char_offset: 4,
+            char_len: 0,
+        };
+        let pages = paginate_chapter(0, &[wide], &config, &measurer, None);
+        let image_line = pages[0]
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+            .expect("image line");
+        assert!(image_line.width <= config.content_width() + 0.01);
+        assert!((image_line.width / image_line.height - 2.0).abs() < 0.01, "aspect must stay 2:1");
+
+        // Tall image is capped by page height and stays on one page.
+        let config = LayoutConfig::new(360.0, 400.0, 16.0).with_image_size("images/tall.png", 400, 1200);
+        let tall = SemanticBlock::Image {
+            src: "images/tall.png".to_string(),
+            width: None,
+            height: None,
+            char_offset: 20,
+            char_len: 0,
+        };
+        let pages = paginate_chapter(0, &[tall], &config, &measurer, None);
+        let image_count: usize = pages
+            .iter()
+            .map(|page| {
+                page.lines
+                    .iter()
+                    .filter(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+                    .count()
+            })
+            .sum();
+        assert_eq!(image_count, 1, "image must not be split across pages");
+        let image_line = pages[0]
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+            .unwrap();
+        assert!(image_line.height <= config.content_height());
+        assert!((image_line.width / image_line.height - 400.0 / 1200.0).abs() < 0.01);
+
+        // HTML width/height attributes work without config sizes.
+        let config = LayoutConfig::new(360.0, 400.0, 16.0);
+        let attr_image = SemanticBlock::Image {
+            src: "images/attr.png".to_string(),
+            width: Some(300),
+            height: Some(100),
+            char_offset: 30,
+            char_len: 0,
+        };
+        let pages = paginate_chapter(0, &[attr_image], &config, &measurer, None);
+        let image_line = pages[0]
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+            .unwrap();
+        assert!((image_line.width / image_line.height - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn inline_code_gets_horizontal_spacing() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(320.0, 400.0, 18.0);
+        let inline_style = TextStyle {
+            code: true,
+            inline_code: true,
+            font_kind: FontKind::Monospace,
+            ..TextStyle::default()
+        };
+        let block = SemanticBlock::Paragraph {
+            spans: vec![
+                TextSpan {
+                    text: "使用 ".to_string(),
+                    style: TextStyle::default(),
+                    char_offset: 0,
+                },
+                TextSpan {
+                    text: "fmt.Println()".to_string(),
+                    style: inline_style,
+                    char_offset: 3,
+                },
+                TextSpan {
+                    text: " 输出结果".to_string(),
+                    style: TextStyle::default(),
+                    char_offset: 16,
+                },
+            ],
+            char_offset: 0,
+            char_len: 23,
+        };
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let glyphs = &pages[0].lines[0].glyphs;
+        let mut checked = 0;
+        for pair in glyphs.windows(2) {
+            if pair[0].style.inline_code != pair[1].style.inline_code {
+                let gap = pair[1].x - (pair[0].x + pair[0].width);
+                assert!(gap > 16.0 * 0.1, "inline code gap too small: {gap}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "expected spacing on both sides of inline code");
+    }
+
+    fn table_row(cells: &[&str], header: bool, offset: u64) -> SemanticBlock {
+        let mut cursor = offset;
+        let mut spans_cells = Vec::new();
+        for cell in cells {
+            let len = cell.chars().count() as u64;
+            spans_cells.push(vec![TextSpan {
+                text: (*cell).to_string(),
+                style: TextStyle {
+                    bold: header,
+                    ..TextStyle::default()
+                },
+                char_offset: cursor,
+            }]);
+            cursor += len;
+        }
+        SemanticBlock::TableRow {
+            cells: spans_cells,
+            header,
+            char_offset: offset,
+            char_len: cursor - offset,
+        }
+    }
+
+    #[test]
+    fn table_rows_wrap_cells_inside_adaptive_columns() {
+        let blocks = vec![
+            table_row(&["ID", "Command line option", "Description"], true, 0),
+            table_row(
+                &[
+                    "1",
+                    "--very-long-option-name-without-any-space",
+                    "This description is long enough to wrap over several lines inside its own column.",
+                ],
+                false,
+                40,
+            ),
+            table_row(&["2", "--port", "端口"], false, 160),
+        ];
+        let config = LayoutConfig::new(320.0, 640.0, 18.0).with_padding(16.0, 20.0);
+        let measurer = TextMeasurer::shared();
+        let pages = paginate_chapter(0, &blocks, &config, &measurer, None);
+        let content_width = config.content_width();
+        let text_lines: Vec<&LayoutLine> = pages
+            .iter()
+            .flat_map(|page| page.lines.iter())
+            .filter(|line| matches!(line.kind, LayoutLineKind::Text))
+            .collect();
+        assert!(text_lines.len() > blocks.len(), "long cells must wrap");
+        for line in &text_lines {
+            let mut last_x = -1.0f32;
+            for glyph in &line.glyphs {
+                assert!(glyph.x >= 0.0, "glyph must start inside the page");
+                assert!(
+                    glyph.x + glyph.width <= content_width + 0.5,
+                    "glyph overflows right edge: {:?} at {} width {}",
+                    glyph.ch,
+                    glyph.x,
+                    glyph.width
+                );
+                assert!(
+                    glyph.x + 0.01 >= last_x,
+                    "glyph x order must be ascending on one table row"
+                );
+                last_x = glyph.x;
+            }
+        }
+        let dividers = pages
+            .iter()
+            .flat_map(|page| page.lines.iter())
+            .filter(|line| matches!(line.kind, LayoutLineKind::TableDivider))
+            .count();
+        assert_eq!(dividers, 3, "one bottom divider per row");
+
+        let runs = build_table_runs(&blocks);
+        let fractions = &runs.get(&0).expect("table run must exist").fractions;
+        assert_eq!(fractions.len(), 3);
+        assert!((fractions.iter().sum::<f32>() - 1.0).abs() < 0.01);
+        for &fraction in fractions {
+            assert!(
+                (0.15 - 1e-3..=0.60 + 1e-3).contains(&fraction),
+                "column fraction out of range: {fraction}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_tables_repeat_header_and_keep_rows_together() {
+        let mut blocks = vec![table_row(&["名称", "说明"], true, 0)];
+        let mut offset = 20u64;
+        for index in 0..30 {
+            let name = format!("item-{index}");
+            let description = format!(
+                "第{index}行说明文字，包含足够长的内容用于验证单元格内部独立折行与整行不跨页。"
+            );
+            let len = name.chars().count() as u64 + description.chars().count() as u64;
+            blocks.push(table_row(&[&name, &description], false, offset));
+            offset += len + 1;
+        }
+        let config = LayoutConfig::new(260.0, 280.0, 16.0).with_padding(12.0, 12.0);
+        let measurer = TextMeasurer::shared();
+        let pages = paginate_chapter(0, &blocks, &config, &measurer, None);
+        assert!(
+            pages.len() >= 3,
+            "30 rows must span several pages, got {}",
+            pages.len()
+        );
+
+        // Every page starts with the table header (repeated on later pages).
+        for page in &pages {
+            let first_text: String = page
+                .lines
+                .iter()
+                .filter(|line| matches!(line.kind, LayoutLineKind::Text))
+                .take(1)
+                .flat_map(|line| line.glyphs.iter().map(|glyph| glyph.ch))
+                .collect();
+            assert!(
+                first_text.contains("名称"),
+                "page {} must start with the header, got {first_text:?}",
+                page.page_index
+            );
+        }
+
+        // Each data row stays on one page.
+        for block in &blocks[1..] {
+            let start = block.char_offset();
+            let end = start + block.char_len();
+            let pages_with_row: Vec<usize> = pages
+                .iter()
+                .filter(|page| {
+                    page.lines.iter().any(|line| {
+                        line.glyphs
+                            .iter()
+                            .any(|glyph| glyph.char_offset >= start && glyph.char_offset < end)
+                    })
+                })
+                .map(|page| page.page_index)
+                .collect();
+            assert_eq!(
+                pages_with_row.len(),
+                1,
+                "row at offset {start} must stay on one page: {pages_with_row:?}"
+            );
+        }
+    }
+
+    fn heading_block(text: &str, offset: u64) -> SemanticBlock {
+        SemanticBlock::Heading {
+            level: 2,
+            spans: vec![TextSpan {
+                text: text.to_string(),
+                style: TextStyle::default(),
+                char_offset: offset,
+            }],
+            char_offset: offset,
+            char_len: text.chars().count() as u64,
+        }
+    }
+
+    #[test]
+    fn headings_move_to_next_page_when_following_line_does_not_fit() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(300.0, 160.0, 18.0);
+        let blocks = vec![
+            paragraph_block("P1", 0),
+            paragraph_block("P2", 10),
+            paragraph_block("P3", 20),
+            heading_block("Keep me", 30),
+            paragraph_block("Body after heading", 40),
+        ];
+        let pages = paginate_chapter(0, &blocks, &config, &measurer, None);
+        assert_eq!(pages.len(), 2, "heading must move with its body to page 2");
+        assert!(
+            !pages[0].text().contains("Keep me"),
+            "heading must not be left alone at the page bottom"
+        );
+        assert!(
+            pages[1].lines[0].text().contains("Keep me"),
+            "page 2 must start with the heading"
+        );
+        assert!(pages[1].text().contains("Body after heading"));
+        assert!(pages.iter().all(|page| !page.lines.is_empty()));
+
+        // A heading at the very end of a chapter has no following line and
+        // stays where it fits.
+        let tail_blocks = vec![paragraph_block("Only paragraph", 0), heading_block("Final", 20)];
+        let tail_config = LayoutConfig::new(300.0, 400.0, 18.0);
+        let tail_pages = paginate_chapter(0, &tail_blocks, &tail_config, &measurer, None);
+        assert_eq!(tail_pages.len(), 1);
+        assert!(tail_pages[0].text().contains("Final"));
+    }
+
+    #[test]
+    fn definition_body_paragraph_is_indented_from_term() {
+        let mut term = TextStyle::default();
+        term.bold = true;
+        let mut body = TextStyle::default();
+        body.left_indent_em_x10 = 20;
+        let blocks = vec![
+            SemanticBlock::Paragraph {
+                spans: vec![TextSpan {
+                    text: "术语".to_string(),
+                    style: term,
+                    char_offset: 0,
+                }],
+                char_offset: 0,
+                char_len: 2,
+            },
+            SemanticBlock::Paragraph {
+                spans: vec![TextSpan {
+                    text: "定义内容".to_string(),
+                    style: body,
+                    char_offset: 3,
+                }],
+                char_offset: 3,
+                char_len: 4,
+            },
+        ];
+        let config = LayoutConfig::new(320.0, 320.0, 18.0).with_padding(10.0, 10.0);
+        let measurer = TextMeasurer::shared();
+        let pages = paginate_chapter(0, &blocks, &config, &measurer, None);
+        let lines: Vec<&LayoutLine> = pages
+            .iter()
+            .flat_map(|page| page.lines.iter())
+            .filter(|line| matches!(line.kind, LayoutLineKind::Text))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].glyphs.iter().all(|glyph| glyph.style.bold));
+        assert!(lines[1].glyphs.iter().all(|glyph| !glyph.style.bold));
+        let term_x = lines[0].x + lines[0].glyphs[0].x;
+        let body_x = lines[1].x + lines[1].glyphs[0].x;
+        assert!(
+            body_x - term_x > 20.0,
+            "definition body must be indented from its term ({term_x} vs {body_x})"
+        );
+    }
+
+    #[test]
+    fn scripts_shrink_shift_and_keep_selection_boxes_on_glyphs() {
+        let mut sup = TextStyle::default();
+        sup.superscript = true;
+        let mut sub = TextStyle::default();
+        sub.subscript = true;
+        let plain = TextStyle::default();
+        let blocks = vec![SemanticBlock::Paragraph {
+            spans: vec![
+                TextSpan {
+                    text: "E=mc".to_string(),
+                    style: plain,
+                    char_offset: 0,
+                },
+                TextSpan {
+                    text: "2".to_string(),
+                    style: sup,
+                    char_offset: 4,
+                },
+                TextSpan {
+                    text: " H".to_string(),
+                    style: plain,
+                    char_offset: 5,
+                },
+                TextSpan {
+                    text: "2".to_string(),
+                    style: sub,
+                    char_offset: 7,
+                },
+                TextSpan {
+                    text: "O".to_string(),
+                    style: plain,
+                    char_offset: 8,
+                },
+            ],
+            char_offset: 0,
+            char_len: 9,
+        }];
+        let config = LayoutConfig::new(320.0, 320.0, 18.0).with_padding(0.0, 0.0);
+        let measurer = TextMeasurer::shared();
+        let pages = paginate_chapter(0, &blocks, &config, &measurer, None);
+        assert_eq!(pages.len(), 1);
+        let line = pages[0]
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LayoutLineKind::Text))
+            .expect("text line");
+        let glyph = |offset: u64| {
+            line.glyphs
+                .iter()
+                .find(|glyph| glyph.char_offset == offset)
+                .expect("glyph")
+        };
+        let base = glyph(0);
+        let sup_glyph = glyph(4);
+        let sub_glyph = glyph(7);
+        assert!(sup_glyph.style.superscript && !sup_glyph.style.subscript);
+        assert!(sub_glyph.style.subscript && !sub_glyph.style.superscript);
+        assert!((base.font_size - 18.0).abs() < 0.01);
+        assert!(
+            (sup_glyph.font_size - 12.6).abs() < 0.01,
+            "superscript glyph is 70% size: {}",
+            sup_glyph.font_size
+        );
+        assert!((sub_glyph.font_size - 12.6).abs() < 0.01);
+
+        let index =
+            crate::selection::GlyphHitBoxIndex::from_page_layout(&pages[0], [320.0, 320.0]);
+        let line_boxes = &index.lines()[0];
+        assert_eq!(line_boxes.glyphs.len(), line.glyphs.len());
+        let box_for = |offset: u64| {
+            line_boxes
+                .glyphs
+                .iter()
+                .find(|glyph| glyph.char_offset == offset)
+                .expect("hit box")
+        };
+        let base_box = box_for(0);
+        let sup_box = box_for(4);
+        let sub_box = box_for(7);
+        assert_eq!(index.glyph_at_offset(4).map(|glyph| glyph.ch), Some('2'));
+        assert!(sup_box.rect.height < base_box.rect.height);
+        assert!(sub_box.rect.height < base_box.rect.height);
+        assert!(
+            sup_box.rect.y + sup_box.rect.height * 0.5
+                < sub_box.rect.y + sub_box.rect.height * 0.5,
+            "superscript box sits above subscript box"
+        );
+        for script_box in [sup_box, sub_box] {
+            assert!(script_box.rect.y >= line_boxes.bounds.y - 0.01);
+            assert!(script_box.rect.bottom() <= line_boxes.bounds.bottom() + 0.01);
+            let hit = index
+                .hit_test(
+                    script_box.rect.x + script_box.rect.width * 0.5,
+                    script_box.rect.y + script_box.rect.height * 0.5,
+                )
+                .expect("hit inside script glyph box");
+            assert_eq!(hit.char_offset, script_box.char_offset);
+        }
     }
 }

@@ -165,6 +165,8 @@ fn clip_to_page(rect: Rect, page_size: [f32; 2]) -> Option<Rect> {
 }
 
 impl GlyphHitBoxIndex {
+    // Hit boxes stay aligned with glyph advances; capsule overhang is handled
+    // in `hit_test` so selection visuals keep exact character bounds.
     /// Builds the spatial index using the same page-centering math as the
     /// render pass (layout content box centered inside the page).
     pub fn from_page_layout(page: &PageLayout, page_size: [f32; 2]) -> Self {
@@ -186,10 +188,20 @@ impl GlyphHitBoxIndex {
             let mut glyphs = Vec::with_capacity(line.glyphs.len());
             for (glyph_index, glyph) in line.glyphs.iter().enumerate() {
                 let width = glyph.width.max(1.0);
+                // Superscript / subscript glyphs sit on a shifted, smaller box
+                // that still stays inside the line bounds.
+                let shift = crate::layout::script_baseline_shift(&glyph.style, glyph.font_size.max(1.0));
+                let (glyph_y, glyph_height) = if shift.abs() > 0.01 {
+                    let script_height = (glyph.font_size.max(1.0) * 1.2).clamp(1.0, height);
+                    let shifted = (top + shift).clamp(top, (top + height - script_height).max(top));
+                    (shifted, script_height)
+                } else {
+                    (top, height)
+                };
                 glyphs.push(GlyphHitBox {
                     char_offset: glyph.char_offset,
                     ch: glyph.ch,
-                    rect: Rect::new(base_x + glyph.x, top, width, height),
+                    rect: Rect::new(base_x + glyph.x, glyph_y, width, glyph_height),
                     line_index,
                     glyph_index,
                     font_size: glyph.font_size.max(1.0),
@@ -307,6 +319,24 @@ impl GlyphHitBoxIndex {
         if gidx < line.glyphs.len() {
             let candidate = &line.glyphs[gidx];
             if candidate.rect.contains(x, y) {
+                return Some(candidate);
+            }
+        }
+        // Inline-code capsules overhang their glyphs slightly; include that
+        // small horizontal padding in hit testing without changing glyph
+        // boxes or character offsets.
+        const CAPSULE_OVERHANG: f32 = 2.0;
+        for offset in [gidx.checked_sub(1), Some(gidx)].into_iter().flatten() {
+            let Some(candidate) = line.glyphs.get(offset) else {
+                continue;
+            };
+            let expanded = Rect::new(
+                candidate.rect.x - CAPSULE_OVERHANG,
+                candidate.rect.y,
+                candidate.rect.width + CAPSULE_OVERHANG * 2.0,
+                candidate.rect.height,
+            );
+            if expanded.contains(x, y) {
                 return Some(candidate);
             }
         }
