@@ -31,8 +31,10 @@ pub use dual_page::{
 };
 pub use epub_loader::{load_epub, load_epub_reader, EpubBook, EpubChapter, ReaderError};
 pub use layout::{
-    find_page_for_offset, paginate_chapter, paginate_chapter_cancellable, LayoutBlockBox,
-    LayoutConfig, LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout, TextMeasurer,
+    code_block_at, code_block_badge_label, code_block_badge_width, find_page_for_offset,
+    paginate_chapter, paginate_chapter_cancellable, CodeBlockHit, LayoutBlockBox, LayoutConfig,
+    LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout, TextMeasurer, CODE_BADGE_FONT_SIZE,
+    CODE_BADGE_HEIGHT, CODE_BADGE_HORIZONTAL_PADDING, CODE_BADGE_MARGIN, CODE_BADGE_TOP_RESERVE,
     BUNDLED_MONOSPACE_FAMILY, BUNDLED_MONOSPACE_FONT, SYSTEM_FONT_DIRS,
 };
 pub use paginator::{
@@ -44,8 +46,9 @@ pub use pdf_bridge::{
     PDF_PIXEL_FORMAT_BGRA8888, PDF_PIXEL_FORMAT_RGBA8888,
 };
 pub use render_pass::{
-    build_page_plan, expand_wavy_stroke, fit_aspect_rect, ColoredRect, DecorationQuad, HighlightRange,
-    ImagePlacement, ImageUploadError, PageContent, PageCurlState, PageCurlUniform, PageRenderPlan,
+    build_page_plan, expand_wavy_stroke, fit_aspect_rect, CodeBlockBadgePlan, ColoredRect,
+    DecorationQuad, HighlightRange, ImagePlacement, ImageUploadError, PageContent, PageCurlState,
+    PageCurlUniform, PageRenderPlan,
     PageTurnMode, PaperStyle, ReaderChrome, ReaderRenderPass, ReaderTheme, Rect, RgbaColor,
     TextLinePlan, TextRole, TextSpanPlan, ThemeError, WaveSegment, WavyStroke,
     WavyUnderlineRange, DEFAULT_WAVE_AMPLITUDE, DEFAULT_WAVE_THICKNESS,

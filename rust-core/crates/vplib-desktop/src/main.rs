@@ -924,6 +924,18 @@ impl ApplicationHandler<()> for DesktopApp {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.controller.scene.state() == SceneState::ReadingL3
+                    && button == MouseButton::Right
+                    && state == ElementState::Pressed
+                {
+                    if let Some([x, y]) = self.cursor_logical {
+                        if !self.reader.is_editing_note() && !self.reader.pointer_over_ui(x, y) {
+                            self.reader.copy_code_block_at(x, y);
+                            window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                if self.controller.scene.state() == SceneState::ReadingL3
                     && button == MouseButton::Left
                 {
                     match state {

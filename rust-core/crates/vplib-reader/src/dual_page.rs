@@ -13,9 +13,8 @@
 use crate::layout::{find_page_for_offset, LayoutConfig, PageLayout};
 use crate::paginator::{AnchorRelocation, Paginator};
 use crate::render_pass::{
-    build_page_plan, ColoredRect, DecorationQuad, ImagePlacement, PageContent, PageRenderPlan,
-    ReaderChrome,
-    ReaderTheme, Rect, RgbaColor, TextLinePlan, WavyStroke,
+    build_page_plan, CodeBlockBadgePlan, ColoredRect, DecorationQuad, ImagePlacement, PageContent,
+    PageRenderPlan, ReaderChrome, ReaderTheme, Rect, RgbaColor, TextLinePlan, WavyStroke,
 };
 
 /// Aspect ratio (`width / height`) at or above which the reader switches to a
@@ -485,6 +484,14 @@ fn merge_spread_side(
             }
         }
     }
+    for badge in &source.code_badges {
+        if let Some(rect) = clip_offset_rect(badge.rect, dx, side_width, side_height) {
+            target.code_badges.push(CodeBlockBadgePlan {
+                rect,
+                ..badge.clone()
+            });
+        }
+    }
     for line in &source.text_lines {
         let local_x = line.x;
         if local_x >= side_width {
@@ -549,6 +556,7 @@ pub fn compose_spread_plan(
         } else {
             Vec::new()
         },
+        code_badges: Vec::new(),
         text_lines: Vec::new(),
     };
     if let Some(source) = left_plan.as_ref() {

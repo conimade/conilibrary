@@ -25,12 +25,13 @@ use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Pos2, Stroke, Vec2}
 use thiserror::Error;
 
 use vplib_reader::{
-    build_page_plan, compose_spread_plan, expand_wavy_stroke, load_epub, load_txt,
-    AdaptiveSpreadLayout, GlyphHitBoxIndex, HighlightRange, PageContent, PageLayout,
-    PageRenderPlan, PageSpreadMode, Paginator, PaginatorBook, ReaderChrome,
-    ReaderTextSelection, ReaderTheme, ReadingAnchor, Rect, RgbaColor, SelectionController,
-    SelectionHandle, SelectionRange, SelectionState, SelectionVisual, SpreadSide, SpreadViewport,
-    WavyUnderlineRange, spread_pair_for_page,
+    build_page_plan, code_block_at as query_code_block_at, code_block_badge_label,
+    compose_spread_plan, expand_wavy_stroke, load_epub, load_txt, AdaptiveSpreadLayout,
+    CodeBlockHit, GlyphHitBoxIndex, HighlightRange, PageContent, PageLayout, PageRenderPlan,
+    PageSpreadMode, Paginator, PaginatorBook, ReaderChrome, ReaderTextSelection, ReaderTheme,
+    ReadingAnchor, Rect, RgbaColor, SelectionController, SelectionHandle, SelectionRange,
+    SelectionState, SelectionVisual, SpreadSide, SpreadViewport, WavyUnderlineRange,
+    spread_pair_for_page,
 };
 
 use crate::db::{BookmarkEntity, Database, DbError, NoteEntity};
@@ -236,6 +237,9 @@ pub struct ReaderHud {
     status: Option<String>,
     exit_requested: bool,
     ui_regions: Vec<[f32; 4]>,
+    /// Clipboard text queued by a code-block copy request; flushed with
+    /// `egui::Context::copy_text` on the next draw.
+    pending_clipboard: Option<String>,
 }
 
 impl Default for ReaderHud {
@@ -254,6 +258,7 @@ impl ReaderHud {
             status: None,
             exit_requested: false,
             ui_regions: Vec::new(),
+            pending_clipboard: None,
         }
     }
 
@@ -318,6 +323,7 @@ impl ReaderHud {
         self.last_open_book_id = Some(book_id);
         self.error = None;
         self.status = None;
+        self.pending_clipboard = None;
         self.ui_regions.clear();
         self.session = None;
         match self.open_book_inner(book_id, books_dir, database) {
@@ -420,6 +426,7 @@ impl ReaderHud {
         self.status = None;
         self.exit_requested = false;
         self.ui_regions.clear();
+        self.pending_clipboard = None;
     }
 
     /// Summary of the current reading position for persistence on L3 exit.
@@ -717,6 +724,72 @@ impl ReaderHud {
             spread.single_page_rect
         };
         [x - rect.x, y - rect.y]
+    }
+
+    /// Queries the whole code block under a logical viewport point in L3.
+    /// Converts viewport -> spread side -> page-local -> content-box
+    /// coordinates before calling `vplib_reader::code_block_at`.
+    pub fn code_block_at(&self, x: f32, y: f32) -> Option<CodeBlockHit> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        if session.editing_note.is_some() {
+            return None;
+        }
+        let spread = self.spread_viewport();
+        let side = if spread.mode.is_dual() {
+            spread.side_at_x(x)?
+        } else {
+            SpreadSide::Left
+        };
+        let rect = if spread.mode.is_dual() {
+            spread.side_rect(side)?
+        } else {
+            spread.single_page_rect
+        };
+        let local_x = x - rect.x;
+        let local_y = y - rect.y;
+        if local_x < 0.0 || local_y < 0.0 || local_x > rect.width || local_y > rect.height {
+            return None;
+        }
+        let chapter = session.current_chapter();
+        let current = session.current_page_index();
+        let page_index = if spread.mode.is_dual() {
+            let (left, right) = spread_pair_for_page(current);
+            match side {
+                SpreadSide::Left => left,
+                SpreadSide::Right => right,
+            }
+        } else {
+            current
+        };
+        let pages = session.chapter_pages(chapter)?;
+        let page = pages.get(page_index)?;
+        let page_size = spread.page_size();
+        let padding_x = ((page_size[0] - page.width) * 0.5).max(0.0);
+        let padding_y = ((page_size[1] - page.height) * 0.5).max(0.0);
+        query_code_block_at(page, local_x - padding_x, local_y - padding_y)
+    }
+
+    /// Right-click on a code block in L3: queries the block and queues its
+    /// full cleaned text for the OS clipboard, with a status notice.
+    pub fn copy_code_block_at(&mut self, x: f32, y: f32) -> bool {
+        let Some(hit) = self.code_block_at(x, y) else {
+            return false;
+        };
+        let label = hit
+            .language
+            .as_deref()
+            .map(code_block_badge_label)
+            .filter(|label| !label.is_empty());
+        let message = match label {
+            Some(label) => format!("已复制 {label} 代码块"),
+            None => "已复制代码块".to_owned(),
+        };
+        self.pending_clipboard = Some(hit.text);
+        self.set_status_error(message);
+        true
     }
 
     /// Left mouse button pressed in L3 (logical viewport coordinates). Starts
@@ -1354,6 +1427,9 @@ impl ReaderHud {
     /// UI clicks are applied immediately against `database`.
     pub fn draw(&mut self, ctx: &Context, database: &mut Database, device_id: &str) {
         self.ui_regions.clear();
+        if let Some(text) = self.pending_clipboard.take() {
+            ctx.copy_text(text);
+        }
         let spread = self.spread_viewport();
         let snapshot = self.capture_frame(&spread);
         let viewport = snapshot.viewport;
@@ -2387,5 +2463,120 @@ mod tests {
         let finished_view = controller.catalog.book(3).unwrap();
         assert!(finished_view.has_finished_glow());
         assert!(!finished_view.has_reading_ribbon());
+    }
+
+    #[test]
+    fn right_click_code_block_queues_whole_cleaned_text_for_clipboard() {
+        use std::io::{Cursor, Write};
+
+        fn write_zip_file<W: Write + std::io::Seek>(
+            zip: &mut zip::ZipWriter<W>,
+            name: &str,
+            data: &[u8],
+        ) {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file(name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+
+        fn build_code_epub() -> Vec<u8> {
+            let container = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+            let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>代码测试</dc:title>
+    <dc:language>zh-CN</dc:language>
+  </metadata>
+  <manifest>
+    <item id="chap1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="chap1"/>
+  </spine>
+</package>"#;
+            let chapter = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>第一章</title></head>
+<body>
+  <h1>第一章 代码</h1>
+  <p>下面的示例演示了如何复制整段代码。</p>
+  <pre><code class="language-go">package main
+
+func main() {
+    println("hello")
+}</code></pre>
+  <p>代码块后面的段落。</p>
+</body>
+</html>"#;
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut cursor);
+                write_zip_file(&mut zip, "mimetype", b"application/epub+zip");
+                write_zip_file(&mut zip, "META-INF/container.xml", container.as_bytes());
+                write_zip_file(&mut zip, "OEBPS/content.opf", opf.as_bytes());
+                write_zip_file(&mut zip, "OEBPS/chapter1.xhtml", chapter.as_bytes());
+                zip.finish().unwrap();
+            }
+            cursor.into_inner()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        let mut database = Database::open(dir.path().join("code-test.db")).unwrap();
+        let epub = build_code_epub();
+        let content_hash = blake3::hash(&epub).to_hex().to_string();
+        let path = managed_book_path(&books_dir, &content_hash, EbookFormat::Epub);
+        fs::write(&path, &epub).unwrap();
+        let book = test_book(1, &content_hash, "READING", false, 100);
+        database.upsert_book(&book, "test-device", 100).unwrap();
+
+        let mut hud = ReaderHud::new();
+        hud.resize(800.0, 900.0);
+        hud.open_book(1, &books_dir, &database).unwrap();
+        let visible = hud.visible_page_layouts();
+        let (side, page) = visible
+            .iter()
+            .find(|(_, page)| page.block_boxes.iter().any(|block| block.code_text.is_some()))
+            .expect("page with code block");
+        let code_box = page
+            .block_boxes
+            .iter()
+            .find(|block| block.code_text.is_some())
+            .unwrap();
+        assert_eq!(code_box.language.as_deref(), Some("go"));
+        let code_text = code_box.code_text.clone().unwrap();
+
+        let spread = hud.spread_viewport();
+        let rect = if spread.mode.is_dual() {
+            spread.side_rect(*side).unwrap()
+        } else {
+            spread.single_page_rect
+        };
+        let page_size = spread.page_size();
+        let padding_x = ((page_size[0] - page.width) * 0.5).max(0.0);
+        let padding_y = ((page_size[1] - page.height) * 0.5).max(0.0);
+        let x = rect.x + padding_x + code_box.x + code_box.width * 0.5;
+        let y = rect.y + padding_y + code_box.y + code_box.height * 0.5;
+
+        let hit = hud.code_block_at(x, y).expect("code block under pointer");
+        assert_eq!(hit.language.as_deref(), Some("go"));
+        assert_eq!(hit.text, code_text);
+        assert!(hud.code_block_at(rect.x + 1.0, rect.y + 1.0).is_none());
+
+        assert!(hud.copy_code_block_at(x, y));
+        assert_eq!(hud.pending_clipboard.as_deref(), Some(code_text.as_str()));
+        assert!(hud
+            .session
+            .as_ref()
+            .and_then(|session| session.notice.as_deref())
+            .is_some_and(|notice| notice.contains("GO")));
+        assert!(!hud.copy_code_block_at(rect.x + 1.0, rect.y + 1.0));
     }
 }

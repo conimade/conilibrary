@@ -10,15 +10,6 @@
 
 ## 阶段十四：语法高亮增强与交互体验升级（`vplib-reader`）
 
-- [ ] **T77：代码块语言角标与复制整段代码查询接口**
-  - **前置依赖**：T65
-  - **目标路径**：`rust-core/crates/vplib-reader/src/{render_pass.rs,layout.rs,selection.rs,lib.rs}`、`rust-core/crates/vplib-desktop/src/ui/reader_hud.rs`、`app/src/main/java/com/vplib/ui/reader/`（如需改 `vplib.udl` 等受保护文件，须先按 `AGENTS.md` 第 2 节获得批准）
-  - **实现要求**：
-    1. 渲染计划：`CodeBlock` 带 `language` 时在代码块盒右上角绘制半透明语言角标（大写，如 `GO`、`RUST`），不遮挡代码首行文字。
-    2. 提供查询 API（如 `code_block_at(page, x, y)`，返回语言与整段代码文本），文本与清洗后的 `CodeBlock.text` 逐字符一致，供宿主实现“复制整段代码”到系统剪贴板。
-    3. 桌面端悬停/右键与移动端长按菜单调用该 API 复制代码；不引入 WebView，不改数据库结构。
-  - **验收标准（DoD）**：单元测试断言含 `language` 的代码块渲染计划出现角标矩形、查询 API 返回正确语言与文本；`cargo check/test --workspace` 通过（Android 侧另行 `./gradlew testDebugUnitTest` 通过）。
-
 - [ ] **T78：代码块折行/横向滚动与行号显示开关**
   - **前置依赖**：T68
   - **目标路径**：`rust-core/crates/vplib-reader/src/{layout.rs,dual_page.rs,render_pass.rs}`、`rust-core/crates/vplib-desktop/src/ui/{reader_hud.rs,mod.rs}`、`app/src/main/java/com/vplib/ui/reader/`

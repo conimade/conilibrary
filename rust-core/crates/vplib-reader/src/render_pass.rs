@@ -24,7 +24,9 @@ use thiserror::Error;
 
 use crate::dual_page::{compose_spread_plan, SpreadPageContent};
 use crate::layout::{
-    script_baseline_shift, LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout,
+    code_block_badge_label, code_block_badge_width, script_baseline_shift, LayoutGlyph,
+    LayoutLine, LayoutLineKind, PageLayout, CODE_BADGE_FONT_SIZE, CODE_BADGE_HEIGHT,
+    CODE_BADGE_HORIZONTAL_PADDING, CODE_BADGE_MARGIN,
 };
 use crate::sanitizer::StyleColor;
 
@@ -675,6 +677,8 @@ pub enum TextRole {
     Body,
     Header,
     Footer,
+    /// Uppercase language badge painted on the top-right of a code block.
+    CodeBadge,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -746,6 +750,19 @@ pub struct ImagePlacement {
     pub rect: Rect,
 }
 
+/// Semi-transparent language badge drawn at the top-right of a code block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeBlockBadgePlan {
+    pub rect: Rect,
+    /// Uppercase label, e.g. `GO` or `RUST`.
+    pub label: String,
+    /// Normalized lowercase language tag from the sanitizer.
+    pub language: String,
+    pub background: RgbaColor,
+    pub text_color: RgbaColor,
+    pub font_size: f32,
+}
+
 /// Fully resolved CPU render plan for one page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRenderPlan {
@@ -766,6 +783,8 @@ pub struct PageRenderPlan {
     pub progress_fill: Option<ColoredRect>,
     /// Soft spine gutter shadow strips for composed dual-page spreads.
     pub gutter_shadow_rects: Vec<ColoredRect>,
+    /// Code block language badges (top-right corner capsules).
+    pub code_badges: Vec<CodeBlockBadgePlan>,
     pub text_lines: Vec<TextLinePlan>,
 }
 
@@ -1082,6 +1101,8 @@ pub fn build_page_plan(
     let mut image_rects = Vec::new();
     let mut image_placeholder_rects = Vec::new();
     let mut text_lines = Vec::new();
+    let mut code_badges: Vec<CodeBlockBadgePlan> = Vec::new();
+    let mut badge_text_lines: Vec<TextLinePlan> = Vec::new();
 
     // Code block / blockquote boxes and quote borders.
     for block in &layout.block_boxes {
@@ -1122,6 +1143,65 @@ pub fn build_page_plan(
                     corner_radius: 0.0,
                     corner_radius_bottom: 0.0,
                 });
+            }
+        }
+        // Language badge on the top-right of the first fragment of a
+        // language-tagged code block. Layout reserves `CODE_BADGE_TOP_RESERVE`
+        // above the first line so the badge never covers code glyphs.
+        if block.rounded_top && block.code_text.is_some() {
+            if let Some(language) = block.language.as_deref() {
+                let label = code_block_badge_label(language);
+                if !label.is_empty() {
+                    let badge_width = code_block_badge_width(&label);
+                    let badge_rect = Rect::new(
+                        clipped.right() - CODE_BADGE_MARGIN - badge_width,
+                        clipped.y + CODE_BADGE_MARGIN,
+                        badge_width,
+                        CODE_BADGE_HEIGHT,
+                    );
+                    if let Some(badge_rect) = clip_rect(badge_rect, [page_w, page_h]) {
+                        let background = theme.foreground.with_alpha(0xB0);
+                        let text_color = theme.background.with_alpha(0xFF);
+                        decoration_quads.push(DecorationQuad {
+                            rect: badge_rect,
+                            bg_color: background,
+                            border_color: RgbaColor::new(0, 0, 0, 0),
+                            border_width: 0.0,
+                            corner_radius: 4.0,
+                            corner_radius_bottom: 4.0,
+                        });
+                        let estimated_text =
+                            label.chars().count().max(1) as f32 * CODE_BADGE_FONT_SIZE * 0.64;
+                        let text_x = badge_rect.x
+                            + ((badge_rect.width - estimated_text) * 0.5)
+                                .max(CODE_BADGE_HORIZONTAL_PADDING * 0.5);
+                        badge_text_lines.push(TextLinePlan {
+                            spans: vec![TextSpanPlan {
+                                text: label.clone(),
+                                bold: true,
+                                italic: false,
+                                code: true,
+                                color: text_color,
+                            }],
+                            x: text_x,
+                            y: badge_rect.y
+                                + ((badge_rect.height - CODE_BADGE_FONT_SIZE) * 0.5)
+                                    .max(0.0),
+                            font_size: CODE_BADGE_FONT_SIZE,
+                            line_height: CODE_BADGE_HEIGHT,
+                            role: TextRole::CodeBadge,
+                            max_width: Some(badge_rect.width.max(1.0)),
+                        });
+                        code_badges.push(CodeBlockBadgePlan {
+                            rect: badge_rect,
+                            label,
+                            language: language.to_string(),
+                            background,
+                            text_color,
+                            font_size: CODE_BADGE_FONT_SIZE,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1351,6 +1431,8 @@ pub fn build_page_plan(
         }
     }
 
+    text_lines.extend(badge_text_lines);
+
     // Header / footer status bars.
     let chrome_px = padding_x.max(12.0);
     let mut header_bar = None;
@@ -1437,6 +1519,7 @@ pub fn build_page_plan(
         progress_track,
         progress_fill,
         gutter_shadow_rects: Vec::new(),
+        code_badges,
         text_lines,
     }
 }
@@ -3334,6 +3417,7 @@ mod tests {
             progress_track: None,
             progress_fill: None,
             gutter_shadow_rects: Vec::new(),
+            code_badges: Vec::new(),
             text_lines: Vec::new(),
         };
         let quad = build_overlay_vertices(&only_highlight, [100.0, 100.0]);
@@ -3352,6 +3436,91 @@ mod tests {
         assert_eq!(image_vertices[0].pos, [-1.0, 1.0]);
         assert_eq!(image_vertices[0].uv, [0.0, 0.0]);
         assert_eq!(image_vertices[2].uv, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn plan_draws_code_language_badge_top_right_without_covering_first_line() {
+        use crate::layout::{LayoutBlockBox, CODE_BADGE_MARGIN, CODE_BADGE_TOP_RESERVE};
+        use crate::sanitizer::{BlockStyle, StyleColor};
+        use crate::style::FontKind;
+
+        let line = LayoutLine {
+            kind: LayoutLineKind::Text,
+            glyphs: vec![LayoutGlyph {
+                ch: 'f',
+                char_offset: 0,
+                x: 0.0,
+                width: 10.0,
+                style: TextStyle {
+                    code: true,
+                    font_kind: FontKind::Monospace,
+                    ..TextStyle::default()
+                },
+                font_size: 16.0,
+            }],
+            x: 16.0,
+            y: 40.0 + CODE_BADGE_TOP_RESERVE,
+            width: 10.0,
+            height: 24.0,
+            font_size: 16.0,
+            char_offset_start: 0,
+            char_offset_end: 1,
+        };
+        let layout = PageLayout {
+            chapter_index: 0,
+            page_index: 0,
+            char_offset_start: 0,
+            char_offset_end: 1,
+            width: 312.0,
+            height: 576.0,
+            lines: vec![line],
+            block_boxes: vec![LayoutBlockBox {
+                x: 0.0,
+                y: 40.0,
+                width: 312.0,
+                height: 120.0,
+                style: BlockStyle {
+                    background_color: Some(StyleColor::rgba(0xF5, 0xF5, 0xF5, 255)),
+                    border_radius: 6,
+                    padding: [12, 16, 12, 16],
+                    ..BlockStyle::default()
+                },
+                rounded_top: true,
+                rounded_bottom: true,
+                language: Some("rust".to_string()),
+                code_text: Some("fn main() {}".to_string()),
+                code_char_offset: Some(7),
+            }],
+        };
+        let plan = build_page_plan(&PageContent::new(layout), &ReaderTheme::parchment(), [360.0, 640.0]);
+        assert_eq!(plan.code_badges.len(), 1);
+        let badge = &plan.code_badges[0];
+        assert_eq!(badge.label, "RUST");
+        assert_eq!(badge.language, "rust");
+        assert!(badge.background.a > 0 && badge.background.a < 255);
+        assert_eq!(plan.decoration_quads.len(), 2);
+        let block_rect = plan.decoration_quads[0].rect;
+        // Badge sits in the top-right corner of the block box.
+        assert!((block_rect.right() - badge.rect.right() - CODE_BADGE_MARGIN).abs() < 0.01);
+        assert!((badge.rect.y - (block_rect.y + CODE_BADGE_MARGIN)).abs() < 0.01);
+        assert!(badge.rect.x >= block_rect.x);
+        // Badge capsule decoration is the second quad.
+        assert_eq!(plan.decoration_quads[1].rect, badge.rect);
+        // Badge never covers the first code line (layout reserves top strip).
+        let first_body = plan
+            .text_lines
+            .iter()
+            .find(|line| line.role == TextRole::Body)
+            .expect("body line");
+        assert!(badge.rect.bottom() <= first_body.y + 0.01);
+        assert!(badge.rect.bottom() <= block_rect.y + CODE_BADGE_TOP_RESERVE + 0.01);
+        let badge_text = plan
+            .text_lines
+            .iter()
+            .find(|line| line.role == TextRole::CodeBadge)
+            .expect("badge text line");
+        assert_eq!(badge_text.text(), "RUST");
+        assert!(badge_text.spans.iter().all(|span| span.code && span.bold));
     }
 
     #[test]
@@ -3407,6 +3576,9 @@ mod tests {
             },
             rounded_top: true,
             rounded_bottom: false,
+            language: None,
+            code_text: None,
+            code_char_offset: None,
         };
         let layout = PageLayout {
             chapter_index: 0,

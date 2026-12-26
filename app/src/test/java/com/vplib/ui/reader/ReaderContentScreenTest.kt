@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -17,6 +18,7 @@ import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import com.vplib.data.parser.ReaderPage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -124,6 +126,42 @@ class ReaderContentScreenTest {
         }
         composeRule.waitForIdle()
         assertEquals(1, pageIndex)
+    }
+
+    @Test
+    fun longPressOnCodeBlockSelectsWholeCleanedCodeForCopy() {
+        val codeBody = "fn main() {\n    println!(\"hi\");\n    let x = 1;\n    let y = 2;\n    return x + y;\n}"
+        val codePage = ReaderPage(
+            chapterIndex = 0,
+            startCharOffset = 40,
+            chapterTitle = "第一章",
+            text = "```rust\n$codeBody\n```",
+        )
+        var selectedText: String? = null
+        var startOffset = -1
+        composeRule.setContent {
+            MaterialTheme {
+                ReaderContentScreen(
+                    bookTitle = "代码之书",
+                    pages = listOf(codePage),
+                    pageIndex = 0,
+                    loading = false,
+                    error = null,
+                    onPageChange = {},
+                    onTextSelected = { selection ->
+                        selectedText = selection.selectedText
+                        startOffset = selection.startCharOffset.toInt()
+                    },
+                )
+            }
+        }
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            longClick(Offset(width * 0.5f, height * 0.45f))
+        }
+        composeRule.waitForIdle()
+        assertNotNull("long press inside code block must notify selection", selectedText)
+        assertEquals(codeBody, selectedText)
+        assertEquals(40 + "```rust\n".length, startOffset)
     }
 
     @Test

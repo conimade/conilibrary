@@ -134,6 +134,54 @@ fn tech_code_epub_keeps_code_style_inline_capsule_and_lists() {
     assert!(saw_code_box_quad, "code block box decoration must exist");
     assert!(saw_capsule_quad, "inline code capsule must exist");
     assert!(saw_dark_mapping, "#f5f5f5 code background must map to #1e1e1e at night");
+
+    // 6. Language-tagged code blocks render an uppercase GO corner badge and
+    //    `code_block_at` returns the exact language and whole cleaned code.
+    let code_offset = blocks
+        .iter()
+        .find_map(|block| match block {
+            SemanticBlock::CodeBlock {
+                text,
+                language,
+                char_offset,
+                ..
+            } if text.as_str() == code_text && language.as_deref() == Some("go") => {
+                Some(*char_offset)
+            }
+            _ => None,
+        })
+        .expect("code block offset");
+    let mut saw_badge = false;
+    for page in &pages {
+        let Some(box_) = page
+            .block_boxes
+            .iter()
+            .find(|block| block.language.as_deref() == Some("go"))
+        else {
+            continue;
+        };
+        assert_eq!(box_.code_text.as_deref(), Some(code_text));
+        assert_eq!(box_.code_char_offset, Some(code_offset));
+        let hit = vplib_reader::code_block_at(
+            page,
+            box_.x + box_.width * 0.5,
+            box_.y + box_.height * 0.5,
+        )
+        .expect("code block hit inside box");
+        assert_eq!(hit.language.as_deref(), Some("go"));
+        assert_eq!(hit.text, code_text);
+        assert_eq!(hit.char_offset, code_offset);
+
+        let plan = build_page_plan(&PageContent::new(page.clone()), &ReaderTheme::parchment(), [360.0, 640.0]);
+        for badge in &plan.code_badges {
+            assert_eq!(badge.label, "GO");
+            assert_eq!(badge.language, "go");
+            assert!(badge.background.a > 0 && badge.background.a < 255);
+            assert!(badge.rect.x >= 0.0 && badge.rect.right() <= 360.0);
+            saw_badge = true;
+        }
+    }
+    assert!(saw_badge, "language-tagged code block must produce a badge rect");
 }
 
 #[test]

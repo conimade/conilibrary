@@ -286,26 +286,41 @@ fun ReaderContentScreen(
                                 val local = offset - textOriginInBox
                                 val raw = layout.getOffsetForPosition(local).coerceIn(0, text.length)
                                 val anchor = raw.coerceAtMost(text.length - 1).coerceAtLeast(0)
-                                fun isWordChar(c: Char): Boolean = c.isLetterOrDigit()
-                                var start = anchor
-                                var end = anchor + 1
-                                if (isWordChar(text[anchor])) {
-                                    while (start > 0 && isWordChar(text[start - 1])) start--
-                                    while (end < text.length && isWordChar(text[end])) end++
+                                val codeBlock = ReaderCodeBlockApi.codeBlockAt(page, anchor)
+                                val selection = if (codeBlock != null && codeBlock.text.isNotEmpty()) {
+                                    // Long-pressing inside a code block selects the
+                                    // whole cleaned block so the menu's Copy action
+                                    // copies the entire code block to the clipboard.
+                                    TextSelectionDto(
+                                        bookId = bookId,
+                                        chapterIndex = page.chapterIndex.toUInt(),
+                                        startCharOffset = (page.startCharOffset + codeBlock.startIndex).toUInt(),
+                                        endCharOffset = (page.startCharOffset + codeBlock.endIndex).toUInt(),
+                                        selectedText = codeBlock.text,
+                                        paragraphText = text,
+                                    )
+                                } else {
+                                    fun isWordChar(c: Char): Boolean = c.isLetterOrDigit()
+                                    var start = anchor
+                                    var end = anchor + 1
+                                    if (isWordChar(text[anchor])) {
+                                        while (start > 0 && isWordChar(text[start - 1])) start--
+                                        while (end < text.length && isWordChar(text[end])) end++
+                                    }
+                                    TextSelectionDto(
+                                        bookId = bookId,
+                                        chapterIndex = page.chapterIndex.toUInt(),
+                                        startCharOffset = (page.startCharOffset + start).toUInt(),
+                                        endCharOffset = (page.startCharOffset + end).toUInt(),
+                                        selectedText = text.substring(start, end),
+                                        paragraphText = text,
+                                    )
                                 }
-                                val selection = TextSelectionDto(
-                                    bookId = bookId,
-                                    chapterIndex = page.chapterIndex.toUInt(),
-                                    startCharOffset = (page.startCharOffset + start).toUInt(),
-                                    endCharOffset = (page.startCharOffset + end).toUInt(),
-                                    selectedText = text.substring(start, end),
-                                    paragraphText = text,
-                                )
                                 notifyTextSelected?.invoke(selection)
                                 Log.i(
                                     READER_LOG_TAG,
                                     "VplibReader: text selected start=${selection.startCharOffset} " +
-                                        "end=${selection.endCharOffset}",
+                                        "end=${selection.endCharOffset} language=${codeBlock?.language}",
                                 )
                             }
                         }

@@ -142,8 +142,48 @@ impl LayoutLine {
     }
 }
 
+/// Font size used for the semi-transparent code language badge.
+pub const CODE_BADGE_FONT_SIZE: f32 = 10.5;
+/// Height of the language badge capsule in pixels.
+pub const CODE_BADGE_HEIGHT: f32 = 16.0;
+/// Margin between the badge and the code block box edges.
+pub const CODE_BADGE_MARGIN: f32 = 4.0;
+/// Horizontal padding inside the language badge.
+pub const CODE_BADGE_HORIZONTAL_PADDING: f32 = 5.0;
+/// Vertical space reserved at the top of a language-tagged code block so the
+/// badge never covers the first code line.
+pub const CODE_BADGE_TOP_RESERVE: f32 = CODE_BADGE_HEIGHT + CODE_BADGE_MARGIN * 2.0;
+
+/// Formats a language tag for the code block corner badge (uppercase).
+pub fn code_block_badge_label(language: &str) -> String {
+    language
+        .trim()
+        .chars()
+        .take(12)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Computes the badge capsule width for a formatted label.
+pub fn code_block_badge_width(label: &str) -> f32 {
+    let chars = label.chars().count().max(1) as f32;
+    (chars * CODE_BADGE_FONT_SIZE * 0.64 + CODE_BADGE_HORIZONTAL_PADDING * 2.0).max(24.0)
+}
+
+/// Whole-block query result for a code block under a page point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeBlockHit {
+    /// Normalized lowercase language tag when the block declared one.
+    pub language: Option<String>,
+    /// Full cleaned code text, character-for-character equal to
+    /// [`crate::sanitizer::SemanticBlock::CodeBlock::text`].
+    pub text: String,
+    /// Global character offset where the code block starts.
+    pub char_offset: u64,
+}
+
 /// Decorative box for one code block / blockquote fragment on a page.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LayoutBlockBox {
     /// Content-box relative geometry (same coordinate space as `LayoutLine`).
     pub x: f32,
@@ -153,6 +193,14 @@ pub struct LayoutBlockBox {
     pub style: BlockStyle,
     pub rounded_top: bool,
     pub rounded_bottom: bool,
+    /// Normalized lowercase language for code blocks (also drives the badge).
+    pub language: Option<String>,
+    /// Full cleaned text of the owning code block (including parts on other
+    /// pages), identical to the sanitizer's `CodeBlock.text`. `None` for
+    /// blockquote boxes.
+    pub code_text: Option<String>,
+    /// Global start offset of the owning code block.
+    pub code_char_offset: Option<u64>,
 }
 
 /// One paginated page.
@@ -175,6 +223,33 @@ impl PageLayout {
             && offset < self.char_offset_end.max(self.char_offset_start + 1)
     }
 
+    /// Returns the whole code block under a content-box relative page point.
+    ///
+    /// The point uses the same coordinate space as `LayoutLine` and
+    /// `LayoutBlockBox` (the page content box, without page centering padding).
+    /// A code block split across pages returns its full cleaned text from every
+    /// fragment, so hosts can copy the entire block from any visible part.
+    pub fn code_block_at(&self, x: f32, y: f32) -> Option<CodeBlockHit> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        for block in &self.block_boxes {
+            let Some(text) = block.code_text.as_ref() else {
+                continue;
+            };
+            let right = block.x + block.width;
+            let bottom = block.y + block.height;
+            if x >= block.x && x <= right && y >= block.y && y <= bottom {
+                return Some(CodeBlockHit {
+                    language: block.language.clone(),
+                    text: text.clone(),
+                    char_offset: block.code_char_offset.unwrap_or(0),
+                });
+            }
+        }
+        None
+    }
+
     pub fn text(&self) -> String {
         let mut out = String::new();
         for line in &self.lines {
@@ -185,6 +260,12 @@ impl PageLayout {
         }
         out
     }
+}
+
+/// Free-function form of [`PageLayout::code_block_at`] returning the language
+/// and whole cleaned code text under a content-box relative page point.
+pub fn code_block_at(page: &PageLayout, x: f32, y: f32) -> Option<CodeBlockHit> {
+    page.code_block_at(x, y)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -537,12 +618,33 @@ struct TextChar {
     font_size: f32,
 }
 
+/// Whole-block metadata carried by every fragment of a code block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodeBlockMeta {
+    language: Option<String>,
+    text: String,
+    char_offset: u64,
+}
+
 #[derive(Debug, Clone)]
 struct FlowBlock {
     id: u64,
     style: BlockStyle,
     starts_block: bool,
     ends_block: bool,
+    code: Option<Arc<CodeBlockMeta>>,
+}
+
+fn flow_block_padding_top(block: &FlowBlock) -> f32 {
+    if block
+        .code
+        .as_ref()
+        .is_some_and(|meta| meta.language.is_some())
+    {
+        block.style.padding_top().max(CODE_BADGE_TOP_RESERVE)
+    } else {
+        block.style.padding_top()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -828,12 +930,14 @@ fn build_flow_lines(
                     *style,
                     style.padding_top(),
                     style.padding_bottom(),
+                    None,
                 );
                 flow.extend(temp);
             }
             SemanticBlock::CodeBlock {
                 text,
                 spans,
+                language,
                 style,
                 char_offset,
                 ..
@@ -868,12 +972,25 @@ fn build_flow_lines(
                     force,
                     anchor_offset,
                 );
+                let code_meta = Arc::new(CodeBlockMeta {
+                    language: language.clone(),
+                    text: text.clone(),
+                    char_offset: *char_offset,
+                });
+                // Language-tagged blocks reserve a strip above the first code
+                // line for the corner badge so it never overlaps glyphs.
+                let padding_top = if language.is_some() {
+                    style.padding_top().max(CODE_BADGE_TOP_RESERVE)
+                } else {
+                    style.padding_top()
+                };
                 attach_block_decor(
                     &mut temp,
                     *char_offset,
                     *style,
-                    style.padding_top(),
+                    padding_top,
                     style.padding_bottom(),
+                    Some(code_meta),
                 );
                 flow.extend(temp);
             }
@@ -1102,6 +1219,7 @@ fn attach_block_decor(
     style: BlockStyle,
     padding_top: f32,
     padding_bottom: f32,
+    code: Option<Arc<CodeBlockMeta>>,
 ) {
     if lines.is_empty() {
         return;
@@ -1113,6 +1231,7 @@ fn attach_block_decor(
             style,
             starts_block: index == 0,
             ends_block: index == last_index,
+            code: code.clone(),
         });
     }
     lines[0].space_before += padding_top;
@@ -1724,7 +1843,7 @@ fn finish_page(
         let continues_from_previous = !block.starts_block;
         let continues_to_next_page = !ends_on_this_page;
         let padding_top = if rounded_top {
-            block.style.padding_top()
+            flow_block_padding_top(&block)
         } else {
             0.0
         };
@@ -1754,6 +1873,12 @@ fn finish_page(
                 style: block.style,
                 rounded_top,
                 rounded_bottom,
+                language: block
+                    .code
+                    .as_ref()
+                    .and_then(|meta| meta.language.clone()),
+                code_text: block.code.as_ref().map(|meta| meta.text.clone()),
+                code_char_offset: block.code.as_ref().map(|meta| meta.char_offset),
             });
         }
         index = end_index + 1;
@@ -2029,7 +2154,20 @@ fn place_flow_line(
     y: f32,
     gap: f32,
 ) -> f32 {
-    let line_y = y + if placed.is_empty() { 0.0 } else { gap };
+    // Keep a block's top padding (including the code badge strip) even when
+    // the block starts at the top of a fresh page; ordinary spacing at a page
+    // top is still dropped.
+    let top_inset = if placed.is_empty() {
+        flow_line
+            .block
+            .as_ref()
+            .filter(|block| block.starts_block)
+            .map(flow_block_padding_top)
+            .unwrap_or(0.0)
+    } else {
+        gap
+    };
+    let line_y = y + top_inset;
     let space_after = flow_line.space_after;
     placed.push(PlacedLine {
         line: LayoutLine {
@@ -2522,6 +2660,100 @@ mod tests {
         let page = paginate_chapter(0, &[right], &config, &measurer, None).remove(0);
         let line = &page.lines[0];
         assert!((line.x + line.width - config.content_width()).abs() < 0.01);
+    }
+
+    #[test]
+    fn code_block_language_reserves_badge_strip_and_query_returns_whole_block() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(300.0, 600.0, 18.0);
+        let text = "fn main() {\n    println!(\"hi\");\n}";
+        let pages = paginate_chapter(0, &[sample_code_block(text, 12)], &config, &measurer, None);
+        let page = &pages[0];
+        let code_box = page
+            .block_boxes
+            .iter()
+            .find(|block| block.code_text.is_some())
+            .expect("code block box");
+        assert_eq!(code_box.language.as_deref(), Some("rust"));
+        assert_eq!(code_box.code_text.as_deref(), Some(text));
+        assert_eq!(code_box.code_char_offset, Some(12));
+        assert!(code_box.rounded_top);
+        // The language badge strip must sit above the first rendered code line.
+        let first_line = &page.lines[0];
+        assert!(
+            first_line.y >= code_box.y + CODE_BADGE_TOP_RESERVE - 0.01,
+            "first line y {} must clear badge strip at {}",
+            first_line.y,
+            code_box.y + CODE_BADGE_TOP_RESERVE
+        );
+        assert!(code_box.height >= CODE_BADGE_TOP_RESERVE);
+
+        // Free-function and method query APIs return the exact whole block.
+        let hit = code_block_at(
+            page,
+            code_box.x + code_box.width * 0.5,
+            code_box.y + code_box.height * 0.5,
+        )
+        .expect("code block hit");
+        assert_eq!(hit, CodeBlockHit {
+            language: Some("rust".to_string()),
+            text: text.to_string(),
+            char_offset: 12,
+        });
+        assert_eq!(page.code_block_at(5.0, code_box.y + 5.0), Some(hit));
+        assert!(code_block_at(page, -1.0, code_box.y + 5.0).is_none());
+        assert!(code_block_at(page, f32::NAN, 0.0).is_none());
+
+        // Split code blocks return their full cleaned text from every visible
+        // fragment, while only the first fragment reserves the badge strip.
+        let long_code = (0..12)
+            .map(|index| format!("let value_{index} = compute({index});"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tiny = LayoutConfig::new(300.0, 140.0, 18.0);
+        let split_pages = paginate_chapter(
+            0,
+            &[sample_code_block(&long_code, 99)],
+            &tiny,
+            &measurer,
+            None,
+        );
+        assert!(split_pages.len() >= 2, "code block must split across pages");
+        for (index, page) in split_pages.iter().enumerate() {
+            let box_ = page
+                .block_boxes
+                .iter()
+                .find(|block| block.code_text.is_some())
+                .expect("split code box");
+            assert_eq!(box_.code_text.as_deref(), Some(long_code.as_str()));
+            assert_eq!(box_.rounded_top, index == 0);
+            let hit = code_block_at(page, 4.0, box_.y + 4.0).expect("split code hit");
+            assert_eq!(hit.language.as_deref(), Some("rust"));
+            assert_eq!(hit.text, long_code);
+            assert_eq!(hit.char_offset, 99);
+        }
+    }
+
+    #[test]
+    fn code_block_without_language_has_no_badge_strip() {
+        let measurer = TextMeasurer::shared();
+        let config = LayoutConfig::new(300.0, 600.0, 18.0);
+        let mut block = sample_code_block("plain();", 3);
+        if let SemanticBlock::CodeBlock { language, .. } = &mut block {
+            *language = None;
+        }
+        let pages = paginate_chapter(0, &[block], &config, &measurer, None);
+        let box_ = pages[0]
+            .block_boxes
+            .iter()
+            .find(|block| block.code_text.is_some())
+            .unwrap();
+        assert!(box_.language.is_none());
+        assert_eq!(box_.code_text.as_deref(), Some("plain();"));
+        assert!(pages[0].lines[0].y < CODE_BADGE_TOP_RESERVE);
+        let hit = code_block_at(&pages[0], 4.0, box_.y + 4.0).unwrap();
+        assert!(hit.language.is_none());
+        assert_eq!(hit.text, "plain();");
     }
 
     #[test]
