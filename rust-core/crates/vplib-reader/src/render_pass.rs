@@ -1357,6 +1357,12 @@ pub fn build_page_plan(
                     theme.background
                 };
                 let mut spans: Vec<TextSpanPlan> = Vec::new();
+                // Body runs are split by glyph font size: hosts paint one
+                // `TextLinePlan` with a single font size, so mixing sizes in
+                // one plan would render smaller runs (footnotes, captions) at
+                // the largest size and push the line past the page edge.
+                let mut run_font_size = 0.0f32;
+                let mut run_start_x = line_base_x;
                 let mut script_lines: Vec<TextLinePlan> = Vec::new();
                 let mut script_spans: Vec<TextSpanPlan> = Vec::new();
                 let mut script_x = 0.0f32;
@@ -1409,6 +1415,25 @@ pub fn build_page_plan(
                             line.height,
                         ));
                     }
+                    let glyph_size = glyph.font_size.max(1.0);
+                    if spans.is_empty() {
+                        run_font_size = glyph_size;
+                        run_start_x = line_base_x + glyph.x;
+                    } else if (run_font_size - glyph_size).abs() > 0.01 {
+                        let offset_x = (run_start_x - line_base_x).max(0.0);
+                        text_lines.push(TextLinePlan {
+                            spans: std::mem::take(&mut spans),
+                            x: run_start_x,
+                            y: line_base_y,
+                            font_size: run_font_size,
+                            line_height: line.height.max(run_font_size * 1.05),
+                            role: TextRole::Body,
+                            align: TextAlign::Left,
+                            max_width: Some((content_w - line.x - offset_x).max(1.0)),
+                        });
+                        run_font_size = glyph_size;
+                        run_start_x = line_base_x + glyph.x;
+                    }
                     push_plan_span(&mut spans, glyph.ch, bold, italic, code, color);
                 }
                 if !script_spans.is_empty() {
@@ -1421,15 +1446,16 @@ pub fn build_page_plan(
                     ));
                 }
                 if !spans.is_empty() {
+                    let offset_x = (run_start_x - line_base_x).max(0.0);
                     text_lines.push(TextLinePlan {
                         spans,
-                        x: line_base_x,
+                        x: run_start_x,
                         y: line_base_y,
-                        font_size: line.font_size.max(1.0),
-                        line_height: line.height.max(line.font_size.max(1.0) * 1.05),
+                        font_size: run_font_size.max(1.0),
+                        line_height: line.height.max(run_font_size.max(1.0) * 1.05),
                         role: TextRole::Body,
                         align: TextAlign::Left,
-                        max_width: Some((content_w - line.x).max(1.0)),
+                        max_width: Some((content_w - line.x - offset_x).max(1.0)),
                     });
                 }
                 text_lines.extend(script_lines);
@@ -3975,5 +4001,126 @@ mod tests {
             .iter()
             .filter(|line| line.role == TextRole::Body)
             .all(|line| !line.text().starts_with('1') && !line.text().starts_with('2')));
+    }
+
+    #[test]
+    fn smaller_font_paragraphs_keep_their_glyph_size_in_render_plan() {
+        use crate::layout::{paginate_chapter, LayoutConfig, TextMeasurer};
+        use crate::sanitizer::{SemanticBlock, TextSpan};
+
+        // Footnote-style paragraph at 80% font size, inside a dual-page leaf.
+        let text = "[1] 伯克希尔的电力子公司中美能源控股公司最近宣布，公司计划在艾奥瓦州新建两家发电厂。";
+        let footnote_style = TextStyle {
+            font_size_percent: 80,
+            ..TextStyle::default()
+        };
+        let block = SemanticBlock::Paragraph {
+            spans: vec![TextSpan {
+                text: text.to_string(),
+                style: footnote_style,
+                char_offset: 0,
+            }],
+            char_offset: 0,
+            char_len: text.chars().count() as u64,
+        };
+        let config = LayoutConfig::new(680.0, 910.0, 18.0)
+            .with_insets(59.0, 37.0, 59.0, 61.0)
+            .with_dual_page(true);
+        let pages = paginate_chapter(0, &[block], &config, &TextMeasurer::shared(), None);
+        assert!(!pages.is_empty());
+        let page = &pages[0];
+        let expected_size = 18.0 * 0.8;
+        for line in &page.lines {
+            assert!(
+                (line.font_size - expected_size).abs() < 0.05,
+                "small-font line must report its glyph size, got {}",
+                line.font_size
+            );
+            assert!(
+                line.x + line.width <= config.content_width() + 0.5,
+                "line must stay inside the content width"
+            );
+        }
+        let plan = build_page_plan(
+            &PageContent::new(page.clone()),
+            &ReaderTheme::parchment(),
+            [680.0, 910.0],
+        );
+        let body: Vec<&TextLinePlan> = plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::Body)
+            .collect();
+        assert!(!body.is_empty());
+        for line in body {
+            assert!(
+                (line.font_size - expected_size).abs() < 0.05,
+                "render plan must paint small-font text at its measured size, got {}",
+                line.font_size
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_font_size_line_splits_into_separate_text_plans() {
+        let base = TextStyle::default();
+        let small = TextStyle {
+            font_size_percent: 80,
+            ..TextStyle::default()
+        };
+        let glyph = |ch: char, offset: u64, x: f32, style: TextStyle, font_size: f32| LayoutGlyph {
+            ch,
+            char_offset: offset,
+            is_marker: false,
+            x,
+            width: font_size,
+            style,
+            font_size,
+        };
+        let layout = PageLayout {
+            chapter_index: 0,
+            page_index: 0,
+            char_offset_start: 0,
+            char_offset_end: 4,
+            width: 300.0,
+            height: 400.0,
+            content_origin: [20.0, 20.0],
+            lines: vec![LayoutLine {
+                kind: LayoutLineKind::Text,
+                glyphs: vec![
+                    glyph('大', 0, 0.0, base, 18.0),
+                    glyph('字', 1, 18.0, base, 18.0),
+                    glyph('小', 2, 36.0, small, 14.4),
+                    glyph('字', 3, 50.4, small, 14.4),
+                ],
+                x: 0.0,
+                y: 0.0,
+                width: 64.8,
+                height: 25.2,
+                font_size: 18.0,
+                char_offset_start: 0,
+                char_offset_end: 4,
+                code_line_number: None,
+                code_overflow: false,
+            }],
+            block_boxes: Vec::new(),
+        };
+        let plan = build_page_plan(
+            &PageContent::new(layout),
+            &ReaderTheme::parchment(),
+            [340.0, 440.0],
+        );
+        let body: Vec<&TextLinePlan> = plan
+            .text_lines
+            .iter()
+            .filter(|line| line.role == TextRole::Body)
+            .collect();
+        assert_eq!(body.len(), 2);
+        assert_eq!(body[0].text(), "大字");
+        assert!((body[0].font_size - 18.0).abs() < 0.01);
+        assert!((body[0].x - 20.0).abs() < 0.01);
+        assert_eq!(body[1].text(), "小字");
+        assert!((body[1].font_size - 14.4).abs() < 0.01);
+        assert!((body[1].x - 56.0).abs() < 0.01);
     }
 }

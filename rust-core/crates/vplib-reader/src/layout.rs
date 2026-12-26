@@ -1864,7 +1864,11 @@ fn wrap_text_run(
         let mut x = 0.0f32;
         let mut prev: Option<char> = None;
         let mut prev_style: Option<TextStyle> = None;
-        let mut max_size = font_size;
+        // Track the largest glyph size actually placed on this line, not the
+        // block base size: hosts paint the whole line with `line.font_size`,
+        // so smaller-font runs (e.g. footnotes) must not inherit the base size
+        // or the rendered line grows wider than the wrapped width.
+        let mut max_size = 0.0f32;
         for item in chars.iter().take(glyph_end).skip(line_start) {
             let (glyph_width, spacing) =
                 glyph_metrics(prev, item.ch, item.width, item.font_size, code_mode);
@@ -1905,7 +1909,7 @@ fn wrap_text_run(
             x: indent,
             width: x,
             height: line_height,
-            font_size: max_size,
+            font_size: max_size.max(1.0),
             space_before: 0.0,
             space_after: 0.0,
             force_page_break: first_line && pending_force,
