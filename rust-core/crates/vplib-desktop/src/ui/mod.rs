@@ -490,6 +490,8 @@ pub struct WorkspaceController {
     pub catalog: LibraryCatalog,
     pub highlighted_book_id: Option<i64>,
     pub highlighted_category_id: Option<i32>,
+    /// Zoom/pan of the L2 frontal shelf bay (wheel zoom + drag pan).
+    pub l2_view: l2_shelf::L2ShelfView,
     viewport_width: f32,
     viewport_height: f32,
 }
@@ -517,6 +519,7 @@ impl WorkspaceController {
             catalog,
             highlighted_book_id: None,
             highlighted_category_id: None,
+            l2_view: l2_shelf::L2ShelfView::default(),
             viewport_width,
             viewport_height,
         };
@@ -943,6 +946,11 @@ impl WorkspaceController {
     pub fn advance(&mut self, dt_seconds: f32) {
         self.scene.update(dt_seconds);
         self.deck.update(dt_seconds);
+        match self.scene.state() {
+            SceneState::ShelfViewL2 => self.l2_view.sync_shelf(self.deck.current_shelf_id()),
+            SceneState::OverviewL1 => self.l2_view.reset(),
+            _ => {}
+        }
     }
 
     /// Dispatches a UI-emitted workspace action through the same navigation

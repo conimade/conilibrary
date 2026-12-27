@@ -41,7 +41,10 @@ use importer::{
     pick_ebook_files_with_rfd, pick_ebook_folder_with_rfd, ImportConfig, ImportEvent,
     ImportService,
 };
-use input_mapper::{map_winit_key, InputEffect, InputMapper, MappedKey};
+use input_mapper::{
+    map_winit_key, InputEffect, InputMapper, MappedKey, L2_SCROLL_LINE_THRESHOLD,
+    L2_SCROLL_PIXEL_THRESHOLD, MAX_SCROLL_STEP, PIXEL_WHEEL_ZOOM_SENSITIVITY, WHEEL_ZOOM_PER_LINE,
+};
 use sync::{
     apply_reading_position, SyncCommand, SyncConfig, SyncEvent, SyncReport, SyncService, SyncWake,
 };
@@ -71,6 +74,8 @@ struct DesktopApp {
     cursor_logical: Option<[f32; 2]>,
     reader_dragging: bool,
     reader_wheel_accum: f32,
+    l2_dragging: bool,
+    l2_drag_last: Option<[f32; 2]>,
     input: InputMapper,
     import_service: ImportService,
     sync_service: Option<SyncService>,
@@ -139,6 +144,8 @@ impl DesktopApp {
             cursor_logical: None,
             reader_dragging: false,
             reader_wheel_accum: 0.0,
+            l2_dragging: false,
+            l2_drag_last: None,
             input,
             import_service,
             sync_service,
@@ -722,28 +729,69 @@ impl DesktopApp {
         let scale = window.scale_factor().max(f64::EPSILON) as f64;
         let logical = [(x / scale) as f32, (y / scale) as f32];
         self.cursor_logical = Some(logical);
-        // L2 spine picking works in shelf-bay frame pixels; convert the
-        // window position through the same fit transform used by the painter.
-        let (input_x, input_y) = if self.controller.scene.state() == SceneState::ShelfViewL2 {
-            ui::l2_shelf::viewport_to_frame(
+        let l2 = self.controller.scene.state() == SceneState::ShelfViewL2;
+        if !l2 {
+            self.l2_dragging = false;
+            self.l2_drag_last = None;
+        } else if self.l2_dragging {
+            if let Some(last) = self.l2_drag_last {
+                let dx = logical[0] - last[0];
+                let dy = logical[1] - last[1];
+                self.controller.l2_view.pan_by(dx, dy);
+            }
+            self.l2_drag_last = Some(logical);
+        }
+        if l2 {
+            // L2 spine picking works in shelf-bay frame pixels; convert the
+            // window position through the same zoom/pan transform as the painter.
+            let (input_x, input_y) = ui::l2_shelf::viewport_to_frame_with_view(
                 logical[0],
                 logical[1],
                 self.logical_viewport[0],
                 self.logical_viewport[1],
-            )
+                &self.controller.l2_view,
+            );
+            self.input.on_cursor_moved(
+                input_x,
+                input_y,
+                &self.controller.scene,
+                &self.controller.deck,
+            );
         } else {
-            (x as f32, y as f32)
-        };
-        self.input.on_cursor_moved(
-            input_x,
-            input_y,
-            &self.controller.scene,
-            &self.controller.deck,
-        );
+            self.input.on_cursor_moved(
+                x as f32,
+                y as f32,
+                &self.controller.scene,
+                &self.controller.deck,
+            );
+        }
         if self.controller.scene.state() == SceneState::ReadingL3 && self.reader_dragging {
             self.reader.pointer_move(logical[0], logical[1]);
         }
         window.request_redraw();
+    }
+
+    /// Recomputes the L2 hovered spine after the shelf zoom/pan changed.
+    fn refresh_l2_pointer(&mut self) {
+        if self.controller.scene.state() != SceneState::ShelfViewL2 {
+            return;
+        }
+        let Some([lx, ly]) = self.cursor_logical else {
+            return;
+        };
+        let (fx, fy) = ui::l2_shelf::viewport_to_frame_with_view(
+            lx,
+            ly,
+            self.logical_viewport[0],
+            self.logical_viewport[1],
+            &self.controller.l2_view,
+        );
+        self.input.on_cursor_moved(
+            fx,
+            fy,
+            &self.controller.scene,
+            &self.controller.deck,
+        );
     }
 
     fn on_key_event(&mut self, event: winit::event::KeyEvent, window: &Arc<Window>) {
@@ -911,6 +959,8 @@ impl ApplicationHandler<()> for DesktopApp {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.input.on_cursor_left();
+                self.l2_dragging = false;
+                self.l2_drag_last = None;
                 if self.reader_dragging {
                     self.reader_dragging = false;
                     if let Some([x, y]) = self.cursor_logical {
@@ -923,12 +973,17 @@ impl ApplicationHandler<()> for DesktopApp {
                 if self.controller.scene.state() == SceneState::ReadingL3 {
                     // Scrolling over the floating HUD (TOC panel, toolbar,
                     // selection toolbar, note editor) must only scroll the
-                    // egui widget and never turn pages; page/chapter jumps
-                    // are reserved for explicit clicks.
+                    // egui widget and never zoom the page. Elsewhere the wheel
+                    // scales the page sheet around the cursor like Android
+                    // pinch zoom; the text layout is unchanged.
                     if self.reader.wheel_turns_pages_at(
                         self.cursor_logical.map(|[x, _]| x).unwrap_or(-1.0),
                         self.cursor_logical.map(|[_, y]| y).unwrap_or(-1.0),
                     ) {
+                        let cursor = self.cursor_logical.unwrap_or([
+                            self.logical_viewport[0] * 0.5,
+                            self.logical_viewport[1] * 0.5,
+                        ]);
                         let shift = self.modifiers.state().shift_key();
                         match delta {
                             MouseScrollDelta::LineDelta(x, y) => {
@@ -937,7 +992,7 @@ impl ApplicationHandler<()> for DesktopApp {
                                     return;
                                 }
                                 if y.abs() > 0.05 {
-                                    self.reader.handle_wheel_delta(y);
+                                    self.reader.handle_wheel_zoom_lines(y, cursor[0], cursor[1]);
                                 }
                             }
                             MouseScrollDelta::PixelDelta(position) => {
@@ -951,13 +1006,59 @@ impl ApplicationHandler<()> for DesktopApp {
                                 if self.reader_wheel_accum.abs() >= 24.0 {
                                     let delta = self.reader_wheel_accum;
                                     self.reader_wheel_accum = 0.0;
-                                    self.reader.handle_wheel_delta(delta);
+                                    self.reader.handle_wheel_zoom_pixels(
+                                        delta, cursor[0], cursor[1],
+                                    );
                                 }
                             }
                         }
                     }
                     window.request_redraw();
                     return;
+                }
+                if self.controller.scene.state() == SceneState::ShelfViewL2 {
+                    let (delta_x, delta_y, is_lines) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x, y, true),
+                        MouseScrollDelta::PixelDelta(position) => {
+                            (position.x as f32, position.y as f32, false)
+                        }
+                    };
+                    let horizontal = delta_x.is_finite()
+                        && delta_y.is_finite()
+                        && if is_lines {
+                            delta_x.abs() >= L2_SCROLL_LINE_THRESHOLD
+                                && delta_x.abs() >= delta_y.abs()
+                        } else {
+                            delta_x.abs() >= L2_SCROLL_PIXEL_THRESHOLD
+                                && delta_x.abs() > delta_y.abs()
+                        };
+                    if !horizontal {
+                        // Vertical wheel zooms the shelf around the pointer.
+                        if delta_y.is_finite() {
+                            let factor = if is_lines {
+                                WHEEL_ZOOM_PER_LINE
+                                    .powf(delta_y.clamp(-MAX_SCROLL_STEP, MAX_SCROLL_STEP))
+                            } else {
+                                (delta_y.clamp(-360.0, 360.0) * PIXEL_WHEEL_ZOOM_SENSITIVITY).exp()
+                            };
+                            if factor.is_finite() && (factor - 1.0).abs() > 1.0e-6 {
+                                let cursor = self.cursor_logical.unwrap_or([
+                                    self.logical_viewport[0] * 0.5,
+                                    self.logical_viewport[1] * 0.5,
+                                ]);
+                                self.controller.l2_view.zoom_at(
+                                    cursor[0],
+                                    cursor[1],
+                                    self.logical_viewport[0],
+                                    self.logical_viewport[1],
+                                    factor,
+                                );
+                                self.refresh_l2_pointer();
+                            }
+                        }
+                        window.request_redraw();
+                        return;
+                    }
                 }
                 let effect = self.input.on_mouse_wheel(
                     delta,
@@ -1003,6 +1104,38 @@ impl ApplicationHandler<()> for DesktopApp {
                                     self.reader.pointer_up(x, y);
                                 }
                             }
+                        }
+                    }
+                    window.request_redraw();
+                    return;
+                }
+                if self.controller.scene.state() == SceneState::ShelfViewL2
+                    && button == MouseButton::Left
+                {
+                    match state {
+                        ElementState::Pressed => {
+                            let effect = self.input.on_mouse_button(
+                                state,
+                                button,
+                                &self.controller.topology,
+                                &mut self.controller.scene,
+                                &mut self.controller.camera,
+                                &mut self.controller.deck,
+                                &mut self.overlay_state,
+                            );
+                            if effect != InputEffect::None {
+                                // Press on a book spine pulls the book out.
+                                self.apply_input_effect(effect, &window);
+                            } else {
+                                // Press on the wooden frame or an empty area starts
+                                // dragging the whole shelf (free pan, no limits).
+                                self.l2_dragging = true;
+                                self.l2_drag_last = self.cursor_logical;
+                            }
+                        }
+                        ElementState::Released => {
+                            self.l2_dragging = false;
+                            self.l2_drag_last = None;
                         }
                     }
                     window.request_redraw();

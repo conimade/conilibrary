@@ -351,29 +351,21 @@ private fun DrawScope.drawFillerSpines(fillers: List<FillerSpine>) {
     )
 }
 
+private fun isCjkChar(ch: Char): Boolean =
+    ch in '\u4E00'..'\u9FFF' ||
+        ch in '\u3400'..'\u4DBF' ||
+        ch in '\u3040'..'\u30FF' ||
+        ch in '\uAC00'..'\uD7AF' ||
+        ch in '\uF900'..'\uFAFF'
+
 /**
- * True when [title] is an English/Latin-only title: it contains at least one
- * Latin letter and no CJK ideographs, kana or Hangul. Such titles are rotated
- * 90 degrees clockwise on the spine so they read top-to-bottom like real
- * English-language book spines, while Chinese titles keep stacked glyphs.
+ * True when [title] contains any non-CJK letter, i.e. an English title or a
+ * mixed Chinese-English title. Such titles are rotated 90 degrees clockwise
+ * on the spine so they read top-to-bottom like real book spines, while
+ * Chinese-only and symbol/digit-only titles keep stacked upright glyphs.
  */
-internal fun isEnglishSpineTitle(title: String): Boolean {
-    var hasLatinLetter = false
-    for (ch in title) {
-        if (ch in 'A'..'Z' || ch in 'a'..'z') {
-            hasLatinLetter = true
-            continue
-        }
-        if (ch in '\u4E00'..'\u9FFF' ||
-            ch in '\u3400'..'\u4DBF' ||
-            ch in '\u3040'..'\u30FF' ||
-            ch in '\uAC00'..'\uD7AF'
-        ) {
-            return false
-        }
-    }
-    return hasLatinLetter
-}
+internal fun isRotatedSpineTitle(title: String): Boolean =
+    title.any { ch -> ch.isLetter() && !isCjkChar(ch) }
 
 /** Per-book spine color: category hue with deterministic saturation/lightness variation. */
 private fun spineColor(categoryColor: Color, seed: Int): Color {
@@ -927,9 +919,9 @@ private fun ShelfSpine(
         book.hasSpineRibbon -> Color(0xFFD64C3E)
         else -> null
     }
-    val englishTitle = isEnglishSpineTitle(book.title)
+    val rotatedTitle = isRotatedSpineTitle(book.title)
     val titleChars = book.title.take(12)
-    val englishTitleText = book.title.trim().take(24)
+    val rotatedTitleText = book.title.trim().take(24)
     val progressChars = "$progressPct%"
     val density = LocalDensity.current
 
@@ -1000,9 +992,10 @@ private fun ShelfSpine(
                     .padding(top = 6.dp, bottom = 5.dp, start = 1.dp, end = 1.5.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (englishTitle) {
-                    // English titles read top-to-bottom along the spine: rotate
-                    // the single line 90 degrees clockwise inside the title slot.
+                if (rotatedTitle) {
+                    // English and mixed Chinese-English titles read top-to-bottom
+                    // along the spine: rotate the single line 90 degrees clockwise
+                    // inside the title slot.
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1012,7 +1005,7 @@ private fun ShelfSpine(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = englishTitleText,
+                            text = rotatedTitleText,
                             color = Color(0xFFF6EBDC),
                             fontSize = 8.sp,
                             lineHeight = 9.sp,
@@ -1039,7 +1032,7 @@ private fun ShelfSpine(
                         }
                     }
                 }
-                if (!englishTitle) {
+                if (!rotatedTitle) {
                     Spacer(Modifier.weight(1f))
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {

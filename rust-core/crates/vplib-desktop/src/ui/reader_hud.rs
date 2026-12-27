@@ -20,6 +20,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Pos2, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,17 @@ pub const NOTE_STYLE_NOTE: &str = "NOTE";
 pub const DEFAULT_READER_FONT_SIZE: f32 = 18.0;
 const MIN_READER_FONT_SIZE: f32 = 10.0;
 const MAX_READER_FONT_SIZE: f32 = 48.0;
+
+/// Reader page-canvas zoom limits (1.0 = normal paginated page; mirrors
+/// Android `ReaderContentScreen`). The text layout never changes while
+/// zooming; the whole page is only scaled and panned like a sheet of paper.
+pub const MIN_READER_ZOOM: f32 = 1.0;
+pub const MAX_READER_ZOOM: f32 = 4.0;
+const READER_ZOOM_EPSILON: f32 = 0.01;
+/// Maximum delay between two clicks that form a double-click.
+const READER_DOUBLE_CLICK_INTERVAL_MS: u64 = 350;
+/// Maximum pointer travel between the two clicks of a double-click.
+const READER_DOUBLE_CLICK_DISTANCE: f32 = 12.0;
 
 /// Persisted desktop reader settings file name (atomic JSON store).
 pub const READER_SETTINGS_FILE: &str = "reader_settings.json";
@@ -188,6 +200,14 @@ struct CodePanDrag {
     side: SpreadSide,
     start_pointer_x: f32,
     start_pan_x: f32,
+}
+
+/// Active left-button drag that pans the zoomed reader page canvas.
+#[derive(Debug, Clone, Copy)]
+struct PagePanDrag {
+    start_x: f32,
+    start_y: f32,
+    start_pan: Vec2,
 }
 
 struct ReaderSession {
@@ -425,6 +445,13 @@ pub struct ReaderHud {
     menu_visible: bool,
     /// True while the TOC panel is showing the reading-settings page.
     settings_visible: bool,
+    /// Page-canvas zoom (1.0 = normal page) and pan offset in logical
+    /// viewport pixels: screen = content * zoom + pan.
+    zoom: f32,
+    pan: Vec2,
+    pan_drag: Option<PagePanDrag>,
+    /// Last click while zoomed, used to detect a quick double-click reset.
+    last_zoom_click: Option<(f32, f32, Instant)>,
 }
 
 impl Default for ReaderHud {
@@ -451,6 +478,10 @@ impl ReaderHud {
             press_moved: false,
             menu_visible: false,
             settings_visible: false,
+            zoom: MIN_READER_ZOOM,
+            pan: Vec2::ZERO,
+            pan_drag: None,
+            last_zoom_click: None,
         }
     }
 
@@ -611,6 +642,7 @@ impl ReaderHud {
             return;
         }
         self.viewport = [width, height];
+        self.reset_zoom_view();
         if let Some(session) = self.session.as_mut() {
             session.code_pan_x = 0.0;
             session.code_pan_drag = None;
@@ -658,6 +690,7 @@ impl ReaderHud {
         self.press_moved = false;
         self.menu_visible = false;
         self.settings_visible = false;
+        self.reset_zoom_view();
         match self.open_book_inner(book_id, books_dir, database) {
             Ok(mut session) => {
                 session.layout.set_code_layout(
@@ -806,6 +839,109 @@ impl ReaderHud {
         self.press_moved = false;
         self.menu_visible = false;
         self.settings_visible = false;
+        self.reset_zoom_view();
+    }
+
+    /// Current page-canvas zoom factor (1.0 = normal view).
+    pub fn reader_zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Current page-canvas pan offset in logical viewport pixels.
+    pub fn reader_pan(&self) -> [f32; 2] {
+        [self.pan.x, self.pan.y]
+    }
+
+    /// True while the page canvas is zoomed in past the normal view.
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom > MIN_READER_ZOOM + READER_ZOOM_EPSILON
+    }
+
+    /// Restores the normal (zoom 1.0, no pan) reading view.
+    pub fn reset_zoom_view(&mut self) {
+        self.zoom = MIN_READER_ZOOM;
+        self.pan = Vec2::ZERO;
+        self.pan_drag = None;
+        self.last_zoom_click = None;
+    }
+
+    /// Clamps pan so the zoomed page always covers the viewport (the Google/
+    /// Android reader contract: pan range is `viewport * (zoom - 1)`).
+    fn clamp_pan(&mut self) {
+        if self.zoom <= MIN_READER_ZOOM + READER_ZOOM_EPSILON {
+            self.zoom = MIN_READER_ZOOM;
+            self.pan = Vec2::ZERO;
+            return;
+        }
+        let max_x = (self.viewport[0].max(0.0) * (self.zoom - 1.0)).max(0.0);
+        let max_y = (self.viewport[1].max(0.0) * (self.zoom - 1.0)).max(0.0);
+        self.pan.x = self.pan.x.clamp(-max_x, 0.0);
+        self.pan.y = self.pan.y.clamp(-max_y, 0.0);
+    }
+
+    /// Maps a logical viewport point to page-canvas (content) coordinates.
+    fn screen_to_content(&self, x: f32, y: f32) -> [f32; 2] {
+        let zoom = self.zoom.max(MIN_READER_ZOOM);
+        [(x - self.pan.x) / zoom, (y - self.pan.y) / zoom]
+    }
+
+    /// Scales the page canvas by `factor` around the viewport point `(x, y)`
+    /// so the text under the cursor stays fixed, like pushing a sheet of paper
+    /// closer or farther. The layout itself is never re-paginated.
+    pub fn zoom_view_at(&mut self, x: f32, y: f32, factor: f32) -> bool {
+        if !factor.is_finite()
+            || factor <= 0.0
+            || !x.is_finite()
+            || !y.is_finite()
+        {
+            return false;
+        }
+        let new_zoom = (self.zoom * factor).clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
+        if (new_zoom - self.zoom).abs() <= 1.0e-4 {
+            return false;
+        }
+        let zoom = self.zoom.max(MIN_READER_ZOOM);
+        let content_x = (x - self.pan.x) / zoom;
+        let content_y = (y - self.pan.y) / zoom;
+        self.zoom = new_zoom;
+        self.pan = Vec2::new(x - content_x * new_zoom, y - content_y * new_zoom);
+        self.clamp_pan();
+        true
+    }
+
+    /// Mouse-wheel zoom with line deltas (positive scroll zooms in).
+    pub fn handle_wheel_zoom_lines(&mut self, delta_y: f32, x: f32, y: f32) -> bool {
+        if !delta_y.is_finite() || delta_y == 0.0 || self.is_editing_note() || self.menu_visible {
+            return false;
+        }
+        let factor =
+            crate::input_mapper::WHEEL_ZOOM_PER_LINE.powf(delta_y.clamp(-10.0, 10.0));
+        self.zoom_view_at(x, y, factor)
+    }
+
+    /// Mouse-wheel zoom with pixel deltas (precision touchpads).
+    pub fn handle_wheel_zoom_pixels(&mut self, delta_y: f32, x: f32, y: f32) -> bool {
+        if !delta_y.is_finite() || delta_y == 0.0 || self.is_editing_note() || self.menu_visible {
+            return false;
+        }
+        let factor = (delta_y.clamp(-360.0, 360.0)
+            * crate::input_mapper::PIXEL_WHEEL_ZOOM_SENSITIVITY)
+            .exp();
+        self.zoom_view_at(x, y, factor)
+    }
+
+    fn handle_zoomed_click(&mut self, x: f32, y: f32) {
+        let now = Instant::now();
+        let is_double_click = self.last_zoom_click.is_some_and(|(px, py, at)| {
+            now.duration_since(at) <= Duration::from_millis(READER_DOUBLE_CLICK_INTERVAL_MS)
+                && (x - px).abs() <= READER_DOUBLE_CLICK_DISTANCE
+                && (y - py).abs() <= READER_DOUBLE_CLICK_DISTANCE
+        });
+        if is_double_click {
+            self.reset_zoom_view();
+        } else {
+            self.last_zoom_click = Some((x, y, now));
+        }
     }
 
     /// Summary of the current reading position for persistence on L3 exit.
@@ -910,6 +1046,10 @@ impl ReaderHud {
         session.selection = None;
         session.code_pan_x = 0.0;
         session.code_pan_drag = None;
+        self.zoom = MIN_READER_ZOOM;
+        self.pan = Vec2::ZERO;
+        self.pan_drag = None;
+        self.last_zoom_click = None;
         true
     }
 
@@ -998,6 +1138,10 @@ impl ReaderHud {
             session.code_pan_x = 0.0;
             session.code_pan_drag = None;
             session.notice = None;
+            self.zoom = MIN_READER_ZOOM;
+            self.pan = Vec2::ZERO;
+            self.pan_drag = None;
+            self.last_zoom_click = None;
         }
         moved
     }
@@ -1050,6 +1194,10 @@ impl ReaderHud {
             session.code_pan_x = 0.0;
             session.code_pan_drag = None;
             session.notice = None;
+            self.zoom = MIN_READER_ZOOM;
+            self.pan = Vec2::ZERO;
+            self.pan_drag = None;
+            self.last_zoom_click = None;
         }
         moved
     }
@@ -1078,6 +1226,10 @@ impl ReaderHud {
             session.selection = None;
             session.code_pan_x = 0.0;
             session.code_pan_drag = None;
+            self.zoom = MIN_READER_ZOOM;
+            self.pan = Vec2::ZERO;
+            self.pan_drag = None;
+            self.last_zoom_click = None;
             session.notice = Some(format!("字号 {:.0}", clamped));
             // Recompute the whole-book total immediately if background
             // pagination has already finished, otherwise the UI keeps showing
@@ -1173,6 +1325,7 @@ impl ReaderHud {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
+        let [x, y] = self.screen_to_content(x, y);
         let session = self.session.as_ref()?;
         if session.editing_note.is_some() {
             return None;
@@ -1242,6 +1395,22 @@ impl ReaderHud {
             // The menu overlay scrim swallows the press; pointer_up closes it.
             return;
         }
+        if self.is_zoomed() {
+            // Zoomed canvas: a drag pans the page like a sheet of paper;
+            // selection is disabled until the view returns to normal.
+            if let Some(session) = self.session.as_mut() {
+                session.selection = None;
+                session.code_pan_drag = None;
+            }
+            self.pan_drag = Some(PagePanDrag {
+                start_x: x,
+                start_y: y,
+                start_pan: self.pan,
+            });
+            return;
+        }
+        self.pan_drag = None;
+        let [x, y] = self.screen_to_content(x, y);
         let spread = self.spread_viewport();
         let side = if spread.mode.is_dual() {
             match spread.side_at_x(x) {
@@ -1357,6 +1526,13 @@ impl ReaderHud {
                 self.press_moved = true;
             }
         }
+        if let Some(drag) = self.pan_drag {
+            let next = drag.start_pan + Vec2::new(x - drag.start_x, y - drag.start_y);
+            self.pan = next;
+            self.clamp_pan();
+            return;
+        }
+        let [x, y] = self.screen_to_content(x, y);
         if let Some(drag) = self.session.as_ref().and_then(|session| session.code_pan_drag) {
             let max_pan = self
                 .session
@@ -1409,6 +1585,21 @@ impl ReaderHud {
         {
             return;
         }
+        if self.menu_visible {
+            // Tapping the scrim outside the panel closes the menu without
+            // turning pages or starting a selection.
+            self.dismiss_reader_menu();
+            self.pan_drag = None;
+            return;
+        }
+        if self.pan_drag.take().is_some() {
+            if !moved {
+                // While zoomed, a quick double-click restores the normal view
+                // and single clicks never turn pages or open the menu.
+                self.handle_zoomed_click(x, y);
+            }
+            return;
+        }
         if self
             .session
             .as_mut()
@@ -1417,12 +1608,7 @@ impl ReaderHud {
         {
             return;
         }
-        if self.menu_visible {
-            // Tapping the scrim outside the panel closes the menu without
-            // turning pages or starting a selection.
-            self.dismiss_reader_menu();
-            return;
-        }
+        let [x, y] = self.screen_to_content(x, y);
         if let Some(side) = self
             .session
             .as_ref()
@@ -2117,6 +2303,8 @@ impl ReaderHud {
             }
         }
 
+        let page_layer_id =
+            egui::LayerId::new(egui::Order::Background, Id::new("conilibrary_reader_page"));
         egui::Area::new(Id::new("conilibrary_reader_canvas"))
             .fixed_pos(Pos2::ZERO)
             .order(egui::Order::Background)
@@ -2127,21 +2315,6 @@ impl ReaderHud {
                     0.0,
                     Color32::from_rgb(20, 14, 10),
                 );
-                if let Some(plan) = snapshot.plan.as_ref() {
-                    paint_page_plan(&painter, plan, &self.image_textures, visible_chapter);
-                }
-                if let Some(selection) = snapshot.selection.as_ref() {
-                    paint_selection_overlay(&painter, selection);
-                }
-                if snapshot.menu_visible {
-                    // Scrim behind the TOC/settings panel (mirrors Android);
-                    // clicking it closes the menu without turning pages.
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(Pos2::ZERO, viewport_size),
-                        0.0,
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 70),
-                    );
-                }
                 if !snapshot.has_session {
                     let message = snapshot
                         .error
@@ -2156,6 +2329,41 @@ impl ReaderHud {
                     );
                 }
             });
+
+        // Page sheet layer: painted in unzoomed page coordinates and scaled /
+        // translated as a whole so wheel zoom never reflows the text.
+        egui::Area::new(Id::new("conilibrary_reader_page"))
+            .fixed_pos(Pos2::ZERO)
+            .order(egui::Order::Background)
+            .show(ctx, |ui| {
+                let (_, painter) = ui.allocate_painter(viewport_size, egui::Sense::hover());
+                if let Some(plan) = snapshot.plan.as_ref() {
+                    paint_page_plan(&painter, plan, &self.image_textures, visible_chapter);
+                }
+                if let Some(selection) = snapshot.selection.as_ref() {
+                    paint_selection_overlay(&painter, selection);
+                }
+            });
+        ctx.set_transform_layer(
+            page_layer_id,
+            egui::emath::TSTransform::new(self.pan, self.zoom),
+        );
+
+        if snapshot.menu_visible {
+            // Scrim behind the TOC/settings panel (mirrors Android);
+            // clicking it closes the menu without turning pages.
+            egui::Area::new(Id::new("conilibrary_reader_scrim"))
+                .fixed_pos(Pos2::ZERO)
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let (_, painter) = ui.allocate_painter(viewport_size, egui::Sense::hover());
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(Pos2::ZERO, viewport_size),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+                    );
+                });
+        }
 
         // Top reader toolbar and TOC/settings panel. Both stay hidden by
         // default and are revealed only after tapping the central 30% band.
@@ -2455,7 +2663,7 @@ impl ReaderHud {
                             ui.add_space(10.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "点击中部 30% 区域打开菜单，点击页面边缘翻页；Esc 关闭菜单。",
+                                    "滚轮缩放页面（以光标为中心），放大后拖动平移，快速双击恢复正常视图；点击中部 30% 区域打开菜单，点击页面边缘翻页；Esc 关闭菜单。",
                                 )
                                 .size(11.0)
                                 .color(Color32::from_rgb(154, 132, 104)),
@@ -3567,6 +3775,57 @@ mod tests {
         assert!(fixture.hud.wheel_turns_pages_at(400.0, 460.0));
         // Unknown cursor position must not be treated as over UI.
         assert!(fixture.hud.wheel_turns_pages_at(-1.0, -1.0));
+    }
+
+    #[test]
+    fn wheel_zooms_reader_canvas_and_double_click_resets() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        assert_eq!(fixture.hud.reader_zoom(), MIN_READER_ZOOM);
+        assert!(fixture.hud.handle_wheel_zoom_lines(1.0, 680.0, 455.0));
+        let zoomed = fixture.hud.reader_zoom();
+        assert!(zoomed > MIN_READER_ZOOM && zoomed <= MAX_READER_ZOOM);
+        assert!(fixture.hud.is_zoomed());
+        // Zooming in past the upper limit clamps at MAX_READER_ZOOM.
+        assert!(fixture.hud.handle_wheel_zoom_lines(10.0, 680.0, 455.0));
+        assert!(fixture.hud.reader_zoom() <= MAX_READER_ZOOM);
+        // Zooming out to the minimum restores the exact normal view.
+        for _ in 0..12 {
+            if !fixture.hud.is_zoomed() {
+                break;
+            }
+            fixture.hud.handle_wheel_zoom_lines(-10.0, 680.0, 455.0);
+        }
+        assert_eq!(fixture.hud.reader_zoom(), MIN_READER_ZOOM);
+        assert_eq!(fixture.hud.reader_pan(), [0.0, 0.0]);
+        // Zoom back in, then a quick double-click restores the normal view.
+        assert!(fixture.hud.handle_wheel_zoom_lines(1.0, 680.0, 455.0));
+        assert!(fixture.hud.is_zoomed());
+        fixture.hud.pointer_down(680.0, 455.0);
+        fixture.hud.pointer_up(680.0, 455.0);
+        assert!(fixture.hud.is_zoomed(), "single click must not reset zoom");
+        fixture.hud.pointer_down(682.0, 456.0);
+        fixture.hud.pointer_up(682.0, 456.0);
+        assert!(!fixture.hud.is_zoomed());
+        assert_eq!(fixture.hud.reader_zoom(), MIN_READER_ZOOM);
+        assert_eq!(fixture.hud.reader_pan(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn zoomed_page_pans_with_clamped_drag_and_keeps_position() {
+        let mut fixture = setup_reader([1360.0, 910.0]);
+        let before = fixture.hud.session_summary().unwrap();
+        assert!(fixture.hud.handle_wheel_zoom_lines(3.0, 680.0, 455.0));
+        let zoom = fixture.hud.reader_zoom();
+        assert!(zoom > 1.0);
+        fixture.hud.pointer_down(680.0, 455.0);
+        fixture.hud.pointer_move(200.0, 200.0);
+        fixture.hud.pointer_up(200.0, 200.0);
+        let pan = fixture.hud.reader_pan();
+        assert!(pan[0] <= 0.0 && pan[0] >= -1360.0 * (zoom - 1.0) - 0.01);
+        assert!(pan[1] <= 0.0 && pan[1] >= -910.0 * (zoom - 1.0) - 0.01);
+        let after = fixture.hud.session_summary().unwrap();
+        assert_eq!(after.chapter_index, before.chapter_index);
+        assert_eq!(after.char_offset, before.char_offset);
     }
 
     #[test]
