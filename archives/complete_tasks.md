@@ -805,3 +805,16 @@
   - **目标文件**：`rust-core/crates/vplib-renderer/src/lib.rs`、`material_loader.rs`（新建）、`material_cache.rs`、`pbr.rs`、`rust-core/crates/vplib-ffi/src/lib.rs`、`rust-core/crates/vplib-desktop/src/main.rs`、`ui_overlay.rs`、`ui/settings_dialog.rs`
   - **完成情况**：新增 `MaterialPreset` 三档契约（`HighPbr` 高精 PBR / `Standard` 标准省电 / `SolidColor` 纯色极速）与 `load_or_bake_materials_preset`，`SolidColor` 直接生成 1×1 暖木与 2×2 纯色书封贴图且不烘焙、不写磁盘缓存；新增 `AsyncMaterialLoader` 后台线程加载器（带完成唤醒回调、generation 丢弃过期结果、工作线程 panic 转为可恢复错误、`request` 永不阻塞调用线程）。`GpuPbrMaterials::replace_with_library` 复用已有 BindGroupLayout，先完整构造新贴图/BindGroup 再原地替换旧资源（失败保留旧画面、无显存泄漏与闪烁）；桌面端启动即用 1×1 Fallback 纹理出首帧，后台完成后经 user-event 唤醒热替换；设置对话框新增三档材质切换项并异步应用，`user_event` 处理完成通知并重绘；Android FFI 材质入口改用 `MaterialPreset::parse` 支持三档。未修改数据库 Schema、用户书库及 UDL。
   - **验收标准**：`cargo check --workspace` 通过；`cargo test -p vplib-renderer --lib` 56 项通过（新增材质档位解析/纯色贴图缓存零写入、异步加载不阻塞调用/唤醒宿主/过期结果丢弃/panic 恢复测试）；`cargo test --workspace -- --test-threads=1` 全部通过（desktop 119、ffi 19、reader 135、scene 7、renderer 56 等）。
+
+---
+
+### [x] T54：批量导入期间增量刷新书库目录与 21 类分类统计
+- 完成：BookImported 逐本流式推送到 UI，LibraryCatalog::apply_imported_book 内存增量更新并仅重建受影响分类书架；新增 progress_events_stream_books_into_live_catalog_and_category_stats_before_finish 回归测试覆盖导入中 catalog/21 类统计增长。
+---
+
+### [x] T55：定位并修复约 900 本批量导入卡顿 / 伪卡死与耗时过长
+- 完成：新增 plib-reader::load_epub_metadata_reader 轻量元数据入口，导入阶段解耦正文清洗与全量 EPUB 解析；UI 侧 pply_imported_books 批量合并 + 300ms 节流刷新；900 本隔离压测 6.19s、完整性/分类全部通过；报告见 problems/20261228-windows-import-large-batch-stall.md。
+---
+
+### [x] T56：补充 Windows 批量导入可观测性与回归测试
+- 完成：run_import_batch 增加结构化阶段耗时日志（每 25 本/末本/慢本，仅 stderr）；新增 120 本事件链回归与 21 类批量书架刷新测试；workspace 全量测试通过；报告见 problems/20261228-windows-import-observability-regression.md。

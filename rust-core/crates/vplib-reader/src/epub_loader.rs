@@ -279,6 +279,317 @@ pub fn load_epub_reader<R: Read + Seek>(reader: R) -> Result<EpubBook, ReaderErr
     })
 }
 
+/// Lightweight EPUB metadata used by importers/classifiers without running the
+/// full chapter sanitizer or loading images/stylesheets.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EpubMetadata {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub language: Option<String>,
+    pub publisher: String,
+    pub description: String,
+    pub subject: String,
+    pub isbn: String,
+    /// Up to the first 10 chapter/TOC titles in spine order.
+    pub toc: Vec<String>,
+    /// Leading ~1000 characters of plain body text.
+    pub text_sample: String,
+    /// Approximate non-whitespace character count of the spine documents.
+    pub estimated_char_count: u64,
+    /// Number of spine documents referenced by the package.
+    pub chapter_count: usize,
+}
+
+/// Reads only package metadata, TOC and a leading body-text sample from an
+/// EPUB stream. The reading/rendering parse result is untouched; this entry
+/// exists so batch import does not have to sanitize every chapter.
+pub fn load_epub_metadata_reader<R: Read + Seek>(
+    reader: R,
+) -> Result<EpubMetadata, ReaderError> {
+    let mut archive =
+        ZipArchive::new(reader).map_err(|error| ReaderError::InvalidArchive(error.to_string()))?;
+    let container_bytes = read_entry(&mut archive, "META-INF/container.xml")?
+        .ok_or_else(|| ReaderError::MissingEntry("META-INF/container.xml".to_string()))?;
+    let container_text = String::from_utf8_lossy(&container_bytes);
+    let container_doc = roxmltree::Document::parse(&container_text).map_err(|error| {
+        ReaderError::Xml {
+            context: "META-INF/container.xml",
+            message: error.to_string(),
+        }
+    })?;
+    let opf_path = container_doc
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == "rootfile")
+        .and_then(|node| node.attribute("full-path"))
+        .map(clean_path)
+        .ok_or_else(|| {
+            ReaderError::InvalidPackage("container.xml does not declare a rootfile".to_string())
+        })?;
+    let opf_bytes = read_entry(&mut archive, &opf_path)?
+        .ok_or_else(|| ReaderError::MissingEntry(opf_path.clone()))?;
+    let opf_text = String::from_utf8_lossy(&opf_bytes);
+    let opf_doc =
+        roxmltree::Document::parse(&opf_text).map_err(|error| ReaderError::Xml {
+            context: "content.opf",
+            message: error.to_string(),
+        })?;
+    let opf_dir = parent_dir(&opf_path);
+
+    let title = find_metadata_text(&opf_doc, "title");
+    let author = find_metadata_text(&opf_doc, "creator");
+    let language = find_metadata_text(&opf_doc, "language");
+    let publisher = find_metadata_text(&opf_doc, "publisher").unwrap_or_default();
+    let description = clean_description_markup(
+        &find_metadata_text(&opf_doc, "description").unwrap_or_default(),
+    );
+    let subject = opf_doc
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "subject")
+        .map(xml_text_content)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(";");
+    let mut isbn = String::new();
+    for node in opf_doc
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "identifier")
+    {
+        let text = xml_text_content(node);
+        if looks_like_isbn(&text) {
+            isbn = text;
+            break;
+        }
+    }
+
+    let mut manifest: HashMap<String, ManifestItem> = HashMap::new();
+    for item in opf_doc
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "item")
+    {
+        let Some(id) = item.attribute("id") else {
+            continue;
+        };
+        let Some(href) = item.attribute("href") else {
+            continue;
+        };
+        manifest.insert(
+            id.to_string(),
+            ManifestItem {
+                id: id.to_string(),
+                href: resolve_href(&opf_dir, href),
+                media_type: item.attribute("media-type").unwrap_or("").to_string(),
+                properties: item.attribute("properties").unwrap_or("").to_string(),
+            },
+        );
+    }
+    let spine_toc = opf_doc
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == "spine")
+        .and_then(|node| node.attribute("toc"))
+        .map(str::to_string);
+    let spine_ids: Vec<String> = opf_doc
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "itemref")
+        .filter_map(|node| node.attribute("idref").map(str::to_string))
+        .collect();
+
+    let mut toc_titles: HashMap<String, String> = HashMap::new();
+    let ncx_path = spine_toc
+        .as_ref()
+        .and_then(|id| manifest.get(id))
+        .map(|item| item.href.clone())
+        .or_else(|| {
+            manifest
+                .values()
+                .find(|item| item.media_type.contains("dtbncx") || item.href.ends_with(".ncx"))
+                .map(|item| item.href.clone())
+        })
+        .unwrap_or_else(|| resolve_href(&opf_dir, "toc.ncx"));
+    if let Some(ncx_bytes) = read_entry(&mut archive, &ncx_path)? {
+        parse_ncx_titles(&ncx_bytes, &parent_dir(&ncx_path), &mut toc_titles);
+    }
+    if toc_titles.is_empty() {
+        for item in manifest.values() {
+            let is_nav = item
+                .properties
+                .split_whitespace()
+                .any(|property| property == "nav")
+                || item.href.ends_with("/nav.xhtml")
+                || item.href == "nav.xhtml";
+            if !is_nav {
+                continue;
+            }
+            if let Some(nav_bytes) = read_entry(&mut archive, &item.href)? {
+                parse_nav_titles(&nav_bytes, &parent_dir(&item.href), &mut toc_titles);
+            }
+        }
+    }
+
+    let mut toc = Vec::new();
+    let mut sample = String::new();
+    let mut estimated_bytes = 0_u64;
+    let mut chapter_count = 0_usize;
+    for idref in &spine_ids {
+        let Some(item) = manifest.get(idref) else {
+            continue;
+        };
+        chapter_count += 1;
+        let title = toc_titles
+            .get(&item.href)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if toc.len() < 10 {
+            if let Some(title) = title {
+                toc.push(title);
+            }
+        }
+        // Zip central-directory size avoids decompressing bodies that are not
+        // needed for the leading text sample; all entries still contribute to
+        // the approximate page count.
+        if let Ok(entry) = archive.by_name(&clean_path(&item.href)) {
+            estimated_bytes = estimated_bytes.saturating_add(entry.size());
+        }
+        if sample.chars().count() < 1000 {
+            if let Some(chapter_bytes) = read_entry(&mut archive, &item.href)? {
+                let (xhtml, _) = decode_text(&chapter_bytes);
+                let plain = xhtml_plain_text(&xhtml);
+                let trimmed = plain.trim();
+                if !trimmed.is_empty() {
+                    if !sample.is_empty() {
+                        sample.push(' ');
+                    }
+                    sample.push_str(trimmed);
+                }
+            }
+        }
+    }
+    let text_sample: String = sample.chars().take(1000).collect();
+    // Requested sample chapters were already decompressed above; keep the
+    // estimate in character units (CJK ~3 UTF-8 bytes per character).
+    let estimated_char_count = estimated_bytes / 3;
+
+    Ok(EpubMetadata {
+        title,
+        author,
+        language,
+        publisher,
+        description,
+        subject,
+        isbn,
+        toc,
+        text_sample,
+        estimated_char_count,
+        chapter_count,
+    })
+}
+
+fn clean_description_markup(input: &str) -> String {
+    let mut without_tags = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                without_tags.push(' ');
+            }
+            _ if !in_tag => without_tags.push(ch),
+            _ => {}
+        }
+    }
+    without_tags.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_isbn(value: &str) -> bool {
+    let compact: String = value
+        .chars()
+        .filter(|ch| !matches!(ch, '-' | ' ' | '\t'))
+        .collect();
+    if compact.to_lowercase().starts_with("isbn") {
+        return true;
+    }
+    let digits = compact
+        .chars()
+        .filter(|ch| ch.is_ascii_digit() || *ch == 'x' || *ch == 'X')
+        .count();
+    (10..=13).contains(&compact.len()) && digits >= 10
+}
+
+/// Best-effort plain text extraction for the lightweight metadata sample.
+/// Script/style contents and tags are dropped without full XHTML parsing.
+fn xhtml_plain_text(xhtml: &str) -> String {
+    let lower = xhtml.to_ascii_lowercase();
+    let bytes = xhtml.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(xhtml.len().min(4096));
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if lower_bytes[index..].starts_with(b"<script")
+            || lower_bytes[index..].starts_with(b"<style")
+        {
+            let closing = if lower_bytes[index..].starts_with(b"<script") {
+                "</script"
+            } else {
+                "</style"
+            };
+            match lower[index..].find(closing) {
+                Some(offset) => {
+                    let after = index + offset + closing.len();
+                    index = lower[after..]
+                        .find('>')
+                        .map(|end| after + end + 1)
+                        .unwrap_or(bytes.len());
+                }
+                None => break,
+            }
+            continue;
+        }
+        if bytes[index] == b'<' {
+            match bytes[index..].iter().position(|byte| *byte == b'>') {
+                Some(offset) => index += offset + 1,
+                None => break,
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch = xhtml[index..].chars().next().unwrap_or(' ');
+        if ch == '&' {
+            let rest = &xhtml[index..];
+            let entity_end = rest[1..].find(';').map(|offset| offset + 1);
+            if let Some(end) = entity_end {
+                let entity = &rest[1..end];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .or_else(|| {
+                            entity
+                                .strip_prefix('#')
+                                .and_then(|dec| dec.parse::<u32>().ok())
+                        })
+                        .and_then(char::from_u32),
+                };
+                if let Some(decoded) = decoded {
+                    out.push(decoded);
+                    index += end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Returns the `href` values of `<link rel="stylesheet">` tags in an XHTML
 /// document, ignoring external URLs.
 fn collect_linked_stylesheets(xhtml: &str) -> Vec<String> {
@@ -1206,6 +1517,21 @@ pre { background-color: #222222; color: #dddddd; padding: 10px 14px; border-radi
             .last()
             .expect("book must contain blocks");
         assert!(book.next_char_offset > final_block.char_offset());
+    }
+
+    #[test]
+    fn lightweight_metadata_reader_matches_full_parse_core_fields() {
+        let bytes = build_epub3_fixture();
+        let full = load_epub(&bytes).unwrap();
+        let meta = load_epub_metadata_reader(Cursor::new(bytes)).unwrap();
+        assert_eq!(meta.title, full.title);
+        assert_eq!(meta.author, full.author);
+        assert_eq!(meta.language, full.language);
+        assert_eq!(meta.toc, vec!["第一章 启程", "第二章 夜读"]);
+        assert_eq!(meta.chapter_count, full.chapters.len());
+        assert!(meta.text_sample.contains("故事从这里开始"));
+        assert!(!meta.text_sample.contains("should never appear"));
+        assert!(meta.estimated_char_count > 0);
     }
 
     #[test]

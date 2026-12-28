@@ -1088,11 +1088,26 @@ impl WorkspaceController {
     /// Streams a single imported book into the catalog and rebuilds only its
     /// category shelf (or every shelf if the shelf grid must grow a column).
     pub fn apply_imported_book(&mut self, imported: &ImportedBook) -> Result<(), WorkspaceError> {
-        let Some(category_id) = self.catalog.apply_imported_book(imported) else {
-            return Ok(());
-        };
         let mut changed = HashSet::new();
-        changed.insert(category_id);
+        if let Some(category_id) = self.catalog.apply_imported_book(imported) {
+            changed.insert(category_id);
+        }
+        self.reload_changed_categories(&changed)
+    }
+
+    /// Coalesced streaming refresh for a throttled batch of imported books:
+    /// inserts all of them into the in-memory catalog, then rebuilds each
+    /// affected category shelf at most once.
+    pub fn apply_imported_books(
+        &mut self,
+        imported: &[ImportedBook],
+    ) -> Result<(), WorkspaceError> {
+        let mut changed = HashSet::new();
+        for book in imported {
+            if let Some(category_id) = self.catalog.apply_imported_book(book) {
+                changed.insert(category_id);
+            }
+        }
         self.reload_changed_categories(&changed)
     }
 
@@ -2010,5 +2025,72 @@ mod tests {
         assert_eq!(stats[0].total, 1);
         assert_eq!(stats[12].category_id, 13);
         assert_eq!(stats[12].total, 1);
+    }
+
+    fn imported_book(book_id: i64, category_id: i32, imported_at: i64) -> ImportedBook {
+        let spec = category_spec(category_id as u32).unwrap();
+        ImportedBook {
+            book_id,
+            title: format!("流式书籍 {book_id}"),
+            author: "作者".to_owned(),
+            publisher: String::new(),
+            description: String::new(),
+            isbn: String::new(),
+            language: "zh".to_owned(),
+            format: crate::importer::EbookFormat::Txt,
+            content_hash: format!("hash-{book_id}"),
+            page_count: 1,
+            spine_width_mm: 30,
+            spine_height_mm: 210,
+            category_id,
+            zone: spec.zone.as_str().to_owned(),
+            category_color_hex: spec.color_hex().to_owned(),
+            shelf_slot: crate::importer::ShelfSlot {
+                category_id,
+                slot_index: 0,
+                shelf_group_index: 0,
+                column: 0,
+                tier: 0,
+            },
+            managed_path: std::path::PathBuf::from(format!("books/hash-{book_id}.txt")),
+            source_path: std::path::PathBuf::from(format!("inbox/book-{book_id}.txt")),
+            source_device: "desktop-test".to_owned(),
+            imported_at,
+            updated_at: imported_at,
+        }
+    }
+
+    #[test]
+    fn apply_imported_books_batches_catalog_and_all_21_category_stats() {
+        let mut controller =
+            WorkspaceController::new(1360.0, 910.0, LibraryCatalog::empty()).unwrap();
+        let mut batch = Vec::new();
+        let mut expected = HashMap::new();
+        for index in 0..210_i64 {
+            let category_id = (index % 21) as i32 + 1;
+            *expected.entry(category_id).or_insert(0_usize) += 1;
+            batch.push(imported_book(10_000 + index, category_id, 1_000 + index));
+        }
+
+        controller.apply_imported_books(&batch).unwrap();
+
+        assert_eq!(controller.catalog.books().len(), 210);
+        let stats = controller.catalog.category_stats();
+        assert_eq!(stats.len(), 21);
+        let total: usize = stats.iter().map(|stat| stat.total).sum();
+        assert_eq!(total, 210);
+        for stat in &stats {
+            assert_eq!(stat.total, *expected.get(&stat.category_id).unwrap());
+            let shelf_id = controller
+                .topology
+                .shelf_for_category(stat.category_id as u32)
+                .unwrap()
+                .id;
+            assert!(
+                controller.deck.shelf_layout(shelf_id).is_some(),
+                "category {} shelf must rebuild after batched streaming",
+                stat.category_id
+            );
+        }
     }
 }

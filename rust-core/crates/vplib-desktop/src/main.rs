@@ -78,6 +78,12 @@ struct DesktopApp {
     l2_drag_last: Option<[f32; 2]>,
     input: InputMapper,
     import_service: ImportService,
+    /// Books committed by the import worker but not yet flushed into the live
+    /// catalog/deck (coalesced and throttled so large batches never flood the
+    /// UI thread with per-book shelf rebuilds).
+    pending_imported_books: Vec<importer::ImportedBook>,
+    import_batch_active: bool,
+    last_import_ui_refresh: Instant,
     sync_service: Option<SyncService>,
     material_cache_dir: PathBuf,
     material_loader: vplib_renderer::AsyncMaterialLoader,
@@ -178,6 +184,9 @@ impl DesktopApp {
             l2_drag_last: None,
             input,
             import_service,
+            pending_imported_books: Vec::new(),
+            import_batch_active: false,
+            last_import_ui_refresh: Instant::now(),
             sync_service,
             material_cache_dir,
             material_loader,
@@ -558,25 +567,23 @@ impl DesktopApp {
     }
 
     fn drain_import_events(&mut self, window: &Window) {
+        const IMPORT_UI_REFRESH_INTERVAL: Duration = Duration::from_millis(300);
         let mut status = None;
         let mut catalog_changed = false;
         for event in self.import_service.poll() {
             match event {
                 ImportEvent::Started { total } => {
+                    self.pending_imported_books.clear();
+                    self.import_batch_active = true;
+                    // Make the first batch of committed books visible promptly.
+                    self.last_import_ui_refresh =
+                        Instant::now() - IMPORT_UI_REFRESH_INTERVAL;
                     status = Some(format!("正在后台导入电子书，共 {total} 项..."));
                 }
                 ImportEvent::BookImported(book) => {
-                    // Stream each committed book straight into the live
-                    // catalog/category counts without touching SQLite or
-                    // waiting for the batch to finish.
-                    if let Err(error) = self.controller.apply_imported_book(&book) {
-                        eprintln!(
-                            "[ConiLibrary] warning: streaming imported book {} into UI failed: {error}",
-                            book.book_id
-                        );
-                    } else {
-                        catalog_changed = true;
-                    }
+                    // Buffer committed books; a throttled coalesced flush below
+                    // updates catalog + affected shelves without per-book work.
+                    self.pending_imported_books.push(book);
                 }
                 ImportEvent::Progress(progress) => {
                     if progress.processed < progress.total {
@@ -587,6 +594,8 @@ impl DesktopApp {
                     }
                 }
                 ImportEvent::Finished(report) => {
+                    self.flush_pending_imported_books(&mut catalog_changed);
+                    self.import_batch_active = false;
                     match self
                         .controller
                         .reload_after_import(&self.database, &report)
@@ -608,11 +617,33 @@ impl DesktopApp {
                 }
             }
         }
+        if self.import_batch_active
+            && !self.pending_imported_books.is_empty()
+            && self.last_import_ui_refresh.elapsed() >= IMPORT_UI_REFRESH_INTERVAL
+        {
+            self.flush_pending_imported_books(&mut catalog_changed);
+            self.last_import_ui_refresh = Instant::now();
+        }
         if status.is_some() || catalog_changed {
             if let Some(status) = status {
                 self.overlay_state.status_message = Some(status);
             }
             window.request_redraw();
+        }
+    }
+
+    fn flush_pending_imported_books(&mut self, catalog_changed: &mut bool) {
+        if self.pending_imported_books.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.pending_imported_books);
+        if let Err(error) = self.controller.apply_imported_books(&batch) {
+            eprintln!(
+                "[ConiLibrary] warning: streaming {} imported books into UI failed: {error}",
+                batch.len()
+            );
+        } else {
+            *catalog_changed = true;
         }
     }
 

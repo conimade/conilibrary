@@ -674,9 +674,17 @@ fn run_import_batch<F: Fn(ImportEvent)>(
         }
     }
     let mut slot_allocator = ShelfSlotAllocator::new(category_counts);
+    eprintln!(
+        "[ConiLibrary][import] started total={} existing={}",
+        total,
+        existing_books.len()
+    );
 
     for (index, candidate) in expansion.candidates.into_iter().enumerate() {
-        match import_candidate(
+        let candidate_path = display_name_for_path(&candidate.path);
+        let candidate_started = Instant::now();
+        let mut timings = StageTimings::default();
+        let outcome = import_candidate(
             candidate,
             config,
             &classifier,
@@ -685,7 +693,9 @@ fn run_import_batch<F: Fn(ImportEvent)>(
             &mut known_hashes,
             &mut occupied_ids,
             &mut slot_allocator,
-        ) {
+            &mut timings,
+        );
+        match outcome {
             ImportOutcome::Imported(book) => {
                 emit(ImportEvent::BookImported(book.clone()));
                 imported.push(book);
@@ -693,8 +703,31 @@ fn run_import_batch<F: Fn(ImportEvent)>(
             ImportOutcome::Skipped(item) => skipped.push(item),
             ImportOutcome::Failed(item) => failed.push(item),
         }
+        let processed = index + 1;
+        let candidate_ms = candidate_started.elapsed().as_secs_f64() * 1000.0;
+        // Structured diagnostics stay on stderr (log path) and never touch the
+        // user's books directory. Log every 25 books plus any slow book so a
+        // stalled batch immediately points at the file and stage.
+        if processed % 25 == 0 || processed == total || candidate_ms >= 1000.0 {
+            eprintln!(
+                "[ConiLibrary][import] progress processed={} total={} imported={} skipped={} failed={} elapsed_ms={} candidate_ms={:.1} file=\"{}\" hash_ms={:.1} meta_ms={:.1} classify_ms={:.1} store_ms={:.1} db_ms={:.1}",
+                processed,
+                total,
+                imported.len(),
+                skipped.len(),
+                failed.len(),
+                elapsed_ms(started),
+                candidate_ms,
+                candidate_path,
+                timings.hash_us as f64 / 1000.0,
+                timings.metadata_us as f64 / 1000.0,
+                timings.classify_us as f64 / 1000.0,
+                timings.store_us as f64 / 1000.0,
+                timings.db_us as f64 / 1000.0,
+            );
+        }
         emit(ImportEvent::Progress(ImportProgress {
-            processed: index + 1,
+            processed,
             total,
             imported: imported.len(),
             skipped: skipped.len(),
@@ -705,11 +738,20 @@ fn run_import_batch<F: Fn(ImportEvent)>(
     // and released before the import batch returns to the caller.
     hybrid_classifier.release_semantic();
 
+    let duration_ms = elapsed_ms(started);
+    eprintln!(
+        "[ConiLibrary][import] finished total={} imported={} skipped={} failed={} duration_ms={}",
+        total,
+        imported.len(),
+        skipped.len(),
+        failed.len(),
+        duration_ms
+    );
     ImportReport {
         imported,
         skipped,
         failed,
-        duration_ms: elapsed_ms(started),
+        duration_ms,
     }
 }
 
@@ -717,6 +759,22 @@ enum ImportOutcome {
     Imported(ImportedBook),
     Skipped(SkippedImport),
     Failed(FailedImport),
+}
+
+/// Per-stage microsecond diagnostics for one candidate (stderr logs only).
+#[derive(Debug, Clone, Copy, Default)]
+struct StageTimings {
+    hash_us: u64,
+    metadata_us: u64,
+    classify_us: u64,
+    store_us: u64,
+    db_us: u64,
+}
+
+impl StageTimings {
+    fn add_us(target: &mut u64, started: Instant) {
+        *target = target.saturating_add(started.elapsed().as_micros() as u64);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,6 +787,7 @@ fn import_candidate(
     known_hashes: &mut HashSet<String>,
     occupied_ids: &mut HashSet<i64>,
     slot_allocator: &mut ShelfSlotAllocator,
+    timings: &mut StageTimings,
 ) -> ImportOutcome {
     let source_path = candidate.path;
     let source_name = display_name_for_path(&source_path);
@@ -741,15 +800,18 @@ fn import_candidate(
         });
     };
 
+    let stage_started = Instant::now();
     let content_hash = match hash_file_blake3(&source_path) {
         Ok(hash) => hash,
         Err(error) => {
+            StageTimings::add_us(&mut timings.hash_us, stage_started);
             return ImportOutcome::Failed(FailedImport {
                 source_path,
                 message: error.to_string(),
             });
         }
     };
+    StageTimings::add_us(&mut timings.hash_us, stage_started);
     if known_hashes.contains(&content_hash) {
         return ImportOutcome::Skipped(SkippedImport {
             source_path,
@@ -768,15 +830,19 @@ fn import_candidate(
         }
     };
     let fallback_title = fallback_title(&source_path);
-    let metadata = match parse_metadata(&source_path, format, &fallback_title) {
+    let stage_started = Instant::now();
+    let mut metadata = match parse_metadata(&source_path, format, &fallback_title) {
         Ok(metadata) => metadata,
         Err(error) => {
+            StageTimings::add_us(&mut timings.metadata_us, stage_started);
             return ImportOutcome::Failed(FailedImport {
                 source_path,
                 message: error.to_string(),
             });
         }
     };
+    StageTimings::add_us(&mut timings.metadata_us, stage_started);
+    let stage_started = Instant::now();
     let legacy_classification = classifier.classify(&BookClassificationInput {
         title: metadata.title.clone(),
         author: metadata.author.clone(),
@@ -785,25 +851,40 @@ fn import_candidate(
         clc_code: String::new(),
     });
     let classification = if legacy_classification.is_fallback {
+        // Only books that actually need body-text classification fallback are
+        // allowed to pay for the full sanitized EPUB parse; if the lightweight
+        // sample is already sufficient we keep it to avoid the second parse.
+        if format == EbookFormat::Epub
+            && metadata.text_sample.trim().chars().count() < 200
+            && metadata.description.trim().is_empty()
+        {
+            if let Ok(full) = parse_epub_metadata_full(&source_path, &fallback_title) {
+                metadata = full;
+            }
+        }
         classify_with_hybrid_funnel(classifier, hybrid_classifier, &metadata)
             .unwrap_or(legacy_classification)
     } else {
         legacy_classification
     };
+    StageTimings::add_us(&mut timings.classify_us, stage_started);
     let page_count = metadata.page_count.max(1);
     let spine_width_mm = SpineSizing::width_mm(page_count, file_size);
     let spine_height_mm = SpineSizing::height_mm(&content_hash, page_count);
 
+    let stage_started = Instant::now();
     let managed_path = match store_book_copy(&config.books_dir, &source_path, &content_hash, format)
     {
         Ok(path) => path,
         Err(error) => {
+            StageTimings::add_us(&mut timings.store_us, stage_started);
             return ImportOutcome::Failed(FailedImport {
                 source_path,
                 message: error.to_string(),
             });
         }
     };
+    StageTimings::add_us(&mut timings.store_us, stage_started);
 
     let mut salt = 0_u64;
     let mut book_id = book_id_from_hash(&content_hash, salt);
@@ -845,12 +926,15 @@ fn import_candidate(
         deleted_at: None,
         sync_version: 1,
     };
+    let stage_started = Instant::now();
     if let Err(error) = database.upsert_book(&book, &config.device_id, now_ms) {
+        StageTimings::add_us(&mut timings.db_us, stage_started);
         return ImportOutcome::Failed(FailedImport {
             source_path,
             message: format!("写入本地书库失败：{error}"),
         });
     }
+    StageTimings::add_us(&mut timings.db_us, stage_started);
     known_hashes.insert(content_hash.clone());
     occupied_ids.insert(book_id);
     let shelf_slot = slot_allocator.allocate(classification.category_id);
@@ -1043,6 +1127,51 @@ struct EpubExtras {
 
 fn parse_epub_metadata(path: &Path, fallback_title: &str) -> Result<BookMetadata, ImportError> {
     let file = File::open(path)?;
+    let meta = vplib_reader::load_epub_metadata_reader(file).map_err(|error| {
+        ImportError::Metadata {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        }
+    })?;
+    let title = meta
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback_title)
+        .to_owned();
+    let author = meta.author.unwrap_or_default().trim().to_owned();
+    let language = meta.language.unwrap_or_default().trim().to_owned();
+    let estimated_pages = meta
+        .estimated_char_count
+        .saturating_add(EPUB_CHARS_PER_PAGE - 1)
+        .checked_div(EPUB_CHARS_PER_PAGE)
+        .unwrap_or(0)
+        .max(1);
+    let page_count = estimated_pages
+        .max(meta.chapter_count as u64)
+        .clamp(1, u32::MAX as u64) as u32;
+    Ok(BookMetadata {
+        title,
+        author,
+        publisher: meta.publisher,
+        description: meta.description,
+        subject: meta.subject,
+        toc: meta.toc,
+        text_sample: meta.text_sample,
+        language,
+        isbn: meta.isbn,
+        page_count,
+        format: EbookFormat::Epub,
+    })
+}
+
+/// Full EPUB parse retained only for the rare unresolved-metadata fallback.
+fn parse_epub_metadata_full(
+    path: &Path,
+    fallback_title: &str,
+) -> Result<BookMetadata, ImportError> {
+    let file = File::open(path)?;
     let book = vplib_reader::load_epub_reader(file).map_err(|error| ImportError::Metadata {
         path: path.to_path_buf(),
         message: error.to_string(),
@@ -1057,8 +1186,8 @@ fn parse_epub_metadata(path: &Path, fallback_title: &str) -> Result<BookMetadata
         .to_owned();
     let author = book.author.unwrap_or_default().trim().to_owned();
     let language = book.language.unwrap_or_default().trim().to_owned();
-    let char_count = book.next_char_offset;
-    let estimated_pages = char_count
+    let estimated_pages = book
+        .next_char_offset
         .saturating_add(EPUB_CHARS_PER_PAGE - 1)
         .checked_div(EPUB_CHARS_PER_PAGE)
         .unwrap_or(0)
@@ -2312,6 +2441,301 @@ mod tests {
         restarted.submit(vec![path]).unwrap();
         let (report, _) = wait_for_finish(&restarted, Duration::from_secs(30));
         assert_eq!(report.imported.len(), 1);
+    }
+
+    #[test]
+    fn progress_events_stream_books_into_live_catalog_and_category_stats_before_finish() {
+        use crate::ui::{LibraryCatalog, WorkspaceController};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = temp_config(&dir);
+        let input = dir.path().join("inbox");
+        let paths = vec![
+            write_txt(
+                &input.join("literature.txt"),
+                "书名：《活着》\n作者：余华\n地主少爷福贵的一生，讲述人与命运的故事。\n",
+            ),
+            write_txt(
+                &input.join("history.txt"),
+                "书名：中国通史\n作者：吕思勉\n从上古到近代的历史通史。\n",
+            ),
+            write_txt(
+                &input.join("science.txt"),
+                "书名：时间简史\n作者：霍金\n宇宙、黑洞与量子物理的科普读物。\n",
+            ),
+        ];
+
+        let service = ImportService::with_config(config).unwrap();
+        service.submit(paths).unwrap();
+
+        let mut controller =
+            WorkspaceController::new(1360.0, 910.0, LibraryCatalog::empty()).unwrap();
+        let mut streamed_categories: HashMap<i32, usize> = HashMap::new();
+        let mut observed_mid_import_catalog = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            let Some(event) = service.poll_next() else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            match event {
+                ImportEvent::BookImported(book) => {
+                    *streamed_categories.entry(book.category_id).or_insert(0) += 1;
+                    controller.apply_imported_book(&book).unwrap();
+                }
+                ImportEvent::Progress(progress) => {
+                    if progress.processed < progress.total && progress.imported > 0 {
+                        let stats = controller.catalog.category_stats();
+                        assert_eq!(stats.len(), 21);
+                        let total: usize = stats.iter().map(|stat| stat.total).sum();
+                        assert_eq!(total, progress.imported);
+                        for (category_id, expected) in &streamed_categories {
+                            let stat = stats
+                                .iter()
+                                .find(|stat| stat.category_id == *category_id)
+                                .unwrap();
+                            assert_eq!(stat.total, *expected);
+                        }
+                        observed_mid_import_catalog = true;
+                    }
+                }
+                ImportEvent::Finished(report) => {
+                    finished = Some(report);
+                    break;
+                }
+                ImportEvent::Started { .. } => {}
+            }
+        }
+        let report = finished.expect("batch import should finish");
+        assert!(report.failed.is_empty(), "unexpected failures: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 3);
+        assert!(
+            observed_mid_import_catalog,
+            "live catalog must show committed books before the batch finishes"
+        );
+        let stats = controller.catalog.category_stats();
+        let total: usize = stats.iter().map(|stat| stat.total).sum();
+        assert_eq!(total, 3);
+        for book in &report.imported {
+            let stat = stats
+                .iter()
+                .find(|stat| stat.category_id == book.category_id)
+                .unwrap();
+            assert!(stat.total >= 1);
+        }
+    }
+
+    #[test]
+    fn large_batch_progress_chain_keeps_every_book_and_valid_category() {
+        use crate::ui::{LibraryCatalog, WorkspaceController};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = temp_config(&dir);
+        let input = dir.path().join("batch120");
+        fs::create_dir_all(&input).unwrap();
+        let subjects = [
+            "文学", "历史", "哲学", "数学", "物理", "计算机", "医学", "经济", "艺术", "法律",
+        ];
+        let mut paths = Vec::with_capacity(120);
+        for index in 0..120 {
+            let subject = subjects[index % subjects.len()];
+            let path = write_txt(
+                &input.join(format!("book-{index:03}.txt")),
+                &format!(
+                    "书名：{subject} 批量回归 {index:03}\n作者：测试作者 {index}\n这是第 {index} 本唯一的正文内容。\n"
+                ),
+            );
+            paths.push(path);
+        }
+
+        let service = ImportService::with_config(config.clone()).unwrap();
+        service.submit(paths).unwrap();
+        let mut controller =
+            WorkspaceController::new(1360.0, 910.0, LibraryCatalog::empty()).unwrap();
+        let mut pending = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            let Some(event) = service.poll_next() else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            match event {
+                ImportEvent::BookImported(book) => pending.push(book),
+                ImportEvent::Progress(progress) => {
+                    if !pending.is_empty() {
+                        controller.apply_imported_books(&pending).unwrap();
+                        pending.clear();
+                    }
+                    if progress.processed == progress.total {
+                        assert_eq!(progress.imported, 120);
+                        assert_eq!(progress.failed, 0);
+                    }
+                }
+                ImportEvent::Finished(report) => {
+                    if !pending.is_empty() {
+                        controller.apply_imported_books(&pending).unwrap();
+                        pending.clear();
+                    }
+                    finished = Some(report);
+                    break;
+                }
+                ImportEvent::Started { .. } => {}
+            }
+        }
+        let report = finished.expect("120-book batch should finish");
+        assert!(report.failed.is_empty(), "unexpected failures: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 120);
+        assert!(report
+            .imported
+            .iter()
+            .all(|book| (1..=21).contains(&book.category_id)));
+        assert_eq!(controller.catalog.books().len(), 120);
+        let stats = controller.catalog.category_stats();
+        assert_eq!(stats.len(), 21);
+        assert_eq!(stats.iter().map(|stat| stat.total).sum::<usize>(), 120);
+
+        let database = Database::open(&config.db_path).unwrap();
+        let rows = database.load_books().unwrap();
+        assert_eq!(rows.len(), 120);
+        assert!(rows
+            .iter()
+            .all(|book| (1..=21).contains(&book.category_id)));
+        assert_eq!(database.load_sync_log().unwrap().len(), 120);
+        let integrity: String = database
+            .connection()
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    #[ignore = "manual large-batch latency/diagnostic benchmark"]
+    fn benchmark_large_epub_batch_and_phase_timing() {
+        let count = std::env::var("CONILIBRARY_BENCH_BOOKS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(900);
+        let dir = tempfile::tempdir().unwrap();
+        let config = temp_config(&dir);
+        let input = dir.path().join("inbox");
+        fs::create_dir_all(&input).unwrap();
+        let subjects = [
+            "文学", "历史", "哲学", "数学", "物理", "计算机", "医学", "经济", "艺术", "法律",
+        ];
+        let mut paths = Vec::with_capacity(count);
+        for index in 0..count {
+            let subject = subjects[index % subjects.len()];
+            let path = write_minimal_epub(
+                &input.join(format!("book-{index:04}.epub")),
+                &format!("批量性能测试 {subject} 第 {index:04} 册"),
+                &format!("测试作者 {index}"),
+                "测试出版社",
+                &format!("{subject} 主题说明，用于分类与性能压测。"),
+                &format!("这是第 {index} 本书的正文，主题为{subject}。{}", "正文内容。".repeat(40)),
+            );
+            paths.push(path);
+        }
+
+        // Phase breakdown on the first min(count, 30) books using the same
+        // private helpers as the real import pipeline.
+        let sample_count = count.min(30);
+        let classifier = CategoryClassifier::from_embedded_rules().unwrap();
+        let mut phase_config = config.clone();
+        phase_config.db_path = dir.path().join("phase/library.db");
+        phase_config.books_dir = dir.path().join("phase/books");
+        let mut phase_db = Database::open(&phase_config.db_path).unwrap();
+        let (mut hash_us, mut meta_us, mut class_us, mut store_us, mut db_us) =
+            (0_u128, 0_u128, 0_u128, 0_u128, 0_u128);
+        for (index, path) in paths.iter().take(sample_count).enumerate() {
+            let t = Instant::now();
+            let hash = hash_file_blake3(path).unwrap();
+            hash_us += t.elapsed().as_micros();
+            let t = Instant::now();
+            let metadata = parse_metadata(path, EbookFormat::Epub, "fallback").unwrap();
+            meta_us += t.elapsed().as_micros();
+            let t = Instant::now();
+            let classification = classifier.classify(&BookClassificationInput {
+                title: metadata.title.clone(),
+                author: metadata.author.clone(),
+                publisher: metadata.publisher.clone(),
+                description: metadata.description.clone(),
+                clc_code: String::new(),
+            });
+            class_us += t.elapsed().as_micros();
+            let t = Instant::now();
+            let managed = store_book_copy(&phase_config.books_dir, path, &hash, EbookFormat::Epub)
+                .unwrap();
+            store_us += t.elapsed().as_micros();
+            let now_ms = 1_000 + index as i64;
+            let book = BookEntity {
+                book_id: book_id_from_hash(&hash, 0),
+                title: metadata.title.clone(),
+                author: metadata.author.clone(),
+                category_id: classification.category_id,
+                zone: classification.zone.clone(),
+                category_color_hex: classification.color_hex.clone(),
+                spine_width_mm: 30,
+                spine_height_mm: 210,
+                progress: 0.0,
+                chapter_index: 0,
+                char_offset: 0,
+                status: "UNREAD".to_owned(),
+                is_pinned: false,
+                content_hash: hash,
+                source_device: phase_config.device_id.clone(),
+                cover_path: None,
+                imported_at: now_ms,
+                updated_at: now_ms,
+                is_deleted: false,
+                deleted_at: None,
+                sync_version: 1,
+            };
+            let t = Instant::now();
+            phase_db
+                .upsert_book(&book, &phase_config.device_id, now_ms)
+                .unwrap();
+            db_us += t.elapsed().as_micros();
+            assert!(managed.is_file());
+        }
+        let s = sample_count as u128;
+        let sample_total_us = hash_us + meta_us + class_us + store_us + db_us;
+        eprintln!(
+            "[bench][phase] books={sample_count} total={:.1}ms avg={:.2}ms hash={:.2}ms meta={:.2}ms classify={:.2}ms store={:.2}ms db={:.2}ms",
+            sample_total_us as f64 / 1000.0,
+            sample_total_us as f64 / 1000.0 / s as f64,
+            hash_us as f64 / 1000.0 / s as f64,
+            meta_us as f64 / 1000.0 / s as f64,
+            class_us as f64 / 1000.0 / s as f64,
+            store_us as f64 / 1000.0 / s as f64,
+            db_us as f64 / 1000.0 / s as f64,
+        );
+
+        let started = Instant::now();
+        let report = run_import_batch(&config, &paths, &|_| {});
+        let elapsed = started.elapsed();
+        eprintln!(
+            "[bench][batch] books={count} imported={} failed={} elapsed={:.2}s rate={:.2} books/s",
+            report.imported.len(),
+            report.failed.len(),
+            elapsed.as_secs_f64(),
+            count as f64 / elapsed.as_secs_f64().max(0.001),
+        );
+        assert!(report.failed.is_empty(), "unexpected failures: {:?}", report.failed);
+        assert_eq!(report.imported.len(), count);
+        assert!(report
+            .imported
+            .iter()
+            .all(|book| (1..=21).contains(&book.category_id)));
+        let db = Database::open(&config.db_path).unwrap();
+        assert_eq!(db.load_books().unwrap().len(), count);
+        assert_eq!(db.load_sync_log().unwrap().len(), count);
+        let integrity: String = db
+            .connection()
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
     }
 
     #[test]
