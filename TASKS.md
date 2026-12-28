@@ -7,19 +7,6 @@
 
 ---
 
-### [ ] T45：引入 `mapsynth` 依赖并完成双端交叉编译基线验证
-- **目标文件**：
-  - `rust-core/Cargo.toml`
-  - `rust-core/crates/vplib-renderer/Cargo.toml`
-- **具体动作**：
-  1. 在 `rust-core/Cargo.toml` 的 `[workspace.dependencies]` 中添加 `mapsynth = { git = "https://github.com", default-features = false }`（若 `Mapsynth` 无默认特性或需特定纯计算 feature，检查其 `Cargo.toml` 后仅启用纯 CPU 计算与 WGSL 常量导出相关特性）。
-  2. 在 `rust-core/crates/vplib-renderer/Cargo.toml` 中引用 `mapsynth.workspace = true`。
-  3. 在 `vplib-renderer` 中编写一个最小的冒烟测试函数（如调用 `mapsynth::solid::look` 采样 1 个像素），确保符号正常链接。
-- **验收标准**：
-  - 执行 `build.cmd 2`（Windows Release 编译）与 `build.cmd 3`（Android `cargo-ndk` 编译）均退出码为 `0`，无缺失系统库或平台不兼容报错。
-
----
-
 ### [ ] T46：实现 `vplib-renderer` 程序化 PBR 材质烘焙器（实木书架与皮革书脊）
 - **目标文件**：
   - `rust-core/crates/vplib-renderer/src/material_synth.rs`（新建）

@@ -2689,6 +2689,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mapsynth"
+version = "0.1.0"
+source = "git+https://github.com/xirtus/Mapsynth.git#8b407c5f54c63415d3c180255ff3d35b8b10f9b9"
+dependencies = [
+ "image",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5721,6 +5729,7 @@ dependencies = [
  "fontdue",
  "glam",
  "log",
+ "mapsynth",
  "ndk",
  "serde",
  "serde_json",

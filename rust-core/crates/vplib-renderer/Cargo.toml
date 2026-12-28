@@ -8,6 +8,7 @@ license.workspace = true
 wgpu.workspace = true
 glam.workspace = true
 fontdue.workspace = true
+mapsynth.workspace = true
 bytemuck.workspace = true
 log.workspace = true
 serde.workspace = true

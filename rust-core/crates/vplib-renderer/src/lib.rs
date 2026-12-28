@@ -53,3 +53,28 @@ pub use quality::{
 pub fn crate_ready() -> bool {
     true
 }
+
+#[cfg(test)]
+mod mapsynth_link_smoke {
+    use mapsynth::solid::{look, At, Face, Matter};
+
+    /// T45: verify MapSynth's pure-CPU solid generator is fetched, linked and
+    /// produces finite, non-black PBR values for a single sample.
+    #[test]
+    fn mapsynth_solid_look_samples_one_pixel() {
+        let at = At {
+            p: [0.05, 0.02, 0.0],
+            n: [0.0, 0.0, 1.0],
+            half: [0.45, 0.04, 0.01],
+            seed: 7,
+            px: 0.0005,
+            face: Face::Finished,
+            ..At::default()
+        };
+        let sample = look(Matter::Pine, &at);
+        assert!(sample.albedo.iter().all(|c| c.is_finite() && *c >= 0.0));
+        assert!(sample.albedo.iter().any(|c| *c > 0.0));
+        assert!(sample.normal.iter().all(|c| c.is_finite()));
+        assert!(sample.rough.is_finite() && sample.rough > 0.0);
+    }
+}

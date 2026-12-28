@@ -778,3 +778,10 @@
   - **目标文件**：`rust-core/crates/vplib-reader/src/reader_cache.rs`、`lib.rs`、`rust-core/crates/vplib-desktop/src/importer/mod.rs`、`app/src/main/java/com/vplib/ui/library3d/LibraryViewModel.kt`
   - **完成情况**：新增 `warm_cache`、`cleanup_stale_versions`（按 schema/parser 版本与损坏头清理）、`cleanup_cache_for_missing_sources`（按 `books/` 托管原文件存在性清理孤儿缓存）、`enforce_cache_size_limit`（默认 512MB 可配置上限，按 mtime LRU 淘汰，命中缓存时刷新 mtime）及总入口 `cleanup_reader_cache`，所有清理严格限定在缓存目录的直接 `.clrc` 普通文件（忽略符号链接/子目录）；桌面端 `ImportConfig` 新增 `reader_cache_dir`，导入批次完成并上报事件后启动低优先级 `conilibrary-cache-warm` 后台线程预热 EPUB/TXT 缓存并执行生命周期清理，失败仅记录日志不影响导入；Android `LibraryViewModel` 在导入完成后后台协程调用 `loadReaderBookCached` 预热缓存并记录失败日志；新增 TempDir 测试覆盖版本过期/损坏清理、孤儿缓存清理、大小超限 LRU 淘汰且不越界触碰目录外文件，以及导入后预热生成与预热失败不影响导入结果。
   - **验收标准**：`cargo check --workspace`、`cargo test --workspace -j 1`、`./gradlew testDebugUnitTest` 通过。
+
+## 阶段九：MapSynth 程序化 PBR 材质集成（T45–T49 · 跨平台共享渲染增强）
+
+- [x] **T45：引入 `mapsynth` 依赖并完成双端交叉编译基线验证**
+  - **目标文件**：`rust-core/Cargo.toml`、`rust-core/crates/vplib-renderer/Cargo.toml`、`rust-core/crates/vplib-renderer/src/lib.rs`、`rust-core/Cargo.lock`
+  - **完成情况**：在 workspace 依赖中加入 `mapsynth`（`git = "https://github.com/xirtus/Mapsynth.git"`，`default-features = false`，锁定提交 `8b407c5f`，仅启用纯 CPU 计算、关闭 `gpu` feature），`vplib-renderer` 引用 `mapsynth.workspace = true`；新增 `mapsynth_link_smoke::mapsynth_solid_look_samples_one_pixel` 冒烟测试，调用 `mapsynth::solid::look(Matter::Pine, ...)` 采样 1 个像素并断言 albedo/normal/roughness 有限且非黑。
+  - **验收标准**：`cargo test -p vplib-renderer mapsynth_link_smoke` 通过；`build.cmd 2`（Windows Release + NSIS）与 `build.cmd 3`（Android arm64-v8a `cargo-ndk` + assembleDebug）退出码均为 0。
