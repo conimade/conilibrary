@@ -9,6 +9,7 @@ pub mod l1_art;
 pub mod l1_labels;
 pub mod l1_pass;
 pub mod loop_runner;
+pub mod material_synth;
 pub mod mesh;
 pub mod quality;
 
@@ -37,6 +38,9 @@ pub use l1_pass::{
 };
 pub use loop_runner::{
     LoopControl, RenderCommand, RenderDelegate, RenderLoopConfig, RenderLoopHandle,
+};
+pub use material_synth::{
+    bake_book_cover_atlas, bake_shelf_wood, BakedPbrMaps,
 };
 pub use mesh::{
     build_book_spine_mesh, build_shelf_frame_mesh, shelf_cell_bounds, Mesh, MeshError,

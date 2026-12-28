@@ -7,20 +7,6 @@
 
 ---
 
-### [ ] T46：实现 `vplib-renderer` 程序化 PBR 材质烘焙器（实木书架与皮革书脊）
-- **目标文件**：
-  - `rust-core/crates/vplib-renderer/src/material_synth.rs`（新建）
-  - `rust-core/crates/vplib-renderer/src/lib.rs`
-- **具体动作**：
-  1. 定义 `BakedPbrMaps` 结构体，包含 `width: u32`、`height: u32`、`albedo_rgba: Vec<u8>`、`normal_rgba: Vec<u8>`、`roughness_r: Vec<u8>`。
-  2. 实现 `bake_shelf_wood(size: u32, seed: u32) -> BakedPbrMaps`：基于 `mapsynth::solid::look(Matter::Pine / Oak, ...)` 生成无缝平铺的 3D 实木漫反射、法线与粗糙度数据（注意将线性色彩空间转换为 sRGB `u8`，法线向量 `[-1, 1]` 映射至 `[0, 255]`）。
-  3. 实现 `bake_book_cover_atlas(tile_size: u32, seed: u32) -> BakedPbrMaps`：组合 `mapsynth::hide::skin`（旧皮革/光滑小牛皮）与 `mapsynth::pile`（丝绒/织物），生成 `2×2` 四宫格材质图集，供不同类型书籍按材质索引采样。
-  4. 支持多线程并行行扫描计算（利用 `std::thread::scope` 分块计算像素行，避免阻塞主线程）。
-- **验收标准**：
-  - 单元测试 `cargo test -p vplib-renderer material_synth` 验证生成缓冲区字节长度精确匹配 `size * size * 4`（及 `1`），且无 `NaN` / 全黑异常值。
-
----
-
 ### [ ] T47：实现磁盘原子持久化缓存与分级分辨率策略
 - **目标文件**：
   - `rust-core/crates/vplib-renderer/src/material_cache.rs`（新建）

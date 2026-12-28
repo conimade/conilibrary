@@ -785,3 +785,8 @@
   - **目标文件**：`rust-core/Cargo.toml`、`rust-core/crates/vplib-renderer/Cargo.toml`、`rust-core/crates/vplib-renderer/src/lib.rs`、`rust-core/Cargo.lock`
   - **完成情况**：在 workspace 依赖中加入 `mapsynth`（`git = "https://github.com/xirtus/Mapsynth.git"`，`default-features = false`，锁定提交 `8b407c5f`，仅启用纯 CPU 计算、关闭 `gpu` feature），`vplib-renderer` 引用 `mapsynth.workspace = true`；新增 `mapsynth_link_smoke::mapsynth_solid_look_samples_one_pixel` 冒烟测试，调用 `mapsynth::solid::look(Matter::Pine, ...)` 采样 1 个像素并断言 albedo/normal/roughness 有限且非黑。
   - **验收标准**：`cargo test -p vplib-renderer mapsynth_link_smoke` 通过；`build.cmd 2`（Windows Release + NSIS）与 `build.cmd 3`（Android arm64-v8a `cargo-ndk` + assembleDebug）退出码均为 0。
+
+- [x] **T46：实现 `vplib-renderer` 程序化 PBR 材质烘焙器（实木书架与皮革书脊）**
+  - **目标文件**：`rust-core/crates/vplib-renderer/src/material_synth.rs`（新建）、`rust-core/crates/vplib-renderer/src/lib.rs`
+  - **完成情况**：新增 `BakedPbrMaps { width, height, albedo_rgba, normal_rgba, roughness_r }`；`bake_shelf_wood` 基于 `mapsynth::solid::look`（Oak/Pine 按 seed 奇偶选择）通过 4 路环绕偏移混合实现无缝平铺实木，线性 albedo 经 `to_srgb` 转为 sRGB u8，法线 `[-1,1]` 编码为 `[0,255]`，粗糙度写入 R8；`bake_book_cover_atlas` 生成 2×2 四宫格（old leather、smooth calf、silk velvet、velour），皮革由 `hide::skin` 高度场差分求切线空间法线，布料由 `pile::stand` 方向与色调生成；行扫描采用 `std::thread::scope` 分块并行并按行序汇总。
+  - **验收标准**：`cargo test -p vplib-renderer material_synth` 4 项测试通过（缓冲区长度精确匹配 `width*height*4` / `width*height`、法线有效非退化、非全黑、确定性、边缘平铺连续、四宫格色块可区分、0 尺寸为空）；`cargo check --workspace` 通过。
