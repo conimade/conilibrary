@@ -5,10 +5,13 @@
 //! same frame rectangle transform is used by pointer picking so clicks land on
 //! the spine that is painted under the cursor.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::epaint::TextShape;
-use egui::{Align2, Color32, Context, FontId, Galley, Painter, Pos2, Rect, Stroke, StrokeKind};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Align, Align2, Color32, Context, FontId, Galley, Painter, Pos2, Rect, Stroke, StrokeKind};
 
 use super::{category_display_name, parse_srgb_hex, WorkspaceController};
 
@@ -27,6 +30,83 @@ pub const L2_TOP_BAR_HEIGHT: f32 = 62.0;
 pub const L2_MIN_ZOOM: f32 = 0.5;
 /// Largest L2 shelf zoom factor (wheel zoom-in limit).
 pub const L2_MAX_ZOOM: f32 = 8.0;
+/// Per-frame time budget spent streaming missing spine title layouts.
+const SPINE_TEXT_FRAME_BUDGET: Duration = Duration::from_millis(3);
+/// Upper bound on cached title entries kept across shelves (guards huge
+/// libraries against unbounded galley memory).
+const MAX_CACHED_SPINE_TEXT_ENTRIES: usize = 40_000;
+
+/// Key for one laid-out spine title. `extent` is the maximum character count
+/// for stacked CJK titles or the 4px-quantized maximum line length for rotated
+/// titles. `font_size_px` is already quantized to even points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SpineTextKey {
+    book_id: u64,
+    font_size_px: u32,
+    extent: u32,
+    rotated: bool,
+}
+
+#[derive(Clone)]
+struct SpineTextEntry {
+    galley: Arc<Galley>,
+    row_height: f32,
+}
+
+#[derive(Default)]
+struct ShelfTextCache {
+    revision: Option<u64>,
+    entries: HashMap<SpineTextKey, SpineTextEntry>,
+}
+
+/// Persistent L2 spine-title layout cache with per-shelf streaming.
+///
+/// Entries are keyed by book id, quantized font size, layout extent and
+/// orientation, and are invalidated whenever the catalog revision changes.
+#[derive(Default)]
+pub struct L2SpineTextCache {
+    shelves: HashMap<u64, ShelfTextCache>,
+    total_entries: usize,
+}
+
+impl L2SpineTextCache {
+    fn shelf_mut(&mut self, shelf_id: u64, revision: u64) -> &mut ShelfTextCache {
+        let cache = self.shelves.entry(shelf_id).or_default();
+        if cache.revision != Some(revision) {
+            let stale = cache.entries.len();
+            cache.entries.clear();
+            cache.revision = Some(revision);
+            self.total_entries = self.total_entries.saturating_sub(stale);
+        }
+        cache
+    }
+
+    fn insert(&mut self, shelf_id: u64, revision: u64, key: SpineTextKey, entry: SpineTextEntry) {
+        let cache = self.shelf_mut(shelf_id, revision);
+        if cache.entries.insert(key, entry).is_none() {
+            self.total_entries += 1;
+        }
+        if self.total_entries > MAX_CACHED_SPINE_TEXT_ENTRIES {
+            let mut removed = 0usize;
+            for (id, shelf) in self.shelves.iter_mut() {
+                if *id != shelf_id {
+                    removed += shelf.entries.len();
+                    shelf.entries.clear();
+                    shelf.revision = None;
+                }
+            }
+            self.total_entries = self.total_entries.saturating_sub(removed);
+        }
+    }
+
+    #[cfg(test)]
+    fn len_for_shelf(&self, shelf_id: u64) -> usize {
+        self.shelves
+            .get(&shelf_id)
+            .map(|shelf| shelf.entries.len())
+            .unwrap_or(0)
+    }
+}
 
 /// User-controlled zoom and pan of the L2 frontal shelf bay.
 ///
@@ -229,40 +309,143 @@ pub fn spine_title_rotates(title: &str) -> bool {
         .any(|ch| ch.is_alphabetic() && !is_cjk_char(ch))
 }
 
-fn draw_spine_title(painter: &Painter, spine: Rect, title: &str) {
-    let font_size = (spine.width() * 0.58).clamp(8.0, 15.0);
-    let color = Color32::from_rgb(255, 250, 238);
+/// Snaps the spine title size to a small set of even pixel sizes. Egui caches
+/// galleys by the exact f32 point size, so unquantized per-book widths made
+/// every real spine a cache miss and re-laid out thousands of glyphs per frame.
+fn spine_font_size(spine_width: f32) -> f32 {
+    (((spine_width * 0.58).clamp(8.0, 15.0) * 0.5).round() * 2.0).clamp(8.0, 14.0)
+}
+
+const SPINE_TITLE_COLOR: Color32 = Color32::from_rgb(255, 250, 238);
+
+const SPINE_FONT_SIZES: [f32; 4] = [8.0, 10.0, 12.0, 14.0];
+
+/// Computes the cache key for a spine title. Returns `None` when the title has
+/// no drawable glyphs or the spine is too small to fit any.
+fn spine_text_key(
+    book_id: u64,
+    title: &str,
+    spine: Rect,
+    font_size: f32,
+    row_height: f32,
+) -> Option<(SpineTextKey, f32)> {
+    let font_size_px = font_size as u32;
     if spine_title_rotates(title) {
-        let font_id = FontId::proportional(font_size);
-        let max_length = (spine.height() - font_size * 1.8).max(font_size);
-        let galley = fit_rotated_galley(painter, title.trim(), &font_id, color, max_length);
-        if galley.size().x > 0.0 {
-            let clip = spine.intersect(painter.clip_rect());
-            if clip.is_positive() {
-                painter
-                    .with_clip_rect(clip)
-                    .add(rotated_text_shape(spine.center(), galley, color));
-            }
+        if title.trim().is_empty() {
+            return None;
         }
-        return;
+        let max_length = (spine.height() - font_size * 1.8).max(font_size);
+        // Quantize to 4 logical px so continuous zooming reuses cached entries.
+        let extent = ((max_length.max(0.0) / 4.0).round() as u32 * 4).max(4);
+        Some((
+            SpineTextKey {
+                book_id,
+                font_size_px,
+                extent,
+                rotated: true,
+            },
+            0.0,
+        ))
+    } else {
+        let glyph_count = title.chars().filter(|c| !c.is_whitespace()).count();
+        if glyph_count == 0 {
+            return None;
+        }
+        let max_chars = ((spine.height() * 0.72) / row_height.max(1.0))
+            .floor()
+            .max(0.0) as usize;
+        if max_chars == 0 {
+            return None;
+        }
+        let extent = max_chars.min(glyph_count) as u32;
+        Some((
+            SpineTextKey {
+                book_id,
+                font_size_px,
+                extent,
+                rotated: false,
+            },
+            row_height,
+        ))
     }
-    // Stacked spine title in the upper part of the book.
-    let line_h = font_size * 1.08;
-    let max_chars = ((spine.height() * 0.72) / line_h).floor().max(0.0) as usize;
-    let title: Vec<char> = title
+}
+
+fn layout_vertical_galley(
+    painter: &Painter,
+    title: &str,
+    font_id: FontId,
+    color: Color32,
+    max_chars: usize,
+) -> Arc<Galley> {
+    let mut text = String::new();
+    for ch in title
         .chars()
         .filter(|c| !c.is_whitespace())
         .take(max_chars)
-        .collect();
-    let start_y = spine.top() + font_size * 0.9;
-    for (index, ch) in title.iter().enumerate() {
-        painter.text(
-            Pos2::new(spine.center().x, start_y + index as f32 * line_h),
-            Align2::CENTER_CENTER,
-            ch.to_string(),
-            FontId::proportional(font_size),
+    {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push(ch);
+    }
+    let mut job = LayoutJob::default();
+    job.halign = Align::Center;
+    job.wrap.max_width = f32::INFINITY;
+    job.append(
+        &text,
+        0.0,
+        TextFormat {
+            font_id,
             color,
-        );
+            ..Default::default()
+        },
+    );
+    painter.layout_job(job)
+}
+
+fn layout_spine_galley(painter: &Painter, title: &str, key: SpineTextKey) -> Arc<Galley> {
+    let font_size = key.font_size_px as f32;
+    let font_id = FontId::proportional(font_size);
+    if key.rotated {
+        fit_rotated_galley(
+            painter,
+            title.trim(),
+            &font_id,
+            SPINE_TITLE_COLOR,
+            key.extent as f32,
+        )
+    } else {
+        layout_vertical_galley(
+            painter,
+            title,
+            font_id,
+            SPINE_TITLE_COLOR,
+            key.extent as usize,
+        )
+    }
+}
+
+fn paint_spine_text(painter: &Painter, spine: Rect, key: SpineTextKey, entry: &SpineTextEntry) {
+    if !spine.intersects(painter.clip_rect()) || entry.galley.size().x <= 0.0 {
+        return;
+    }
+    let clip = spine.intersect(painter.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    if key.rotated {
+        painter
+            .with_clip_rect(clip)
+            .add(rotated_text_shape(spine.center(), entry.galley.clone(), SPINE_TITLE_COLOR));
+    } else {
+        let font_size = key.font_size_px as f32;
+        let start_y = spine.top() + font_size * 0.9 - entry.row_height * 0.5;
+        let pos = Pos2::new(spine.center().x - entry.galley.size().x * 0.5, start_y);
+        painter.with_clip_rect(clip).add(egui::Shape::Text(TextShape::new(
+            pos,
+            entry.galley.clone(),
+            SPINE_TITLE_COLOR,
+        )));
     }
 }
 
@@ -278,20 +461,35 @@ fn fit_rotated_galley(
         return full;
     }
     let chars: Vec<char> = text.chars().collect();
-    let mut keep = chars.len().saturating_sub(1);
-    loop {
+    let candidate = |keep: usize| {
         let mut candidate: String = chars[..keep].iter().collect();
         let trimmed_len = candidate.trim_end().len();
         candidate.truncate(trimmed_len);
         if keep > 0 {
             candidate.push('…');
         }
-        let galley = painter.layout_no_wrap(candidate, font_id.clone(), color);
-        if galley.size().x <= max_length || keep == 0 {
-            return galley;
+        candidate
+    };
+    // Binary-search the longest prefix that fits instead of relayouting every
+    // shorter prefix (O(n^2) layouts for long English titles).
+    let mut lo = 0usize;
+    let mut hi = chars.len().saturating_sub(1);
+    let mut best: Option<Arc<Galley>> = None;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let galley = painter.layout_no_wrap(candidate(mid), font_id.clone(), color);
+        if galley.size().x <= max_length {
+            best = Some(galley);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
         }
-        keep -= 1;
     }
+    best.unwrap_or_else(|| {
+        painter.layout_no_wrap(candidate(0), font_id.clone(), color)
+    })
 }
 
 /// Builds a single-line text shape rotated 90 degrees clockwise and centered
@@ -307,8 +505,97 @@ fn rotated_text_shape(center: Pos2, galley: Arc<Galley>, color: Color32) -> egui
     egui::Shape::Text(TextShape::new(pos, galley, color).with_angle(angle))
 }
 
+struct SpineDraw<'a> {
+    rect: Rect,
+    book_id: u64,
+    title: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spine_titles(
+    ctx: &Context,
+    painter: &Painter,
+    cache: &mut L2SpineTextCache,
+    shelf_id: u64,
+    revision: u64,
+    spines: &[SpineDraw<'_>],
+    row_height_for: &impl Fn(f32) -> f32,
+    budget: Duration,
+) {
+    if spines.is_empty() {
+        return;
+    }
+    let mut entries: Vec<Option<(SpineTextKey, SpineTextEntry)>> =
+        Vec::with_capacity(spines.len());
+    let mut missing: Vec<(usize, SpineTextKey, f32)> = Vec::new();
+    {
+        let shelf_cache = cache.shelf_mut(shelf_id, revision);
+        for (index, spine) in spines.iter().enumerate() {
+            let font_size = spine_font_size(spine.rect.width());
+            let row_height = row_height_for(font_size);
+            let Some((key, row_height)) =
+                spine_text_key(spine.book_id, spine.title, spine.rect, font_size, row_height)
+            else {
+                entries.push(None);
+                continue;
+            };
+            match shelf_cache.entries.get(&key) {
+                Some(entry) => entries.push(Some((key, entry.clone()))),
+                None => {
+                    entries.push(None);
+                    missing.push((index, key, row_height));
+                }
+            }
+        }
+    }
+
+    for (spine, entry) in spines.iter().zip(entries.iter()) {
+        if let Some((key, entry)) = entry {
+            paint_spine_text(painter, spine.rect, *key, entry);
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+
+    // Stream missing titles within a small per-frame budget so entering or
+    // zooming a large shelf never blocks the UI thread on one massive frame.
+    let started = Instant::now();
+    let mut built: Vec<(SpineTextKey, SpineTextEntry)> = Vec::new();
+    let mut remaining = false;
+    for (processed, (index, key, row_height)) in missing.into_iter().enumerate() {
+        if processed > 0 && started.elapsed() >= budget {
+            remaining = true;
+            break;
+        }
+        let spine = &spines[index];
+        let galley = layout_spine_galley(painter, spine.title, key);
+        let entry = SpineTextEntry {
+            galley,
+            row_height,
+        };
+        paint_spine_text(painter, spine.rect, key, &entry);
+        built.push((key, entry));
+    }
+    for (key, entry) in built {
+        cache.insert(shelf_id, revision, key, entry);
+    }
+    if remaining {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+}
+
 /// Draws the L2 bookshelf screen for the currently selected shelf.
-pub fn draw(ctx: &Context, controller: &WorkspaceController) {
+pub fn draw(ctx: &Context, controller: &WorkspaceController, cache: &mut L2SpineTextCache) {
+    draw_with_budget(ctx, controller, cache, SPINE_TEXT_FRAME_BUDGET);
+}
+
+fn draw_with_budget(
+    ctx: &Context,
+    controller: &WorkspaceController,
+    cache: &mut L2SpineTextCache,
+    budget: Duration,
+) {
     let screen = ctx.screen_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Background,
@@ -386,7 +673,22 @@ pub fn draw(ctx: &Context, controller: &WorkspaceController) {
         SHELF_WOOD_DARK,
     );
 
+    let row_heights: [(f32, f32); 4] = SPINE_FONT_SIZES.map(|size| {
+        let height = ctx
+            .fonts(|fonts| fonts.row_height(&FontId::proportional(size)))
+            .max(1.0);
+        (size, height)
+    });
+    let row_height_for = |size: f32| {
+        row_heights
+            .iter()
+            .find(|(candidate, _)| *candidate == size)
+            .map(|(_, height)| *height)
+            .unwrap_or(size * 1.2)
+    };
+
     let highlighted = controller.highlighted_book_id.and_then(|id| u64::try_from(id).ok());
+    let mut spine_draws: Vec<SpineDraw<'_>> = Vec::new();
     for slot in &layout.slots {
         let cell = map_rect(slot.origin_x_px, slot.origin_y_px, slot.width_px, slot.height_px);
         // Recessed dark interior with a lighter bottom lip.
@@ -417,9 +719,11 @@ pub fn draw(ctx: &Context, controller: &WorkspaceController) {
             let fraction = (height_mm / cell_height_mm).clamp(0.35, 0.96);
             let top = slot.origin_y_px + slot.height_px * (1.0 - fraction);
             let spine = map_rect(x, top, span.width_px().max(1.0), slot.height_px * fraction);
-            let color = controller
-                .catalog
-                .book(span.book_id as i64)
+            if !spine.intersects(painter.clip_rect()) {
+                continue;
+            }
+            let book = controller.catalog.book(span.book_id as i64);
+            let color = book
                 .and_then(|book| parse_srgb_hex(&book.color_hex))
                 .unwrap_or(base_color);
             painter.rect_filled(spine, 1.0, book_spine_color(color, span.book_id));
@@ -440,11 +744,26 @@ pub fn draw(ctx: &Context, controller: &WorkspaceController) {
             }
             // Spine title: CJK-only titles stack upright glyphs; English and
             // mixed Chinese-English titles rotate 90 degrees clockwise.
-            if let Some(book) = controller.catalog.book(span.book_id as i64) {
-                draw_spine_title(&painter, spine, &book.title);
+            if let Some(book) = book {
+                spine_draws.push(SpineDraw {
+                    rect: spine,
+                    book_id: span.book_id,
+                    title: &book.title,
+                });
             }
         }
     }
+
+    draw_spine_titles(
+        ctx,
+        &painter,
+        cache,
+        layout.shelf_id,
+        controller.catalog.revision(),
+        &spine_draws,
+        &row_height_for,
+        budget,
+    );
 
     // Soft edge vignette strips.
     painter.rect_filled(
@@ -465,6 +784,127 @@ mod tests {
 
     fn viewport() -> Rect {
         Rect::from_min_size(Pos2::ZERO, egui::vec2(1360.0, 910.0))
+    }
+
+    #[test]
+    fn spine_font_size_is_quantized_to_bounded_even_sizes() {
+        let mut sizes: Vec<f32> = (0..=100)
+            .map(|width| spine_font_size(width as f32 * 0.5))
+            .collect();
+        sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        sizes.dedup();
+        assert!(sizes.len() <= 4, "unbounded spine sizes: {sizes:?}");
+        assert_eq!(sizes.first().copied(), Some(8.0));
+        assert!(sizes.iter().all(|size| (size * 0.5).fract() == 0.0));
+    }
+
+    fn count_text_in_shape(shape: &egui::Shape) -> usize {
+        match shape {
+            egui::Shape::Text(_) => 1,
+            egui::Shape::Vec(children) => children.iter().map(count_text_in_shape).sum(),
+            _ => 0,
+        }
+    }
+
+    fn count_text_shapes(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        shapes
+            .iter()
+            .map(|clipped| count_text_in_shape(&clipped.shape))
+            .sum()
+    }
+
+    #[test]
+    fn stacked_cjk_spine_title_uses_one_cached_text_shape() {
+        let ctx = Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1360.0, 910.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::new("stacked_spine_test"),
+                ));
+                let spine = Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(18.0, 300.0));
+                let font_size = spine_font_size(spine.width());
+                let row_height = painter
+                    .ctx()
+                    .fonts(|fonts| fonts.row_height(&FontId::proportional(font_size)))
+                    .max(1.0);
+                let (key, row_height) =
+                    spine_text_key(1, "黑暗物质三部曲", spine, font_size, row_height)
+                        .expect("title key");
+                let entry = SpineTextEntry {
+                    galley: layout_spine_galley(&painter, "黑暗物质三部曲", key),
+                    row_height,
+                };
+                paint_spine_text(&painter, spine, key, &entry);
+            },
+        );
+        assert_eq!(count_text_shapes(&output.shapes), 1);
+    }
+
+    #[test]
+    fn spine_titles_stream_and_are_reused_from_cache() {
+        use crate::db::BookEntity;
+        use crate::ui::{LibraryCatalog, WorkspaceController};
+
+        let books: Vec<BookEntity> = (0..12)
+            .map(|index| {
+                let mut book = BookEntity::default();
+                book.book_id = 100 + index;
+                book.title = format!("Streaming Book {index}");
+                book.author = "Author".to_owned();
+                book.category_id = 1;
+                book.zone = "A".to_owned();
+                book.category_color_hex = "#D97706".to_owned();
+                book.spine_width_mm = 40;
+                book.spine_height_mm = 210;
+                book.status = "UNREAD".to_owned();
+                book.content_hash = format!("hash-{index}");
+                book.source_device = "test".to_owned();
+                book.imported_at = index;
+                book.updated_at = index;
+                book.sync_version = 1;
+                book
+            })
+            .collect();
+        let catalog = LibraryCatalog::from_records(books, Vec::new());
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = crate::ui_overlay::OverlayState::default();
+        controller.focus_category(1, &mut overlay).unwrap();
+        controller.advance(2.0);
+        let shelf_id = controller.deck.current_shelf_id();
+        let ctx = Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1360.0, 910.0))),
+            ..Default::default()
+        };
+        let mut cache = L2SpineTextCache::default();
+
+        // A zero budget builds at most one title per frame, so the shelf
+        // streams in gradually instead of stalling one frame.
+        let _ = ctx.run(input(), |ctx| {
+            draw_with_budget(ctx, &controller, &mut cache, Duration::ZERO)
+        });
+        assert_eq!(cache.len_for_shelf(shelf_id), 1);
+        for expected in 2..=12 {
+            let _ = ctx.run(input(), |ctx| {
+                draw_with_budget(ctx, &controller, &mut cache, Duration::ZERO)
+            });
+            assert_eq!(cache.len_for_shelf(shelf_id), expected);
+        }
+
+        // Once warm, a redraw resolves every title from the cache.
+        let before = cache.len_for_shelf(shelf_id);
+        let output = ctx.run(input(), |ctx| {
+            draw_with_budget(ctx, &controller, &mut cache, Duration::ZERO)
+        });
+        assert_eq!(cache.len_for_shelf(shelf_id), before);
+        assert_eq!(before, 12);
+        // 12 spine titles plus the two status-bar texts.
+        assert_eq!(count_text_shapes(&output.shapes), 14);
     }
 
     #[test]

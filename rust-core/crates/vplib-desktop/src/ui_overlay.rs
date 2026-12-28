@@ -14,6 +14,7 @@ use winit::window::Window;
 use crate::db::Database;
 use crate::gpu_host::GpuHost;
 use crate::scene_pass::ScenePass;
+use crate::ui::l2_shelf::L2SpineTextCache;
 use crate::ui::settings_dialog::StorageLocations;
 use crate::ui::{
     BookDetailState, CategoryPanelState, ReaderHud, ServiceDeskState, SyncDialogAction,
@@ -175,6 +176,7 @@ pub struct UiOverlay {
     winit_state: egui_winit::State,
     renderer: egui_wgpu::Renderer,
     scene: ScenePass,
+    l2_spine_cache: L2SpineTextCache,
 }
 
 impl UiOverlay {
@@ -213,6 +215,7 @@ impl UiOverlay {
             winit_state,
             renderer,
             scene,
+            l2_spine_cache: L2SpineTextCache::default(),
         }
     }
 
@@ -236,6 +239,7 @@ impl UiOverlay {
         let mut actions = Vec::new();
         let mut workspace_actions = Vec::new();
         let ctx = self.context.clone();
+        let l2_spine_cache = &mut self.l2_spine_cache;
         let full_output = ctx.run(raw_input, |ui_ctx| {
             draw_overlay_static(
                 ui_ctx,
@@ -246,6 +250,7 @@ impl UiOverlay {
                 device_id,
                 &mut actions,
                 &mut workspace_actions,
+                l2_spine_cache,
             );
         });
         self.winit_state
@@ -388,6 +393,7 @@ impl UiOverlay {
 /// Draws the control bar and all workspace overlays (service desk, category
 /// legend, pinned shelf and pulled-book detail card).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_overlay_static(
     ctx: &Context,
     state: &mut OverlayState,
@@ -397,6 +403,7 @@ fn draw_overlay_static(
     device_id: &str,
     actions: &mut Vec<OverlayAction>,
     workspace_actions: &mut Vec<WorkspaceAction>,
+    l2_spine_cache: &mut L2SpineTextCache,
 ) {
     if controller.scene.state() == SceneState::ReadingL3 {
         reader.draw(ctx, database, device_id);
@@ -406,7 +413,7 @@ fn draw_overlay_static(
         controller.scene.state(),
         SceneState::ShelfViewL2 | SceneState::BookPulledOut | SceneState::OpeningBook
     ) {
-        crate::ui::l2_shelf::draw(ctx, controller);
+        crate::ui::l2_shelf::draw(ctx, controller, l2_spine_cache);
     }
 
     let frame = Frame::window(&ctx.style())
