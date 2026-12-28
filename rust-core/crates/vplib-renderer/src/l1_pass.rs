@@ -14,6 +14,8 @@ use vplib_scene::{
 };
 
 use crate::l1_labels::{L1LabelVertex, ShelfLabelAtlas};
+use crate::material_cache::LibraryMaterials;
+use crate::pbr::GpuPbrMaterials;
 
 /// Bright gold used for the selected shelf/landmark outline.
 pub const HIGHLIGHT_GOLD_SRGB: [u8; 3] = [255, 222, 89];
@@ -81,6 +83,12 @@ impl L1Vertex {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct L1Uniforms {
     view_proj: [[f32; 4]; 4],
+    /// Near-plane point on the camera ray (`[x, y, z, 1]`) used to orient
+    /// two-sided flat faces for lighting.
+    view_origin: [f32; 4],
+    /// `[target_is_srgb, 0, 0, 0]` so the PBR shader can encode for linear
+    /// swapchains without changing the CPU-side colour contract.
+    params: [f32; 4],
 }
 
 fn srgb_to_linear_channel(channel: u8) -> f32 {
@@ -705,6 +713,7 @@ pub struct L1Pass {
     label_vertex_count: u32,
     highlighted: Option<HitTarget>,
     target_is_srgb: bool,
+    pbr: GpuPbrMaterials,
 }
 
 impl L1Pass {
@@ -753,7 +762,7 @@ impl L1Pass {
                 label: Some("l1-overview-bind-group-layout"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -763,9 +772,10 @@ impl L1Pass {
                 }],
             },
         );
+        let pbr = GpuPbrMaterials::default_fallback(device, queue);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("l1-overview-pipeline-layout"),
-            bind_group_layouts: &[&bind_group_layout],
+            bind_group_layouts: &[&bind_group_layout, pbr.layout()],
             push_constant_ranges: &[],
         });
 
@@ -1041,12 +1051,32 @@ impl L1Pass {
             label_vertex_count,
             highlighted: None,
             target_is_srgb,
+            pbr,
         }
     }
 
+    /// Replaces the 1x1 fallback textures with the procedurally baked PBR
+    /// shelf-wood and book-cover maps (T48/T49 hot swap).
+    pub fn set_library_materials(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &LibraryMaterials,
+    ) -> Result<(), crate::pbr::PbrMaterialError> {
+        self.pbr.replace_with_library(device, queue, materials)
+    }
+
     pub fn update_view_projection(&self, queue: &wgpu::Queue, view_proj: Mat4) {
+        let inverse = view_proj.inverse();
+        let origin = if inverse.is_finite() {
+            inverse.project_point3(Vec3::ZERO)
+        } else {
+            Vec3::ZERO
+        };
         let uniforms = L1Uniforms {
             view_proj: view_proj.to_cols_array_2d(),
+            view_origin: [origin.x, origin.y, origin.z, 1.0],
+            params: [if self.target_is_srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -1096,6 +1126,7 @@ impl L1Pass {
     pub fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, self.pbr.bind_group(), &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw(0..self.vertex_count, 0..1);
         if let (Some(pipeline), Some(bind_group), Some(buffer)) = (
@@ -1113,6 +1144,7 @@ impl L1Pass {
         if self.highlight_vertex_count > 0 {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, self.pbr.bind_group(), &[]);
             pass.set_vertex_buffer(0, self.highlight_buffer.slice(..));
             pass.draw(0..self.highlight_vertex_count, 0..1);
         }

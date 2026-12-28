@@ -11,7 +11,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use vplib_scene::{Aabb, Zone};
 
+use crate::material_cache::LibraryMaterials;
 use crate::mesh::{build_book_spine_mesh, Mesh, MeshVertex};
+use crate::pbr::{GpuPbrMaterials, PbrMaterialError};
 
 /// Bit 0: reading state — draws the red/gold bookmark ribbon at the spine top.
 pub const SPINE_FLAG_READING_RIBBON: u32 = 1 << 0;
@@ -68,7 +70,9 @@ pub struct SpineInstanceRaw {
     pub color: [f32; 4],
     pub atlas_uv_offset: [f32; 2],
     pub flags: u32,
-    pub _padding: u32,
+    /// Cover-atlas cell index `0..=3` (old leather, smooth calf, silk velvet,
+    /// velour) selecting which quadrant of the 2x2 PBR cover atlas is sampled.
+    pub material_id: u32,
 }
 
 impl SpineInstanceRaw {
@@ -85,8 +89,14 @@ impl SpineInstanceRaw {
             color: color_rgba,
             atlas_uv_offset,
             flags: flags & SPINE_FLAG_ALL,
-            _padding: 0,
+            material_id: 0,
         }
+    }
+
+    /// Assigns the cover-atlas material cell (`0..=3`) sampled on the spine.
+    pub fn with_material_id(mut self, material_id: u32) -> Self {
+        self.material_id = material_id & 0b11;
+        self
     }
 
     pub fn model_matrix(&self) -> Mat4 {
@@ -115,7 +125,7 @@ impl SpineInstanceRaw {
     /// Instance step-mode vertex layout; locations continue after the mesh's
     /// position/normal/UV locations 0..=2.
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
-        const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+        const ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
             3 => Float32x4,
             4 => Float32x4,
             5 => Float32x4,
@@ -123,7 +133,8 @@ impl SpineInstanceRaw {
             7 => Float32x4,
             8 => Float32x4,
             9 => Float32x2,
-            10 => Uint32
+            10 => Uint32,
+            11 => Uint32
         ];
         wgpu::VertexBufferLayout {
             array_stride: size_of::<Self>() as wgpu::BufferAddress,
@@ -386,15 +397,22 @@ pub struct SpineRenderPass {
     instance_capacity: u32,
     uploaded_instances: u32,
     draw_calls: u32,
+    pbr: GpuPbrMaterials,
+    target_is_srgb: bool,
 }
 
 impl SpineRenderPass {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        Self::with_capacity(device, target_format, DEFAULT_INSTANCE_CAPACITY)
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        Self::with_capacity(device, queue, target_format, DEFAULT_INSTANCE_CAPACITY)
     }
 
     pub fn with_capacity(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         instance_capacity: u32,
     ) -> Self {
@@ -428,10 +446,11 @@ impl SpineRenderPass {
                     count: None,
                 }],
             });
+        let pbr = GpuPbrMaterials::default_fallback(device, queue);
         let pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("book-spine-pipeline-layout"),
-                bind_group_layouts: &[&bind_group_layout],
+                bind_group_layouts: &[&bind_group_layout, pbr.layout()],
                 push_constant_ranges: &[],
             });
 
@@ -529,7 +548,19 @@ impl SpineRenderPass {
             instance_capacity,
             uploaded_instances: 0,
             draw_calls: 0,
+            target_is_srgb: target_format.is_srgb(),
+            pbr,
         }
+    }
+
+    /// Replaces the 1x1 fallback textures with the baked PBR material set.
+    pub fn set_library_materials(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &LibraryMaterials,
+    ) -> Result<(), PbrMaterialError> {
+        self.pbr.replace_with_library(device, queue, materials)
     }
 
     /// Uploads the view-projection/camera/time uniforms for this frame.
@@ -548,7 +579,12 @@ impl SpineRenderPass {
                 camera_position.z,
                 1.0,
             ],
-            time_info: [time_seconds, 0.0, 0.0, 0.0],
+            time_info: [
+                time_seconds,
+                if self.target_is_srgb { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -600,6 +636,7 @@ impl SpineRenderPass {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, self.pbr.bind_group(), &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -697,9 +734,9 @@ mod tests {
         assert_eq!(layout.array_stride, 112);
         assert_eq!(layout.step_mode, wgpu::VertexStepMode::Instance);
         let offsets: Vec<u64> = layout.attributes.iter().map(|a| a.offset).collect();
-        assert_eq!(offsets, vec![0, 16, 32, 48, 64, 80, 96, 104]);
+        assert_eq!(offsets, vec![0, 16, 32, 48, 64, 80, 96, 104, 108]);
         let locations: Vec<u32> = layout.attributes.iter().map(|a| a.shader_location).collect();
-        assert_eq!(locations, vec![3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(locations, vec![3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
         let model = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
         let instance = SpineInstanceRaw::new(
@@ -718,6 +755,10 @@ mod tests {
         assert!(instance.has_flag(SPINE_FLAG_READING_RIBBON));
         assert!(instance.has_flag(SPINE_FLAG_READ_GLOW));
         assert!(instance.has_flag(SPINE_FLAG_SEARCH_HIGHLIGHT));
+        assert_eq!(instance.material_id, 0);
+        let velour = instance.with_material_id(3);
+        assert_eq!(velour.material_id, 3);
+        assert_eq!(velour.with_material_id(7).material_id, 3);
     }
 
     #[test]

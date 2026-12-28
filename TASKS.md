@@ -7,19 +7,6 @@
 
 ---
 
-### [ ] T48：接入 `vplib-renderer` GPU 渲染管线与 PBR 着色器绑定
-- **目标文件**：
-  - `rust-core/crates/vplib-renderer/src/pipeline.rs`（或现有 3D 场景渲染管线模块）
-  - `rust-core/crates/vplib-renderer/src/shaders/*.wgsl`（书架与书本实例化渲染 Shader）
-- **具体动作**：
-  1. 在 `wgpu` 初始化阶段将 `BakedPbrMaps` 上传为 `wgpu::Texture`（`Albedo` 使用 `Rgba8UnormSrgb`，`Normal` 与 `Roughness` 使用 `Rgba8Unorm` / `R8Unorm`），并开启各向异性过滤采样器（`anisotropy_clamp: 4` 或按设备能力降级）。
-  2. 更新 3D 书架与书本实例化渲染的 `BindGroupLayout`，绑定程序化生成的 Albedo、Normal、Roughness 贴图。
-  3. 修改 WGSL 片元着色器：利用切线空间法线贴图（TBN）扰动表面法线，结合粗糙度贴图计算微表面高光（GGX/Blinn-Phong），并根据实例的材质 ID 偏移 UV 采样四宫格书封图集。
-- **验收标准**：
-  - 运行 `cargo check --workspace` 与 Windows 端 `vplib-desktop` 实机启动，L1/L2 视角下书架呈现清晰木纹与法线凹凸光影，书脊呈现皮革/布艺肌理，无 `wgpu` Validation Error。
-
----
-
 ### [ ] T49：添加异步后台加载与低配设备降级开关
 - **目标文件**：
   - `rust-core/crates/vplib-renderer/src/lib.rs`

@@ -82,7 +82,6 @@ struct DesktopApp {
     sync_service: Option<SyncService>,
     material_cache_dir: PathBuf,
     material_bake: Option<JoinHandle<Option<vplib_renderer::LibraryMaterials>>>,
-    #[allow(dead_code)]
     materials: Option<vplib_renderer::LibraryMaterials>,
     last_frame: Instant,
 }
@@ -759,6 +758,11 @@ impl DesktopApp {
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
         self.poll_material_bake();
+        if let Some(materials) = self.materials.take() {
+            if let (Some(gpu), Some(ui)) = (self.gpu.as_ref(), self.ui.as_mut()) {
+                ui.set_library_materials(gpu.device(), gpu.queue(), &materials);
+            }
+        }
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_frame)

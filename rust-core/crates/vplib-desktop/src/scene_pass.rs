@@ -60,6 +60,16 @@ impl ScenePass {
         &self.depth_view
     }
 
+    /// Uploads the baked PBR shelf-wood map and swaps it into the L1 pass.
+    pub fn set_library_materials(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &vplib_renderer::LibraryMaterials,
+    ) -> Result<(), vplib_renderer::PbrMaterialError> {
+        self.l1.set_library_materials(device, queue, materials)
+    }
+
     /// Updates the camera matrix and selected-shelf highlight for this frame.
     pub fn prepare(
         &mut self,

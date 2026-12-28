@@ -219,6 +219,18 @@ impl UiOverlay {
         }
     }
 
+    /// Binds the procedurally baked PBR material textures (T48).
+    pub fn set_library_materials(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &vplib_renderer::LibraryMaterials,
+    ) {
+        if let Err(error) = self.scene.set_library_materials(device, queue, materials) {
+            eprintln!("[ConiLibrary] warning: PBR material upload failed: {error}");
+        }
+    }
+
     /// Routes native window events into egui.
     pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) {
         let _ = self.winit_state.on_window_event(window, event);

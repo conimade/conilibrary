@@ -12,6 +12,7 @@ pub mod loop_runner;
 pub mod material_cache;
 pub mod material_synth;
 pub mod mesh;
+pub mod pbr;
 pub mod quality;
 
 pub use atlas::{
@@ -49,6 +50,15 @@ pub use material_cache::{
 };
 pub use material_synth::{
     bake_book_cover_atlas, bake_shelf_wood, BakedPbrMaps,
+};
+pub use pbr::{
+    albedo_texture_format, cover_atlas_cell_origin, create_pbr_bind_group_layout,
+    normal_texture_format, roughness_texture_format, validate_baked_maps, GpuPbrMaterials,
+    PbrMaterialError, COVER_ATLAS_CELLS, MATERIAL_ID_OLD_LEATHER, MATERIAL_ID_SILK_VELVET,
+    MATERIAL_ID_SMOOTH_CALF, MATERIAL_ID_VELOUR, PBR_ANISOTROPY_CLAMP, PBR_BINDING_COVER_ALBEDO,
+    PBR_BINDING_COVER_NORMAL, PBR_BINDING_COVER_ROUGHNESS, PBR_BINDING_COVER_SAMPLER,
+    PBR_BINDING_WOOD_ALBEDO, PBR_BINDING_WOOD_NORMAL, PBR_BINDING_WOOD_ROUGHNESS,
+    PBR_BINDING_WOOD_SAMPLER, PBR_BIND_GROUP_INDEX,
 };
 pub use mesh::{
     build_book_spine_mesh, build_shelf_frame_mesh, shelf_cell_bounds, Mesh, MeshError,
