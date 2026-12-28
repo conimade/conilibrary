@@ -25,7 +25,6 @@ mod window_state;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -81,8 +80,9 @@ struct DesktopApp {
     import_service: ImportService,
     sync_service: Option<SyncService>,
     material_cache_dir: PathBuf,
-    material_bake: Option<JoinHandle<Option<vplib_renderer::LibraryMaterials>>>,
-    materials: Option<vplib_renderer::LibraryMaterials>,
+    material_loader: vplib_renderer::AsyncMaterialLoader,
+    material_preset: vplib_renderer::MaterialPreset,
+    material_applied_preset: Option<vplib_renderer::MaterialPreset>,
     last_frame: Instant,
 }
 
@@ -148,39 +148,22 @@ impl DesktopApp {
             crate::ui::reader_hud::ReaderSettingsStore::default_path(),
         ));
         let material_cache_dir = default_tex_cache_dir();
-        let material_bake_dir = material_cache_dir.clone();
-        let material_bake = std::thread::Builder::new()
-            .name("conilibrary-material-bake".to_string())
-            .spawn(move || {
-                match vplib_renderer::load_or_bake_materials(
-                    &material_bake_dir,
-                    vplib_renderer::MaterialQuality::Desktop,
-                ) {
-                    Ok(materials) => {
-                        eprintln!(
-                            "[ConiLibrary] PBR materials ready ({} shelf_wood={}x{}, cover_atlas={}x{})",
-                            materials.quality.as_str(),
-                            materials.shelf_wood.width,
-                            materials.shelf_wood.height,
-                            materials.book_cover_atlas.width,
-                            materials.book_cover_atlas.height,
-                        );
-                        Some(materials)
-                    }
-                    Err(error) => {
-                        eprintln!("[ConiLibrary] warning: PBR material bake failed: {error}");
-                        None
-                    }
-                }
-            })
-            .ok();
+        let material_proxy = event_proxy.clone();
+        let mut material_loader = vplib_renderer::AsyncMaterialLoader::with_wake(move || {
+            let _ = material_proxy.send_event(());
+        });
+        let material_preset = vplib_renderer::MaterialPreset::HighPbr;
+        material_loader.request(material_preset, material_cache_dir.clone());
+        let mut overlay_state = OverlayState::default();
+        overlay_state.material_preset = material_preset;
+        overlay_state.material_bake_pending = true;
         Ok(Self {
             window: None,
             state,
             store,
             gpu: None,
             ui: None,
-            overlay_state: OverlayState::default(),
+            overlay_state,
             modifiers: Modifiers::default(),
             controller,
             database,
@@ -197,38 +180,70 @@ impl DesktopApp {
             import_service,
             sync_service,
             material_cache_dir,
-            material_bake,
-            materials: None,
+            material_loader,
+            material_preset,
+            material_applied_preset: None,
             last_frame: Instant::now(),
         })
     }
 
-    /// Collects the background PBR material bake result once ready.
-    fn poll_material_bake(&mut self) {
-        let finished = self
-            .material_bake
-            .as_ref()
-            .is_some_and(|handle| handle.is_finished());
-        if !finished {
-            return;
-        }
-        if let Some(handle) = self.material_bake.take() {
-            match handle.join() {
-                Ok(Some(materials)) => self.materials = Some(materials),
-                Ok(None) => {
+    /// Applies the newest completed background material request, if any.
+    /// Superseded requests are discarded by the loader; uploads swap the bind
+    /// group in place without clearing the current frame.
+    fn apply_ready_materials(&mut self) -> bool {
+        let mut any_result = false;
+        while let Some(loaded) = self.material_loader.poll() {
+            any_result = true;
+            match loaded.result {
+                Ok(materials) => {
                     eprintln!(
-                        "[ConiLibrary] warning: PBR materials unavailable for {}",
-                        self.material_cache_dir.display()
+                        "[ConiLibrary] PBR materials ready ({} shelf_wood={}x{}, cover_atlas={}x{})",
+                        materials.preset.label(),
+                        materials.shelf_wood.width,
+                        materials.shelf_wood.height,
+                        materials.book_cover_atlas.width,
+                        materials.book_cover_atlas.height,
                     );
+                    if let (Some(gpu), Some(ui)) = (self.gpu.as_ref(), self.ui.as_mut()) {
+                        ui.set_library_materials(gpu.device(), gpu.queue(), &materials);
+                    }
+                    self.material_applied_preset = Some(loaded.preset);
+                    self.overlay_state.status_message =
+                        Some(format!("材质档位已切换：{}", loaded.preset.label()));
                 }
-                Err(_) => {
+                Err(error) => {
                     eprintln!(
-                        "[ConiLibrary] warning: PBR material bake worker panicked for {}",
+                        "[ConiLibrary] warning: PBR material bake failed for {}: {error}",
                         self.material_cache_dir.display()
                     );
+                    self.overlay_state.status_message =
+                        Some(format!("材质准备失败，继续使用当前画面：{error}"));
                 }
             }
         }
+        self.overlay_state.material_bake_pending = self.material_loader.is_pending();
+        any_result
+    }
+
+    fn set_material_preset(
+        &mut self,
+        preset: vplib_renderer::MaterialPreset,
+        window: &Window,
+    ) {
+        self.overlay_state.material_preset = preset;
+        if self.material_preset == preset
+            && (self.material_loader.is_pending()
+                || self.material_applied_preset == Some(preset))
+        {
+            return;
+        }
+        self.material_preset = preset;
+        self.overlay_state.material_bake_pending = true;
+        self.overlay_state.status_message =
+            Some(format!("正在后台准备材质：{}...", preset.label()));
+        self.material_loader
+            .request(preset, self.material_cache_dir.clone());
+        window.request_redraw();
     }
 
     fn build_window_attributes(&self, event_loop: &ActiveEventLoop) -> WindowAttributes {
@@ -335,6 +350,9 @@ impl DesktopApp {
                 self.submit_import(paths, &window);
             }
             OverlayAction::Sync(action) => self.apply_sync_action(action, &window),
+            OverlayAction::SetMaterialPreset(preset) => {
+                self.set_material_preset(preset, &window);
+            }
         }
     }
 
@@ -757,12 +775,7 @@ impl DesktopApp {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
-        self.poll_material_bake();
-        if let Some(materials) = self.materials.take() {
-            if let (Some(gpu), Some(ui)) = (self.gpu.as_ref(), self.ui.as_mut()) {
-                ui.set_library_materials(gpu.device(), gpu.queue(), &materials);
-            }
-        }
+        self.apply_ready_materials();
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_frame)
@@ -997,6 +1010,9 @@ impl DesktopApp {
 impl ApplicationHandler<()> for DesktopApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         if let Some(window) = self.window.clone() {
+            if self.apply_ready_materials() {
+                window.request_redraw();
+            }
             self.drain_import_events(&window);
             self.drain_sync_events(&window);
         }

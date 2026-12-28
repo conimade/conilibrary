@@ -33,6 +33,8 @@ pub enum OverlayAction {
     RequestImport,
     RequestImportFolder,
     Sync(SyncDialogAction),
+    /// Switches the PBR material tier at runtime (T49).
+    SetMaterialPreset(vplib_renderer::MaterialPreset),
 }
 
 /// Snapshot of host state rendered by the overlay.
@@ -45,6 +47,10 @@ pub struct OverlayState {
     pub settings_open: bool,
     /// Resolved user-data paths displayed by the settings dialog.
     pub storage: StorageLocations,
+    /// Selected material preset shown by the settings dialog (T49).
+    pub material_preset: vplib_renderer::MaterialPreset,
+    /// True while a material preset bake/cache load is running off-thread.
+    pub material_bake_pending: bool,
     pub status_message: Option<String>,
     /// Service-desk search field state (query, search scope, focus request).
     pub search: ServiceDeskState,
@@ -125,6 +131,8 @@ impl Default for OverlayState {
             sync_open: false,
             settings_open: false,
             storage: StorageLocations::default(),
+            material_preset: vplib_renderer::MaterialPreset::HighPbr,
+            material_bake_pending: false,
             status_message: None,
             search: ServiceDeskState::default(),
             category_panel: CategoryPanelState::default(),
@@ -522,7 +530,15 @@ fn draw_overlay_static(
     crate::ui::sync_dialog::draw(ctx, state.sync_open, &mut state.sync, &mut sync_actions);
     actions.extend(sync_actions.into_iter().map(OverlayAction::Sync));
 
-    crate::ui::settings_dialog::draw(ctx, &mut state.settings_open, &state.storage);
+    if let Some(preset) = crate::ui::settings_dialog::draw(
+        ctx,
+        &mut state.settings_open,
+        &state.storage,
+        state.material_preset,
+        state.material_bake_pending,
+    ) {
+        actions.push(OverlayAction::SetMaterialPreset(preset));
+    }
 
     if let Some(message) = &state.status_message {
         egui::Area::new(Id::new("conilibrary_status_toast"))

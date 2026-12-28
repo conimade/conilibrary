@@ -10,6 +10,7 @@ pub mod l1_labels;
 pub mod l1_pass;
 pub mod loop_runner;
 pub mod material_cache;
+pub mod material_loader;
 pub mod material_synth;
 pub mod mesh;
 pub mod pbr;
@@ -43,11 +44,13 @@ pub use loop_runner::{
 };
 pub use material_cache::{
     book_cover_cache_file_name, decode_material_cache, load_material_cache,
-    load_or_bake_materials, material_cache_path, material_version_hash,
-    shelf_wood_cache_file_name, write_material_cache, write_tmp_and_rename, LibraryMaterials,
-    MaterialCacheError, MaterialCacheHeader, MaterialQuality, BOOK_COVER_SEED,
-    MATERIAL_CACHE_MAGIC, MATERIAL_CACHE_SCHEMA, MATERIAL_VERSION_TAG, SHELF_WOOD_SEED,
+    load_or_bake_materials, load_or_bake_materials_preset, material_cache_path,
+    material_version_hash, shelf_wood_cache_file_name, write_material_cache,
+    write_tmp_and_rename, LibraryMaterials, MaterialCacheError, MaterialCacheHeader,
+    MaterialPreset, MaterialQuality, BOOK_COVER_SEED, MATERIAL_CACHE_MAGIC,
+    MATERIAL_CACHE_SCHEMA, MATERIAL_VERSION_TAG, SHELF_WOOD_SEED,
 };
+pub use material_loader::{AsyncMaterialLoader, LoadedMaterials};
 pub use material_synth::{
     bake_book_cover_atlas, bake_shelf_wood, BakedPbrMaps,
 };

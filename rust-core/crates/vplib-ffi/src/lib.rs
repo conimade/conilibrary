@@ -33,8 +33,9 @@ pub fn load_android_library_materials(
     quality: &str,
 ) -> Result<vplib_renderer::LibraryMaterials, String> {
     let cache_dir = android_material_cache_dir(context_cache_dir);
-    let quality = vplib_renderer::MaterialQuality::parse(quality);
-    vplib_renderer::load_or_bake_materials(&cache_dir, quality).map_err(|error| error.to_string())
+    let preset = vplib_renderer::MaterialPreset::parse(quality);
+    vplib_renderer::load_or_bake_materials_preset(&cache_dir, preset)
+        .map_err(|error| error.to_string())
 }
 
 /// Active UniFFI runtime object exposed to Kotlin as `VplibRuntime`.

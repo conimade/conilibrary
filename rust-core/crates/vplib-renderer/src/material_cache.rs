@@ -38,6 +38,82 @@ pub const BOOK_COVER_SEED: u32 = 0x5EED_0002;
 const CHECKSUM_LEN: usize = 32;
 const HEADER_LEN: usize = 4 + 4 + CHECKSUM_LEN + 4 + 4 + 4 + 8 + CHECKSUM_LEN;
 
+/// User-selectable PBR material tier (T49).
+///
+/// The three tiers deliberately trade visual detail for startup / GPU cost:
+/// - `HighPbr`: full 2048 shelf wood + 1024-per-cell cover atlas (`Desktop`).
+/// - `Standard`: 1024 shelf wood + 512-per-cell cover atlas (`Mobile`).
+/// - `SolidColor`: no procedural bake or disk cache at all; 1x1 wood and 2x2
+///   flat-color cover maps uploaded directly to the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MaterialPreset {
+    /// 高精 PBR (desktop default).
+    #[default]
+    HighPbr,
+    /// 标准省电 (mobile / battery-friendly default).
+    Standard,
+    /// 纯色极速 (no bake, solid colors only).
+    SolidColor,
+}
+
+impl MaterialPreset {
+    /// Stable machine-readable slug.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            MaterialPreset::HighPbr => "high_pbr",
+            MaterialPreset::Standard => "standard",
+            MaterialPreset::SolidColor => "solid_color",
+        }
+    }
+
+    /// Short human-readable Chinese label for settings UIs.
+    pub const fn label(self) -> &'static str {
+        match self {
+            MaterialPreset::HighPbr => "高精 PBR",
+            MaterialPreset::Standard => "标准省电",
+            MaterialPreset::SolidColor => "纯色极速",
+        }
+    }
+
+    /// All tiers in descending quality order.
+    pub const fn all() -> [Self; 3] {
+        [
+            MaterialPreset::HighPbr,
+            MaterialPreset::Standard,
+            MaterialPreset::SolidColor,
+        ]
+    }
+
+    /// Resolution tier used when this preset bakes procedural maps.
+    /// `SolidColor` never bakes and returns `None`.
+    pub const fn quality(self) -> Option<MaterialQuality> {
+        match self {
+            MaterialPreset::HighPbr => Some(MaterialQuality::Desktop),
+            MaterialPreset::Standard => Some(MaterialQuality::Mobile),
+            MaterialPreset::SolidColor => None,
+        }
+    }
+
+    /// Parses slugs, legacy selectors and Chinese labels. Unknown values fall
+    /// back to `Standard` (conservative mobile default).
+    pub fn parse(value: &str) -> Self {
+        let normalized = value.trim().to_ascii_lowercase();
+        let compact: String = normalized
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '_' | '-' | '\t'))
+            .collect();
+        match compact.as_str() {
+            "highpbr" | "desktop" | "high" | "高精" | "高精pbr" => MaterialPreset::HighPbr,
+            "solidcolor" | "solid" | "extreme" | "纯色" | "纯色极速" | "极速" => {
+                MaterialPreset::SolidColor
+            }
+            "standard" | "standardpowersaver" | "mobile" | "saver" | "标准" | "省电"
+            | "标准省电" => MaterialPreset::Standard,
+            _ => MaterialPreset::Standard,
+        }
+    }
+}
+
 /// Resolution tier for baked library materials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaterialQuality {
@@ -84,14 +160,66 @@ impl MaterialQuality {
             _ => MaterialQuality::Mobile,
         }
     }
+
+    /// Default user-facing preset corresponding to this bake resolution.
+    pub const fn preset(self) -> MaterialPreset {
+        match self {
+            MaterialQuality::Mobile => MaterialPreset::Standard,
+            MaterialQuality::Desktop => MaterialPreset::HighPbr,
+        }
+    }
 }
 
 /// Complete set of baked materials for one quality tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryMaterials {
+    /// User-selected material preset that produced this set.
+    pub preset: MaterialPreset,
+    /// Nominal resolution tier (also used for `SolidColor` cache-free maps).
     pub quality: MaterialQuality,
     pub shelf_wood: BakedPbrMaps,
     pub book_cover_atlas: BakedPbrMaps,
+}
+
+/// Flat sRGB colours for the four cover-atlas quadrants in `SolidColor` mode:
+/// old leather, smooth calf, silk velvet, velour.
+const SOLID_COVER_SRGB: [[u8; 4]; 4] = [
+    [122, 48, 42, 255],
+    [42, 68, 92, 255],
+    [148, 68, 74, 255],
+    [58, 102, 82, 255],
+];
+
+impl LibraryMaterials {
+    /// Cache-free `SolidColor` extreme tier: a 1x1 warm-wood map and a 2x2
+    /// flat-colour cover atlas with neutral normals and high roughness.
+    pub fn solid_color() -> Self {
+        let wood = crate::mesh::SHELF_WOOD_SRGB;
+        let shelf_wood = BakedPbrMaps {
+            width: 1,
+            height: 1,
+            albedo_rgba: vec![wood[0], wood[1], wood[2], 255],
+            normal_rgba: vec![128, 128, 255, 255],
+            roughness_r: vec![224],
+        };
+        let mut albedo_rgba = Vec::with_capacity(16);
+        for color in SOLID_COVER_SRGB {
+            albedo_rgba.extend_from_slice(&color);
+        }
+        let book_cover_atlas = BakedPbrMaps {
+            width: 2,
+            height: 2,
+            albedo_rgba,
+            normal_rgba: vec![128, 128, 255, 255].repeat(4),
+            roughness_r: vec![230; 4],
+        };
+        Self {
+            preset: MaterialPreset::SolidColor,
+            quality: MaterialQuality::Mobile,
+            shelf_wood,
+            book_cover_atlas,
+        }
+    }
 }
 
 /// Error returned when reading/writing a material cache entry fails. Every
@@ -429,10 +557,29 @@ pub fn load_or_bake_materials(
     )?;
 
     Ok(LibraryMaterials {
+        preset: quality.preset(),
         quality,
         shelf_wood,
         book_cover_atlas,
     })
+}
+
+/// Loads or bakes materials for a user-facing [`MaterialPreset`].
+///
+/// `SolidColor` returns immediately without touching disk or invoking MapSynth;
+/// the PBR tiers load/bake their corresponding resolution tier from `cache_dir`.
+pub fn load_or_bake_materials_preset(
+    cache_dir: &Path,
+    preset: MaterialPreset,
+) -> Result<LibraryMaterials, MaterialCacheError> {
+    match preset.quality() {
+        None => Ok(LibraryMaterials::solid_color()),
+        Some(quality) => {
+            let mut materials = load_or_bake_materials(cache_dir, quality)?;
+            materials.preset = preset;
+            Ok(materials)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -472,6 +619,55 @@ mod tests {
         assert_eq!(MaterialQuality::Desktop.cover_atlas_size(), 2048);
         assert_eq!(MaterialQuality::parse("desktop"), MaterialQuality::Desktop);
         assert_eq!(MaterialQuality::parse("unknown"), MaterialQuality::Mobile);
+    }
+
+    #[test]
+    fn material_presets_cover_three_tiers_and_parse_labels() {
+        assert_eq!(
+            MaterialPreset::all(),
+            [
+                MaterialPreset::HighPbr,
+                MaterialPreset::Standard,
+                MaterialPreset::SolidColor
+            ]
+        );
+        assert_eq!(MaterialPreset::HighPbr.label(), "高精 PBR");
+        assert_eq!(MaterialPreset::Standard.label(), "标准省电");
+        assert_eq!(MaterialPreset::SolidColor.label(), "纯色极速");
+        for preset in MaterialPreset::all() {
+            assert_eq!(MaterialPreset::parse(preset.slug()), preset);
+            assert_eq!(MaterialPreset::parse(preset.label()), preset);
+        }
+        assert_eq!(
+            MaterialPreset::HighPbr.quality(),
+            Some(MaterialQuality::Desktop)
+        );
+        assert_eq!(
+            MaterialPreset::Standard.quality(),
+            Some(MaterialQuality::Mobile)
+        );
+        assert_eq!(MaterialPreset::SolidColor.quality(), None);
+        assert_eq!(MaterialPreset::parse("unknown"), MaterialPreset::Standard);
+        assert_eq!(MaterialQuality::Desktop.preset(), MaterialPreset::HighPbr);
+        assert_eq!(MaterialQuality::Mobile.preset(), MaterialPreset::Standard);
+    }
+
+    #[test]
+    fn solid_color_materials_are_cache_free_and_valid() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let materials =
+            load_or_bake_materials_preset(dir.path(), MaterialPreset::SolidColor).unwrap();
+        assert_eq!(materials.preset, MaterialPreset::SolidColor);
+        assert_eq!(materials.shelf_wood.width, 1);
+        assert_eq!(materials.shelf_wood.height, 1);
+        assert_eq!(materials.book_cover_atlas.width, 2);
+        assert_eq!(materials.book_cover_atlas.height, 2);
+        assert_eq!(materials.shelf_wood.albedo_rgba.len(), 4);
+        assert_eq!(materials.book_cover_atlas.albedo_rgba.len(), 16);
+        assert!(crate::pbr::validate_baked_maps(&materials.shelf_wood).is_ok());
+        assert!(crate::pbr::validate_baked_maps(&materials.book_cover_atlas).is_ok());
+        // No cache files or temp files were created for the solid tier.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

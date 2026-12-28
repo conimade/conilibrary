@@ -6,7 +6,8 @@
 
 use std::path::PathBuf;
 
-use egui::{Align2, Context};
+use egui::{Align2, Context, RichText};
+use vplib_renderer::MaterialPreset;
 
 /// Resolved on-disk locations of every desktop user-data artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,12 +54,22 @@ impl Default for StorageLocations {
 }
 
 /// Draws the user-data location settings window while `open` is true.
-pub fn draw(ctx: &Context, open: &mut bool, locations: &StorageLocations) {
+///
+/// Returns the newly selected [`MaterialPreset`] when the user switches the
+/// material tier; the host applies the switch asynchronously in the background.
+pub fn draw(
+    ctx: &Context,
+    open: &mut bool,
+    locations: &StorageLocations,
+    material_preset: MaterialPreset,
+    material_bake_pending: bool,
+) -> Option<MaterialPreset> {
     if !*open {
-        return;
+        return None;
     }
     let mut is_open = true;
     let mut close_clicked = false;
+    let mut selected_preset = None;
     egui::Window::new("设置 · 用户数据位置")
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
@@ -67,6 +78,30 @@ pub fn draw(ctx: &Context, open: &mut bool, locations: &StorageLocations) {
         .show(ctx, |ui| {
             ui.label("导入的电子书会复制到 books 目录，数据库保存书籍元数据、阅读进度、书签与笔记。");
             ui.label("导入时按 BLAKE3 内容哈希去重，同一本书重复导入会自动跳过。");
+            ui.add_space(8.0);
+            ui.label(RichText::new("材质档位（3D 书架 / 书脊）").strong());
+            ui.horizontal(|ui| {
+                for preset in MaterialPreset::all() {
+                    if ui
+                        .selectable_label(material_preset == preset, preset.label())
+                        .clicked()
+                        && material_preset != preset
+                    {
+                        selected_preset = Some(preset);
+                    }
+                }
+            });
+            if material_bake_pending {
+                ui.label(
+                    RichText::new("正在后台准备材质纹理，画面继续使用当前档位，完成后无缝替换。")
+                        .small(),
+                );
+            } else {
+                ui.label(
+                    RichText::new("切换在后台完成，不阻塞首帧；纯色极速不烘焙也不写缓存。")
+                        .small(),
+                );
+            }
             ui.add_space(8.0);
             egui::ScrollArea::vertical()
                 .max_height(360.0)
@@ -98,4 +133,5 @@ pub fn draw(ctx: &Context, open: &mut bool, locations: &StorageLocations) {
         is_open = false;
     }
     *open = is_open;
+    selected_preset
 }

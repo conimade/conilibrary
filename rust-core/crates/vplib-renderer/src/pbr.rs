@@ -277,102 +277,135 @@ pub struct GpuPbrMaterials {
     _textures: [UploadedTexture; 6],
 }
 
+struct PbrBindingParts {
+    bind_group: wgpu::BindGroup,
+    wood_sampler: wgpu::Sampler,
+    cover_sampler: wgpu::Sampler,
+    textures: [UploadedTexture; 6],
+}
+
+fn build_binding_parts(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    shelf_wood: &BakedPbrMaps,
+    book_cover_atlas: &BakedPbrMaps,
+) -> Result<PbrBindingParts, PbrMaterialError> {
+    let wood = upload_baked_set(device, queue, "pbr-shelf-wood", shelf_wood)?;
+    let cover = upload_baked_set(device, queue, "pbr-book-cover", book_cover_atlas)?;
+    let [wood_albedo, wood_normal, wood_roughness] = wood;
+    let [cover_albedo, cover_normal, cover_roughness] = cover;
+
+    let wood_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("pbr-shelf-wood-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
+        anisotropy_clamp: PBR_ANISOTROPY_CLAMP,
+        ..Default::default()
+    });
+    let cover_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("pbr-book-cover-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
+        anisotropy_clamp: PBR_ANISOTROPY_CLAMP,
+        ..Default::default()
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pbr-material-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: PBR_BINDING_WOOD_ALBEDO,
+                resource: wgpu::BindingResource::TextureView(&wood_albedo.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: PBR_BINDING_WOOD_NORMAL,
+                resource: wgpu::BindingResource::TextureView(&wood_normal.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: PBR_BINDING_WOOD_ROUGHNESS,
+                resource: wgpu::BindingResource::TextureView(&wood_roughness.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: PBR_BINDING_COVER_ALBEDO,
+                resource: wgpu::BindingResource::TextureView(&cover_albedo.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: PBR_BINDING_COVER_NORMAL,
+                resource: wgpu::BindingResource::TextureView(&cover_normal.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: PBR_BINDING_COVER_ROUGHNESS,
+                resource: wgpu::BindingResource::TextureView(&cover_roughness.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: PBR_BINDING_WOOD_SAMPLER,
+                resource: wgpu::BindingResource::Sampler(&wood_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: PBR_BINDING_COVER_SAMPLER,
+                resource: wgpu::BindingResource::Sampler(&cover_sampler),
+            },
+        ],
+    });
+
+    Ok(PbrBindingParts {
+        bind_group,
+        wood_sampler,
+        cover_sampler,
+        textures: [
+            wood_albedo,
+            wood_normal,
+            wood_roughness,
+            cover_albedo,
+            cover_normal,
+            cover_roughness,
+        ],
+    })
+}
+
 impl GpuPbrMaterials {
     fn from_maps(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shelf_wood: &BakedPbrMaps,
         book_cover_atlas: &BakedPbrMaps,
-        layout: Option<wgpu::BindGroupLayout>,
     ) -> Result<Self, PbrMaterialError> {
-        let layout = layout.unwrap_or_else(|| create_pbr_bind_group_layout(device));
-        let wood = upload_baked_set(device, queue, "pbr-shelf-wood", shelf_wood)?;
-        let cover = upload_baked_set(device, queue, "pbr-book-cover", book_cover_atlas)?;
-        let [wood_albedo, wood_normal, wood_roughness] = wood;
-        let [cover_albedo, cover_normal, cover_roughness] = cover;
-
-        let wood_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("pbr-shelf-wood-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: PBR_ANISOTROPY_CLAMP,
-            ..Default::default()
-        });
-        let cover_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("pbr-book-cover-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: PBR_ANISOTROPY_CLAMP,
-            ..Default::default()
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pbr-material-bind-group"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: PBR_BINDING_WOOD_ALBEDO,
-                    resource: wgpu::BindingResource::TextureView(&wood_albedo.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: PBR_BINDING_WOOD_NORMAL,
-                    resource: wgpu::BindingResource::TextureView(&wood_normal.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: PBR_BINDING_WOOD_ROUGHNESS,
-                    resource: wgpu::BindingResource::TextureView(&wood_roughness.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: PBR_BINDING_COVER_ALBEDO,
-                    resource: wgpu::BindingResource::TextureView(&cover_albedo.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: PBR_BINDING_COVER_NORMAL,
-                    resource: wgpu::BindingResource::TextureView(&cover_normal.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: PBR_BINDING_COVER_ROUGHNESS,
-                    resource: wgpu::BindingResource::TextureView(&cover_roughness.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: PBR_BINDING_WOOD_SAMPLER,
-                    resource: wgpu::BindingResource::Sampler(&wood_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: PBR_BINDING_COVER_SAMPLER,
-                    resource: wgpu::BindingResource::Sampler(&cover_sampler),
-                },
-            ],
-        });
-
+        let layout = create_pbr_bind_group_layout(device);
+        let PbrBindingParts {
+            bind_group,
+            wood_sampler,
+            cover_sampler,
+            textures,
+        } = build_binding_parts(
+            device,
+            queue,
+            &layout,
+            shelf_wood,
+            book_cover_atlas,
+        )?;
         Ok(Self {
             layout,
             bind_group,
             wood_sampler,
             cover_sampler,
-            _textures: [
-                wood_albedo,
-                wood_normal,
-                wood_roughness,
-                cover_albedo,
-                cover_normal,
-                cover_roughness,
-            ],
+            _textures: textures,
         })
     }
 
     /// 1x1 neutral fallback set used before the procedural bake finishes.
     pub fn default_fallback(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let white = solid_baked_maps([255, 255, 255, 255], 180);
-        Self::from_maps(device, queue, &white, &white, None)
+        Self::from_maps(device, queue, &white, &white)
             .expect("1x1 fallback maps are always valid")
     }
 
@@ -387,26 +420,35 @@ impl GpuPbrMaterials {
             queue,
             &materials.shelf_wood,
             &materials.book_cover_atlas,
-            None,
         )
     }
 
-    /// Hot-swaps the bound textures while keeping the same layout (T49).
+    /// Hot-swaps the bound textures in place while reusing the existing bind
+    /// group layout. New textures/bind group are fully constructed before the
+    /// old ones are dropped, so switching presets never flashes or leaks GPU
+    /// resources and a failed upload leaves the previous set untouched.
     pub fn replace_with_library(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         materials: &LibraryMaterials,
     ) -> Result<(), PbrMaterialError> {
-        let layout = create_pbr_bind_group_layout(device);
-        let replacement = Self::from_maps(
+        let PbrBindingParts {
+            bind_group,
+            wood_sampler,
+            cover_sampler,
+            textures,
+        } = build_binding_parts(
             device,
             queue,
+            &self.layout,
             &materials.shelf_wood,
             &materials.book_cover_atlas,
-            Some(layout),
         )?;
-        *self = replacement;
+        self.bind_group = bind_group;
+        self.wood_sampler = wood_sampler;
+        self.cover_sampler = cover_sampler;
+        self._textures = textures;
         Ok(())
     }
 
