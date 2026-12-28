@@ -741,3 +741,8 @@
 
  
 ---
+
+- [x] **数据重置脚本**
+  - **目标路径**：`force-refresh-win-app-data.cmd`
+  - **实现要求**：新增 Windows 用户数据重置脚本，停止运行中的 `ConiLibrary.exe` 后删除 `%LOCALAPPDATA%\ConiLibrary`（数据库、已导入电子书、封面缩略图、同步证书）与 `%APPDATA%\ConiLibrary`（窗口状态与阅读器设置），使应用恢复为从未安装过的初始状态；执行前提供 Y/N 确认，支持 `--yes` 非交互参数。
+  - **验收标准**：在隔离的临时 `LOCALAPPDATA` / `APPDATA` 环境执行脚本后两处 `ConiLibrary` 目录均被完全移除，退出码为 0。
