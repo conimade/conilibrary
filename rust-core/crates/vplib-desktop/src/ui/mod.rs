@@ -33,7 +33,7 @@ use vplib_scene::{
 };
 
 use crate::db::{BookEntity, Database, DbError, NoteEntity};
-use crate::importer::ImportReport;
+use crate::importer::{ImportReport, ImportedBook};
 use crate::sync::types::SyncReport;
 use crate::ui_overlay::OverlayState;
 
@@ -304,6 +304,49 @@ impl LibraryCatalog {
                 self.set_isbn(imported.book_id, imported.isbn.clone());
             }
         }
+    }
+
+    /// Streams one freshly committed imported book into the live catalog and
+    /// returns its category id when the catalog actually changed.
+    pub fn apply_imported_book(&mut self, imported: &ImportedBook) -> Option<u32> {
+        if self.books.iter().any(|book| book.book_id == imported.book_id) {
+            return None;
+        }
+        let isbn = imported.isbn.trim().to_owned();
+        if !isbn.is_empty() {
+            self.isbn_by_book_id
+                .insert(imported.book_id, isbn.clone());
+        }
+        let book = LibraryBook {
+            book_id: imported.book_id,
+            title: imported.title.clone(),
+            author: imported.author.clone(),
+            isbn,
+            category_id: imported.category_id,
+            zone: imported.zone.clone(),
+            color_hex: imported.category_color_hex.clone(),
+            spine_width_mm: imported.spine_width_mm,
+            spine_height_mm: imported.spine_height_mm,
+            progress: 0.0,
+            chapter_index: 0,
+            char_offset: 0,
+            status: "UNREAD".to_owned(),
+            is_pinned: false,
+            content_hash: imported.content_hash.clone(),
+            source_device: imported.source_device.clone(),
+            cover_path: None,
+            imported_at: imported.imported_at,
+            updated_at: imported.updated_at,
+            notes: Vec::new(),
+        };
+        let position = self.books.partition_point(|existing| {
+            existing.imported_at > book.imported_at
+                || (existing.imported_at == book.imported_at
+                    && existing.book_id < book.book_id)
+        });
+        self.books.insert(position, book);
+        self.bump_revision();
+        u32::try_from(imported.category_id).ok()
     }
 
     pub fn revision(&self) -> u64 {
@@ -1007,15 +1050,84 @@ impl WorkspaceController {
         }
     }
 
+    /// Incrementally reloads catalog + affected shelf decks while a background
+    /// import batch is still running so category counts stream into the UI.
+    /// Only categories whose book set changed are rebuilt, keeping the UI
+    /// thread work small enough to stay responsive during a large import.
+    pub fn reload_catalog_incremental(
+        &mut self,
+        database: &Database,
+    ) -> Result<(), WorkspaceError> {
+        let previous: HashMap<i64, i32> = self
+            .catalog
+            .books()
+            .iter()
+            .map(|book| (book.book_id, book.category_id))
+            .collect();
+        self.catalog.reload_from_database(database)?;
+        let mut changed_categories: HashSet<u32> = HashSet::new();
+        let mut seen: HashSet<i64> = HashSet::with_capacity(self.catalog.books().len());
+        for book in self.catalog.books() {
+            seen.insert(book.book_id);
+            if previous.get(&book.book_id).copied() != Some(book.category_id) {
+                if let Ok(category_id) = u32::try_from(book.category_id) {
+                    changed_categories.insert(category_id);
+                }
+            }
+        }
+        for (book_id, category_id) in previous {
+            if !seen.contains(&book_id) {
+                if let Ok(category_id) = u32::try_from(category_id) {
+                    changed_categories.insert(category_id);
+                }
+            }
+        }
+        self.reload_changed_categories(&changed_categories)
+    }
+
+    /// Streams a single imported book into the catalog and rebuilds only its
+    /// category shelf (or every shelf if the shelf grid must grow a column).
+    pub fn apply_imported_book(&mut self, imported: &ImportedBook) -> Result<(), WorkspaceError> {
+        let Some(category_id) = self.catalog.apply_imported_book(imported) else {
+            return Ok(());
+        };
+        let mut changed = HashSet::new();
+        changed.insert(category_id);
+        self.reload_changed_categories(&changed)
+    }
+
+    fn reload_changed_categories(
+        &mut self,
+        changed_categories: &HashSet<u32>,
+    ) -> Result<(), WorkspaceError> {
+        if changed_categories.is_empty() {
+            return Ok(());
+        }
+        let config = choose_shelf_config(&self.topology, &self.catalog);
+        if config != self.deck.config() {
+            return self.reload_deck();
+        }
+        let shelves: Vec<(u64, u32)> = self
+            .topology
+            .shelf_groups
+            .iter()
+            .filter(|group| changed_categories.contains(&group.category_id))
+            .map(|group| (group.id, group.category_id))
+            .collect();
+        for (shelf_id, category_id) in shelves {
+            self.reload_shelf(shelf_id, category_id)?;
+        }
+        Ok(())
+    }
+
     /// Reloads catalog + shelf decks after the background importer finished.
     pub fn reload_after_import(
         &mut self,
         database: &Database,
         report: &ImportReport,
     ) -> Result<(), WorkspaceError> {
-        self.catalog.reload_from_database(database)?;
+        self.reload_catalog_incremental(database)?;
         self.catalog.apply_import_report(report);
-        self.reload_deck()?;
         Ok(())
     }
 }
@@ -1756,5 +1868,35 @@ mod tests {
         let layout = controller.deck.shelf_layout(shelf).unwrap();
         assert!(layout.total_books() > 0);
         assert!(layout.total_books() < 600);
+    }
+
+    #[test]
+    fn incremental_catalog_reload_streams_new_books_and_category_counts() {
+        let (_dir, mut database) = open_temp_db();
+        let mut controller =
+            WorkspaceController::new(1360.0, 910.0, LibraryCatalog::empty()).unwrap();
+        assert_eq!(controller.catalog.books().len(), 0);
+
+        let first = test_book(701, "文学新书", "作者", 1, "A", "#D97706", "UNREAD", 100);
+        database.upsert_book(&first, "desktop-test", 100).unwrap();
+        controller.reload_catalog_incremental(&database).unwrap();
+
+        assert_eq!(controller.catalog.books().len(), 1);
+        let stats = controller.catalog.category_stats();
+        assert_eq!(stats.len(), 21);
+        assert_eq!(stats[0].total, 1);
+        assert_eq!(stats[1].total, 0);
+        let shelf_a = controller.topology.shelf_for_category(1).unwrap().id;
+        assert!(controller.shelf_contains_book(shelf_a, 701));
+
+        let second = test_book(702, "工程新书", "作者", 13, "D", "#7C3AED", "UNREAD", 200);
+        database.upsert_book(&second, "desktop-test", 200).unwrap();
+        controller.reload_catalog_incremental(&database).unwrap();
+
+        assert_eq!(controller.catalog.books().len(), 2);
+        let stats = controller.catalog.category_stats();
+        assert_eq!(stats[0].total, 1);
+        assert_eq!(stats[12].category_id, 13);
+        assert_eq!(stats[12].total, 1);
     }
 }

@@ -86,99 +86,67 @@
 
 ---
 
-### [ ] R01：实现 `vplib-reader` 解析缓存基础模块与原子读写
-- **目标文件**：
-  - `rust-core/crates/vplib-reader/src/reader_cache.rs`（新建）
-  - `rust-core/crates/vplib-reader/src/lib.rs`
-  - `rust-core/crates/vplib-reader/Cargo.toml`
-  - `rust-core/crates/vplib-reader/src/sanitizer.rs`、`style.rs`（仅为缓存结构补充 `serde::Serialize` / `Deserialize` 派生）
-- **具体动作**：
-  1. 在 `vplib-reader/Cargo.toml` 增加 `serde.workspace = true`、`rmp-serde.workspace = true`；为 `SemanticBlock`、`TextSpan`、`TextStyle`、`BlockStyle`、`StyleColor`、`FontKind`、`TextAlign` 等缓存所需类型添加 `Serialize`/`Deserialize` 派生（不改变业务逻辑与语义）。
-  2. 定义缓存文件头与版本常量：Magic Bytes（如 `CLRC`）、`cache_schema_version`、`parser_version`、`format`（epub/txt）、源文件 `content_hash`（BLAKE3 hex）、源文件字节长度、正文载荷长度、载荷校验和。
-  3. 定义缓存载荷 `ReaderCachePayload`：书名/作者/格式、章节标题与 `href`、`start/end_char_offset`、每章 `SemanticBlock` 列表、`image_sizes`、内嵌图片原始字节（按资源路径索引）；提供 MessagePack 编解码接口。
-  4. 实现 `read_cache`（校验头部/版本/哈希/长度/校验和，任一不匹配返回可降级错误）与 `write_cache_atomic`（`write_tmp_and_rename` + fsync，失败清理 `.tmp`），所有缓存目录由调用方显式传入。
-  5. 单元测试覆盖：正常写入读取往返一致、截断文件、位翻转损坏、版本不匹配、源 `content_hash` 不匹配、写入后无残留 `.tmp` 文件。
-- **验收标准**：
-  - `cargo test -p vplib-reader reader_cache` 全部通过；`cargo check --workspace` 通过。
+## 阶段十一：Windows 桌面端批量导入分类可见性与卡顿修复（T54–T56）
+
+> **问题现场（2026-12-28 记录）**：
+> 1. Windows 桌面端在 `%LOCALAPPDATA%\ConiLibrary` 焕新后，批量导入约 900 本 EPUB（`books/` 最终落盘 963 本）。导入进行约 5 分钟期间，界面右下角 21 类分类索引始终显示“馆藏 0 本”且 21 类计数全部为 0；但只读核对 `library.db` 可见 963 条记录均已写入 `category_id`（1..21 正常分布，无 0/未分类），即分类逻辑本身已生效，只是 UI 书库目录直到整批 `ImportEvent::Finished` 才重新加载。
+> 2. 批量导入约 900 本期间窗口表现为“卡住/无响应”：实测 `ConiLibrary.exe` 导入工作线程持续占满约 1 个 CPU 核心，约 5 分钟才处理约 963 本（约 3 本/秒），中途任务管理器报告窗口 `Responding=False` / `IsHungAppWindow=True`；且界面分类计数全程不变化，用户无法判断导入是否仍在推进或已经卡死。
 
 ---
 
-### [ ] R02：接入解析缓存读写与损坏自动降级（EPUB/TXT）
+### [ ] T54：批量导入期间增量刷新书库目录与 21 类分类统计
 - **目标文件**：
-  - `rust-core/crates/vplib-reader/src/reader_cache.rs`
-  - `rust-core/crates/vplib-reader/src/lib.rs`
-  - `rust-core/crates/vplib-reader/src/epub_loader.rs`、`txt_loader.rs`（仅按需暴露可复用的解析入口，保持既有 API 不变）
-- **具体动作**：
-  1. 提供统一入口 `load_book_cached(file_path, content_hash, cache_dir) -> LoadedReaderBook`（或等价命名），按扩展名支持 EPUB/TXT：
-     - 先按 `content_hash` 定位缓存文件并校验解析；
-     - 命中则直接返回，不调用 `ZipArchive::new`、`load_epub`、`load_txt`，也不执行 HTML/CSS 清洗；
-     - 未命中或缓存损坏则解析原文件，成功后同步原子写入缓存；写入失败（磁盘满/无权限）不得影响本次打开结果。
-  2. 缓存键文件名使用 `content_hash`（避免书名冲突），并保留 `ReaderCachePayload` 中的图片资源路径映射，确保插图尺寸与图片字节与现网解析结果一致。
-  3. 保留 `load_epub` / `load_txt` 原函数行为不变，避免破坏既有测试与调用方。
-  4. 单元测试：首次解析生成缓存、二次读取跳过 ZIP/HTML 解析（用可观测计数器或测试钩子验证）、删除缓存后自动重建、损坏缓存自动重建覆盖、不同 `content_hash` 不串用；对比缓存解析结果与直接解析结果在章节标题、`SemanticBlock`、`image_sizes`、图片字节上完全一致。
-- **验收标准**：
-  - `cargo test -p vplib-reader` 与 `cargo check --workspace` 通过。
-
----
-
-### [ ] R03：升级缓存为可随机访问的分段索引格式（支持按章节懒加载）
-- **目标文件**：
-  - `rust-core/crates/vplib-reader/src/reader_cache.rs`
-  - `rust-core/crates/vplib-reader/src/lib.rs`
-- **具体动作**：
-  1. 将缓存格式升级为“头部 + 书籍元数据与目录索引表 + 每章独立数据段 + 图片资源段”：头部记录各段偏移/长度与各自校验和（schema 版本递增，旧格式视为未命中自动重建）。
-  2. 新增 `load_cache_index(file_path, cache_dir) -> ReaderCacheIndex`：只读取头部、书名作者和章节目录（标题、偏移锚点、章节段偏移），不反序列化全部章节正文。
-  3. 新增 `load_cached_chapter(index, chapter_index) -> Result<ReaderCacheChapter>` 与 `load_cached_resource(index, archive_path) -> Option<Vec<u8>>`：按偏移只读取并解码单章 `SemanticBlock` 及所需图片资源，跳过其他章节。
-  4. 保留 R02 全量加载接口以兼容现有调用方，并让它复用同一分段格式。
-  5. 单元测试：索引加载不读取章节段（可通过读取字节统计或注入 Reader 验证）、随机读取任意章节结果与全量解析一致、单个章节段损坏只影响该章并可按原文件重建、越界章节索引返回明确错误。
-- **验收标准**：
-  - `cargo test -p vplib-reader reader_cache` 与 `cargo check --workspace` 通过。
-
----
-
-### [ ] R04：Windows 桌面端接入解析缓存与按章懒加载
-- **目标文件**：
-  - `rust-core/crates/vplib-desktop/src/ui/reader_hud.rs`
   - `rust-core/crates/vplib-desktop/src/main.rs`
-  - `rust-core/crates/vplib-desktop/src/ui/settings_dialog.rs`（展示只读缓存目录路径）
+  - `rust-core/crates/vplib-desktop/src/ui/mod.rs`
+  - `rust-core/crates/vplib-desktop/src/importer/mod.rs`
 - **具体动作**：
-  1. 在 `main.rs` / `reader_hud.rs` 中确定缓存目录 `%LOCALAPPDATA%\ConiLibrary\cache\reader\`，由宿主显式传给阅读器加载流程，不写入数据库或 `books/`。
-  2. `open_book_inner` 改用 `load_book_cached`：缓存命中时直接获得全书解析结果（或 `ReaderCacheIndex` + 当前章节），避免重复解压与全量 HTML/CSS 清洗；缓存缺失/损坏时自动回退到原文件解析并写缓存。
-  3. 若采用 R03 懒加载 API：打开时仅加载当前阅读章节及前后 `PRIORITY_RADIUS` 章，其余章节在后台按需读取并交给现有 `Paginator`，保持阅读锚点 `chapter_index + char_offset` 与现有跳过空章节逻辑不变。
-  4. 打开失败提示与原有行为保持一致；图片资源按当前章节加载，缺失图片不得导致整书打开失败。
-  5. 单元测试（使用 `TempDir` 隔离缓存目录与测试数据库）：首次打开生成缓存、二次打开命中缓存、损坏缓存恢复、缓存目录不可写时仍能正常打开；补充设置面板中缓存目录只读展示（若新增）。
+  1. 导入后台线程在每本书原子落盘并写入数据库后，通过 `ImportEvent::Progress` 持续携带已成功入库数量/增量信息；`DesktopApp::drain_import_events` 在整批未结束前按节流间隔（如 250ms～1s）刷新 `LibraryCatalog`（`load_books`）与货架 deck，使右下角“馆藏 N 本”和 21 类计数在导入过程中实时增长，而不是等到 `Finished` 才从 0 跳变。
+  2. 保证增量刷新只读取已提交数据、绝不阻塞导入工作线程，也不影响最终 `ImportEvent::Finished` 的全量 reload 与读缓存预热。
+  3. 保留现有数据库 Schema 与分类规则/ZIP 元数据解析契约，不引入破坏性迁移。
 - **验收标准**：
-  - `cd rust-core && cargo check --workspace && cargo test -p vplib-desktop` 通过；Windows 端实机打开同一本大 EPUB，二次打开耗时明显低于首次且正文/插图/阅读进度一致。
+  - 自动化测试覆盖导入进行中进度事件触发后 catalog/category_stats 可见已入库书籍且分类计数正确。
+  - Windows 实机导入数百本时，导入期间分类面板持续从 0 增长并显示“馆藏 N 本”，无需等待整批完成。
 
 ---
 
-### [ ] R05：Android 端接入解析缓存与按章懒加载（含 FFI 变更确认）
+### [ ] T55：定位并修复约 900 本批量导入卡顿 / 伪卡死与耗时过长
 - **目标文件**：
-  - `rust-core/crates/vplib-ffi/src/reader_bridge.rs`
-  - `rust-core/crates/vplib-ffi/src/lib.rs`
-  - `rust-core/crates/vplib-ffi/src/vplib.udl`（仅当需要暴露新参数/接口时；实施前须获得批准）
-  - `app/src/main/java/...`（Kotlin 调用点：传入 `context.cacheDir` 下 `reader` 子目录）
+  - `rust-core/crates/vplib-desktop/src/main.rs`
+  - `rust-core/crates/vplib-desktop/src/importer/mod.rs`
+  - `rust-core/crates/vplib-reader/src/epub_loader.rs`（仅按需新增轻量元数据读取入口，不改阅读解析结果）
+  - `rust-core/crates/vplib-desktop/src/db/sync_dao.rs`（如确认为逐本 fsync 瓶颈）
 - **具体动作**：
-  1. **先确认**：列出 FFI 签名变更影响面与向后兼容方案，经人类开发者批准后再修改 `vplib.udl` / `lib.rs`。
-  2. 为 `load_reader_book` 增加可选的缓存目录参数（或新增带缓存的加载接口，保留旧接口转发实现），使用 `context.cacheDir/reader/`；缓存逻辑完全复用 `vplib-reader::reader_cache`，Android 侧不重复实现解析或序列化。
-  3. 若采用懒加载：首次只解析/排版当前章节，其余章节按需加载，保持 `ReaderBookDto`/页面 DTO 结构与 Kotlin 渲染层兼容；图片字节按需读取。
-  4. 缓存损坏、目录不可写、权限异常时自动回退为无缓存直接解析，禁止崩溃或阻断打开。
-  5. 测试：Rust 侧 `reader_bridge` 单元测试覆盖缓存命中/损坏回退；Kotlin 侧现有测试与 `./gradlew testDebugUnitTest` 通过，验证传入缓存目录的调用路径。
+  1. 剖析单本导入 0.3s 级耗时的具体阶段（EPUB 全量解析 `load_epub_reader`、二次解压 OPF、语义模型推理、BLAKE3 哈希、原子文件写入/fsync、逐本 SQLite `synchronous=FULL` 事务），并输出可复现的耗时分布证据。
+  2. 修复窗口/事件循环“无响应”根因（确认主线程是否被同步重活/锁等待/事件洪水阻塞，确保批量导入期间窗口持续响应消息与重绘，任务管理器不显示未响应）。
+  3. 在不牺牲用户数据原子性与分类准确性的前提下优化批量导入吞吐（例如元数据读取与正文解析解耦，仅对需要正文分类兜底的书做完整解析；批量写入在安全前提下减少重复同步开销）。
+  4. 不得通过清空用户数据、跳过分类、丢弃同步日志或降低原子写入安全性来换取速度。
 - **验收标准**：
-  - `cd rust-core && cargo check --workspace && cargo test --workspace` 与 `./gradlew testDebugUnitTest` 通过；Android 端二次打开同一本书明显加速且阅读内容/插图正常。
+  - 使用隔离的测试库/真实规模样本（≥900 本 EPUB）压测，窗口全程 `Responding=True` 且可交互，分类计数实时更新。
+  - 900 本导入耗时显著下降并有前后量化对比记录；数据库完整性检查通过且每本 `category_id` 均落在 1..=21，无丢书/损坏。
+  - `cd rust-core && cargo check --workspace && cargo test --workspace` 通过，并按规范在 `problems/` 记录问题分析与修复报告。
 
 ---
 
-### [ ] R06：导入后后台预热缓存与缓存生命周期管理
+### [ ] T56：补充 Windows 批量导入可观测性与回归测试
 - **目标文件**：
   - `rust-core/crates/vplib-desktop/src/importer/mod.rs`
-  - `rust-core/crates/vplib-desktop/src/main.rs`（后台预热队列/线程）
-  - Android 导入调用点（与 R05 一致的缓存目录）
-  - `rust-core/crates/vplib-reader/src/reader_cache.rs`（版本清理辅助）
+  - `rust-core/crates/vplib-desktop/src/main.rs`（或 `ui/mod.rs` 可测辅助函数）
 - **具体动作**：
-  1. 导入书籍完成（原文件已原子落盘、数据库事务已提交）后，在后台线程低优先级预热解析缓存；预热失败只记录日志，不得回滚导入、不得影响导入主流程。
-  2. 新增缓存清理辅助：按 `cache_schema_version` / `parser_version` 清理过期缓存；按总大小上限（如 512MB，可配置）执行 LRU 清理；仅允许操作缓存目录 `cache/reader/` 内部文件，严禁触碰 `books/`、数据库或用户源文件。
-  3. 当 `content_hash` 对应的托管原文件不存在（书籍已软删除/清理）时，可安全清理对应缓存；清理逻辑不得反推删除任何书籍记录。
-  4. 单元测试（使用临时目录）：导入后缓存预热生成、预热失败不影响导入结果、过期版本缓存被清理、大小超限按 LRU 清理、清理范围严格限定在缓存目录。
+  1. 增加导入进度与分批耗时的结构化诊断输出（仅在日志/调试路径，不写入用户书库目录），便于后续定位“卡在第 N 本”的具体文件与阶段。
+  2. 为“导入进度 → catalog 刷新 → 分类计数增长”和“大批量导入不阻塞 UI/不丢分类”补充单元/集成回归测试。
 - **验收标准**：
-  - `cd rust-core && cargo check --workspace && cargo test --workspace`（及 Android 侧 `./gradlew testDebugUnitTest` 若涉及 Kotlin 改动）通过；缓存清理后重新打开书籍可自动重建且正文与进度无损。
+  - 新增测试稳定通过，既有 Rust workspace 回归测试全部通过；实机验证窗口响应、分类实时展示和最终结果一致。
+
+---
+
+
+
+
+
+
+
+
+
+
+
+

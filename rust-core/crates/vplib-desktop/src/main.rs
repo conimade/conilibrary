@@ -464,16 +464,30 @@ impl DesktopApp {
 
     fn drain_import_events(&mut self, window: &Window) {
         let mut status = None;
+        let mut catalog_changed = false;
         for event in self.import_service.poll() {
             match event {
                 ImportEvent::Started { total } => {
                     status = Some(format!("正在后台导入电子书，共 {total} 项..."));
                 }
+                ImportEvent::BookImported(book) => {
+                    // Stream each committed book straight into the live
+                    // catalog/category counts without touching SQLite or
+                    // waiting for the batch to finish.
+                    if let Err(error) = self.controller.apply_imported_book(&book) {
+                        eprintln!(
+                            "[ConiLibrary] warning: streaming imported book {} into UI failed: {error}",
+                            book.book_id
+                        );
+                    } else {
+                        catalog_changed = true;
+                    }
+                }
                 ImportEvent::Progress(progress) => {
                     if progress.processed < progress.total {
                         status = Some(format!(
-                            "正在后台导入电子书：{}/{}",
-                            progress.processed, progress.total
+                            "正在后台导入电子书：{}/{} · 已入库 {} 本",
+                            progress.processed, progress.total, progress.imported
                         ));
                     }
                 }
@@ -483,6 +497,7 @@ impl DesktopApp {
                         .reload_after_import(&self.database, &report)
                     {
                         Ok(()) => {
+                            catalog_changed = true;
                             status = Some(format!(
                                 "导入完成：成功 {} 本 · 重复跳过 {} 本 · 格式不支持 {} 本 · 失败 {} 本",
                                 report.imported.len(),
@@ -498,8 +513,10 @@ impl DesktopApp {
                 }
             }
         }
-        if let Some(status) = status {
-            self.overlay_state.status_message = Some(status);
+        if status.is_some() || catalog_changed {
+            if let Some(status) = status {
+                self.overlay_state.status_message = Some(status);
+            }
             window.request_redraw();
         }
     }

@@ -220,6 +220,9 @@ pub struct ImportedBook {
     pub shelf_slot: ShelfSlot,
     pub managed_path: PathBuf,
     pub source_path: PathBuf,
+    pub source_device: String,
+    pub imported_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +278,9 @@ pub struct ImportProgress {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImportEvent {
     Started { total: usize },
+    /// A single book was committed; the host streams it into the live UI
+    /// immediately without waiting for the rest of the batch.
+    BookImported(ImportedBook),
     Progress(ImportProgress),
     Finished(ImportReport),
 }
@@ -680,7 +686,10 @@ fn run_import_batch<F: Fn(ImportEvent)>(
             &mut occupied_ids,
             &mut slot_allocator,
         ) {
-            ImportOutcome::Imported(book) => imported.push(book),
+            ImportOutcome::Imported(book) => {
+                emit(ImportEvent::BookImported(book.clone()));
+                imported.push(book);
+            }
             ImportOutcome::Skipped(item) => skipped.push(item),
             ImportOutcome::Failed(item) => failed.push(item),
         }
@@ -865,6 +874,9 @@ fn import_candidate(
         shelf_slot,
         managed_path,
         source_path,
+        source_device: config.device_id.clone(),
+        imported_at: now_ms,
+        updated_at: now_ms,
     })
 }
 
@@ -2228,6 +2240,7 @@ mod tests {
         let mut started_total = None;
         let mut last_progress = ImportProgress::default();
         let mut finished = None;
+        let mut streamed_book_ids = HashSet::new();
         while wait_started.elapsed() < Duration::from_secs(60) {
             let now = Instant::now();
             max_frame_gap = max_frame_gap.max(now.saturating_duration_since(last_tick));
@@ -2236,6 +2249,9 @@ mod tests {
             for event in service.poll() {
                 match event {
                     ImportEvent::Started { total } => started_total = Some(total),
+                    ImportEvent::BookImported(book) => {
+                        streamed_book_ids.insert(book.book_id);
+                    }
                     ImportEvent::Progress(progress) => last_progress = progress,
                     ImportEvent::Finished(report) => {
                         finished = Some(report);
@@ -2268,6 +2284,11 @@ mod tests {
                 .collect::<HashSet<_>>()
                 .len(),
             50
+        );
+        assert_eq!(
+            streamed_book_ids.len(),
+            50,
+            "every imported book must stream to the UI before Finished"
         );
 
         let db = Database::open(&config.db_path).unwrap();
