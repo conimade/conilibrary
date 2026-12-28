@@ -1132,23 +1132,17 @@ impl WorkspaceController {
     }
 }
 
-/// Draws every workspace overlay owned by `OverlayState` in z-order: global
-/// search on top of the category legend / pinned shelf, with the pulled-book
-/// detail card above the scene. All clicks are emitted as [`WorkspaceAction`].
+/// Draws every workspace overlay owned by `OverlayState` in z-order: the
+/// category legend / pinned shelf and pulled-book detail card sit above the
+/// scene, and the global search window is drawn last in `Order::Foreground`
+/// so it is never covered by either panel. All clicks are emitted as
+/// [`WorkspaceAction`].
 pub fn draw_overlays(
     ctx: &egui::Context,
     controller: &WorkspaceController,
     overlay: &mut OverlayState,
     actions: &mut Vec<WorkspaceAction>,
 ) {
-    let search_open = overlay.search_open;
-    service_desk::draw(
-        ctx,
-        search_open,
-        &mut overlay.search,
-        &controller.catalog,
-        actions,
-    );
     category_panel::draw(
         ctx,
         &mut overlay.category_panel,
@@ -1160,6 +1154,14 @@ pub fn draw_overlays(
         &mut overlay.book_detail,
         controller.detail_book(),
         controller.book_detail_ready(),
+        actions,
+    );
+    let search_open = overlay.search_open;
+    service_desk::draw(
+        ctx,
+        search_open,
+        &mut overlay.search,
+        &controller.catalog,
         actions,
     );
 }
@@ -1679,6 +1681,116 @@ mod tests {
         assert!(!overlay.book_detail.reclassify_open);
         controller.advance(BOOK_PULL_DURATION);
         assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
+    }
+
+    #[test]
+    fn search_hit_from_open_detail_cancels_pull_and_flies_to_target_shelf() {
+        let (_dir, mut database) = open_temp_db();
+        let first = test_book(71, "第一本书", "甲", 1, "A", "#D97706", "UNREAD", 40);
+        let second = test_book(72, "第二本书", "乙", 13, "D", "#7C3AED", "UNREAD", 41);
+        database.upsert_book(&first, "desktop-test", 40).unwrap();
+        database.upsert_book(&second, "desktop-test", 41).unwrap();
+        let catalog = LibraryCatalog::from_database(&database).unwrap();
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::SelectSearchHit { book_id: 71 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        controller.advance(FLY_TO_SHELF_DURATION);
+        let (x, y) = controller.spine_center_px(71).unwrap();
+        let pick = controller.deck.select_current_at(x, y).unwrap();
+        controller.scene.pull_book(pick.book_id).unwrap();
+        controller.advance(BOOK_PULL_DURATION);
+        assert_eq!(controller.detail_book_id(), Some(71));
+
+        // Ctrl+F while the detail card is open, then click another search hit.
+        controller.open_service_desk(&mut overlay);
+        overlay.search_open = true;
+        controller
+            .apply_workspace_action(
+                WorkspaceAction::SelectSearchHit { book_id: 72 },
+                &mut database,
+                "desktop-test",
+                &mut overlay,
+            )
+            .unwrap();
+        assert!(!overlay.search_open);
+        assert_eq!(controller.scene.state(), SceneState::FlyingToShelf);
+        assert_eq!(controller.detail_book_id(), None);
+        let target_shelf = controller.topology.shelf_for_category(13).unwrap().id;
+        assert_eq!(controller.scene.shelf_id(), Some(target_shelf));
+        assert_eq!(controller.highlighted_book_id, Some(72));
+        controller.advance(FLY_TO_SHELF_DURATION);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
+        assert!(controller.shelf_contains_book(target_shelf, 72));
+    }
+
+    #[test]
+    fn service_desk_window_stays_compact_and_above_other_overlays() {
+        let long_title = "非常长的图书标题用于验证服务台检索窗口不会被结果行撑宽".repeat(4);
+        let catalog = LibraryCatalog::from_records(
+            vec![
+                test_book(601, &long_title, "作者甲", 2, "B", "#2563EB", "UNREAD", 10),
+                test_book(602, "短标题", "作者乙", 13, "D", "#7C3AED", "UNREAD", 11),
+            ],
+            vec![],
+        );
+        let controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+        overlay.search_open = true;
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1360.0, 910.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let search_id = egui::Id::new("conilibrary_service_desk");
+        let search_layer = egui::LayerId::new(egui::Order::Foreground, search_id);
+        let mut actions = Vec::new();
+        let mut rect = egui::Rect::NOTHING;
+        for _ in 0..6 {
+            actions.clear();
+            let _ = ctx.run(input(), |ctx| {
+                draw_overlays(ctx, &controller, &mut overlay, &mut actions);
+            });
+            rect = ctx
+                .memory(|memory| memory.area_rect(search_id))
+                .expect("service desk window must be laid out");
+        }
+        assert!(
+            (rect.width() - service_desk::SERVICE_DESK_WIDTH).abs() < 80.0,
+            "service desk width {} px (rect {rect:?})",
+            rect.width()
+        );
+        assert!(rect.left() >= 0.0 && rect.right() <= 1360.0);
+        assert_eq!(ctx.layer_id_at(rect.center()), Some(search_layer));
+        ctx.memory(|memory| {
+            let layers: Vec<_> = memory.layer_ids().collect();
+            let search_pos = layers
+                .iter()
+                .position(|layer| *layer == search_layer)
+                .expect("search layer registered");
+            for other in [
+                egui::Id::new("conilibrary_category_legend"),
+                egui::Id::new("conilibrary_pinned_books"),
+                egui::Id::new("conilibrary_book_detail"),
+            ] {
+                if let Some(other_pos) = layers.iter().position(|layer| layer.id == other) {
+                    assert!(
+                        search_pos > other_pos,
+                        "service desk must draw above {other:?} (search={search_pos}, other={other_pos})"
+                    );
+                }
+            }
+        });
     }
 
     #[test]

@@ -230,6 +230,22 @@ fn make_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Fixed body width of the service-desk search window so long result rows can
+/// never stretch the window across the whole screen.
+pub const SERVICE_DESK_WIDTH: f32 = 640.0;
+/// Maximum visible height of the scrollable result list.
+pub const SERVICE_DESK_RESULTS_MAX_HEIGHT: f32 = 360.0;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
 /// Renders the floating service-desk window. `open` is the top-level overlay
 /// flag; direct field edits mutate `state` so filtering is live on every frame.
 pub fn draw(
@@ -245,13 +261,16 @@ pub fn draw(
 
     egui::Window::new("服务台检索")
         .id(Id::new("conilibrary_service_desk"))
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .movable(false)
         .anchor(Align2::CENTER_TOP, [0.0, 92.0])
-        .default_width(600.0)
+        .default_width(SERVICE_DESK_WIDTH)
+        .min_width(SERVICE_DESK_WIDTH)
+        .max_width(SERVICE_DESK_WIDTH)
         .show(ctx, |ui| {
-            ui.set_width(600.0);
+            ui.set_width(SERVICE_DESK_WIDTH);
             ui.horizontal(|ui| {
                 ui.label("检索范围");
                 for option in SearchField::OPTIONS {
@@ -272,7 +291,7 @@ pub fn draw(
             let response = ui.add(
                 egui::TextEdit::singleline(&mut state.query)
                     .hint_text("输入书名、作者、ISBN 或笔记关键词…")
-                    .desired_width(568.0),
+                    .desired_width((SERVICE_DESK_WIDTH - 32.0).max(120.0)),
             );
             if state.focus_requested {
                 response.request_focus();
@@ -280,7 +299,7 @@ pub fn draw(
             }
 
             let hits = search_books(catalog, &state.query, state.field);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if state.query.trim().is_empty() {
                     ui.label(format!("馆藏共 {} 本", hits.len()));
                 } else {
@@ -297,13 +316,14 @@ pub fn draw(
 
             egui::ScrollArea::vertical()
                 .id_salt("conilibrary_service_desk_results")
-                .max_height(360.0)
+                .auto_shrink([false, true])
+                .max_height(SERVICE_DESK_RESULTS_MAX_HEIGHT)
                 .show(ui, |ui| {
                     for hit in hits.iter().take(MAX_VISIBLE_SEARCH_HITS) {
                         let color = parse_srgb_hex(&hit.color_hex)
                             .map(|[r, g, b]| Color32::from_rgb(r, g, b))
                             .unwrap_or_else(|| Color32::from_rgb(210, 160, 105));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let (rect, _) =
                                 ui.allocate_exact_size(egui::vec2(7.0, 20.0), egui::Sense::hover());
                             ui.painter().rect_filled(rect, 2.0, color);
@@ -312,10 +332,14 @@ pub fn draw(
                                 .iter()
                                 .find(|spec| spec.id as i32 == hit.category_id)
                                 .map(|spec| {
-                                    format!("{}区 · {}", spec.zone.as_str(), category_display_name(hit.category_id))
+                                    format!(
+                                        "{}区 · {}",
+                                        spec.zone.as_str(),
+                                        category_display_name(hit.category_id)
+                                    )
                                 })
                                 .unwrap_or_else(|| format!("{}区", hit.zone));
-                            let title = format!("《{}》", hit.title);
+                            let title = truncate_chars(&format!("《{}》", hit.title), 34);
                             if ui
                                 .selectable_label(false, RichText::new(title).strong())
                                 .clicked()
@@ -325,14 +349,20 @@ pub fn draw(
                                 });
                             }
                             let author = if hit.author.trim().is_empty() {
-                                "佚名"
+                                "佚名".to_owned()
                             } else {
-                                hit.author.trim()
+                                truncate_chars(hit.author.trim(), 16)
                             };
-                            ui.label(author);
+                            ui.label(RichText::new(author).weak());
                             ui.label(RichText::new(zone_label).weak());
                             if !hit.isbn.trim().is_empty() {
-                                ui.label(RichText::new(format!("ISBN {}", hit.isbn.trim())).weak());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "ISBN {}",
+                                        truncate_chars(hit.isbn.trim(), 20)
+                                    ))
+                                    .weak(),
+                                );
                             }
                             if hit.matched_field == SearchField::Notes {
                                 ui.label(RichText::new("笔记命中").color(color));
@@ -340,7 +370,13 @@ pub fn draw(
                         });
                         if let Some(snippet) = &hit.snippet {
                             ui.indent(("search_snippet", hit.book_id), |ui| {
-                                ui.label(RichText::new(format!("笔记：{snippet}")).weak());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "笔记：{}",
+                                        truncate_chars(snippet, 52)
+                                    ))
+                                    .weak(),
+                                );
                             });
                         }
                         ui.separator();
