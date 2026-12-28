@@ -42,6 +42,11 @@ Section "ConiLibrary (required)" SecMain
   SetOverwrite on
   File "..\rust-core\target\x86_64-pc-windows-msvc\release\${APP_EXE}"
 
+  ; T53: classifier model assets copied next to the executable by build-windows.ps1.
+  SetOutPath "$INSTDIR\models"
+  File "..\rust-core\target\x86_64-pc-windows-msvc\release\models\*.*"
+  SetOutPath "$INSTDIR"
+
   WriteRegStr HKCU "Software\ConiLibrary" "InstallDir" "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -64,6 +69,7 @@ SectionEnd
 Section "Uninstall"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\Uninstall.exe"
+  RMDir /r "$INSTDIR\models"
   RMDir "$INSTDIR"
 
   Delete "$SMPROGRAMS\ConiLibrary\ConiLibrary.lnk"

@@ -109,6 +109,21 @@ if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
 
 Write-Host "[build-windows] Built $exePath"
 
+# T53: place the classifier model files next to the executable so the desktop
+# importer can locate `<exe_dir>\models` at runtime.
+$modelsSource = Join-Path $RepoRoot "assets\models"
+$runtimeDir = Split-Path -Parent $exePath
+$modelsDest = Join-Path $runtimeDir "models"
+New-Item -ItemType Directory -Path $modelsDest -Force | Out-Null
+foreach ($modelFile in @("model_quantized.onnx", "tokenizer.json", "SHA256SUMS.txt")) {
+    $sourcePath = Join-Path $modelsSource $modelFile
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw "Classifier model asset not found: $sourcePath (run scripts/fetch_classifier_model.ps1 first)"
+    }
+    Copy-Item -LiteralPath $sourcePath -Destination (Join-Path $modelsDest $modelFile) -Force
+}
+Write-Host "[build-windows] Staged classifier models in $modelsDest"
+
 if (-not $SkipInstaller) {
     $makensis = Find-Makensis
     if (-not $makensis) {

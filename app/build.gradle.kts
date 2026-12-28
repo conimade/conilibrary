@@ -88,6 +88,14 @@ android {
         unitTests.isIncludeAndroidResources = true
     }
 
+    sourceSets {
+        getByName("main") {
+            // T53: package the shared repo assets/models classifier assets into
+            // the APK under assets/models/ while keeping app/src/main/assets.
+            assets.srcDir(rootProject.file("assets"))
+        }
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
