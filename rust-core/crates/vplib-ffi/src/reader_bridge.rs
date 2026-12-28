@@ -52,9 +52,67 @@ pub fn load_reader_book(
     code_block_wrap: bool,
     show_code_line_numbers: bool,
 ) -> ReaderBookDto {
-    match load_book(file_path, viewport_width, viewport_height, font_size, line_height,
-        code_block_wrap, show_code_line_numbers)
-    {
+    run_reader_book(
+        file_path,
+        None,
+        viewport_width,
+        viewport_height,
+        font_size,
+        line_height,
+        code_block_wrap,
+        show_code_line_numbers,
+    )
+}
+
+/// Same as [`load_reader_book`] but uses the derived parse cache under
+/// `cache_dir` (`context.cacheDir/reader/` on Android). Corrupt/stale caches
+/// and unwritable cache directories transparently fall back to parsing the
+/// original book file.
+#[allow(clippy::too_many_arguments)]
+pub fn load_reader_book_cached(
+    file_path: &str,
+    cache_dir: &str,
+    viewport_width: f64,
+    viewport_height: f64,
+    font_size: f64,
+    line_height: f64,
+    code_block_wrap: bool,
+    show_code_line_numbers: bool,
+) -> ReaderBookDto {
+    let cache = (!cache_dir.trim().is_empty()).then_some(cache_dir);
+    run_reader_book(
+        file_path,
+        cache,
+        viewport_width,
+        viewport_height,
+        font_size,
+        line_height,
+        code_block_wrap,
+        show_code_line_numbers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reader_book(
+    file_path: &str,
+    cache_dir: Option<&str>,
+    viewport_width: f64,
+    viewport_height: f64,
+    font_size: f64,
+    line_height: f64,
+    code_block_wrap: bool,
+    show_code_line_numbers: bool,
+) -> ReaderBookDto {
+    match load_book(
+        file_path,
+        cache_dir,
+        viewport_width,
+        viewport_height,
+        font_size,
+        line_height,
+        code_block_wrap,
+        show_code_line_numbers,
+    ) {
         Ok(book) => book,
         Err(message) => ReaderBookDto {
             title: String::new(),
@@ -66,28 +124,13 @@ pub fn load_reader_book(
     }
 }
 
-fn load_book(
-    file_path: &str,
-    viewport_width: f64,
-    viewport_height: f64,
-    font_size: f64,
-    line_height: f64,
-    code_block_wrap: bool,
-    show_code_line_numbers: bool,
-) -> Result<ReaderBookDto, String> {
-    let path = Path::new(file_path);
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let fallback_title = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("")
-        .to_string();
+fn load_direct_book(
+    path: &Path,
+    extension: &str,
+    fallback_title: &str,
+) -> Result<LoadedBook, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("无法读取正文文件：{error}"))?;
-    let loaded = match extension.as_str() {
+    match extension {
         "epub" => {
             let epub = load_epub(&bytes).map_err(|error| format!("EPUB 解析失败：{error}"))?;
             let mut chapters = Vec::with_capacity(epub.chapters.len());
@@ -115,12 +158,12 @@ fn load_book(
                     image_bytes,
                 });
             }
-            LoadedBook {
-                title: epub.title.unwrap_or_else(|| fallback_title.clone()),
+            Ok(LoadedBook {
+                title: epub.title.unwrap_or_else(|| fallback_title.to_string()),
                 author: epub.author.unwrap_or_default(),
                 format: "EPUB".to_string(),
                 chapters,
-            }
+            })
         }
         "txt" => {
             let txt = load_txt(&bytes);
@@ -134,14 +177,108 @@ fn load_book(
                     image_bytes: HashMap::new(),
                 })
                 .collect();
-            LoadedBook {
-                title: fallback_title.clone(),
+            Ok(LoadedBook {
+                title: fallback_title.to_string(),
                 author: String::new(),
                 format: "TXT".to_string(),
                 chapters,
+            })
+        }
+        other => Err(format!("不支持的阅读格式：{other}")),
+    }
+}
+
+fn load_cached_book(
+    path: &Path,
+    extension: &str,
+    fallback_title: &str,
+    cache_dir: &str,
+) -> Result<LoadedBook, String> {
+    if !matches!(extension, "epub" | "txt") {
+        return Err(format!("不支持的阅读格式：{extension}"));
+    }
+    let content_hash = vplib_reader::content_hash_file(path)
+        .map_err(|error| format!("无法读取正文文件：{error}"))?;
+    let cached = vplib_reader::load_book_cached(path, &content_hash, Path::new(cache_dir))
+        .map_err(|error| format!("正文解析失败：{error}"))?;
+    let format = match cached.format {
+        vplib_reader::ReaderFormat::Epub => "EPUB",
+        vplib_reader::ReaderFormat::Txt => "TXT",
+    };
+    let title = cached
+        .title
+        .clone()
+        .unwrap_or_else(|| fallback_title.to_string());
+    let author = cached.author.clone().unwrap_or_default();
+    let chapters = cached
+        .chapters
+        .iter()
+        .map(|chapter| {
+            let mut image_sizes = HashMap::new();
+            let mut image_bytes = HashMap::new();
+            for block in &chapter.blocks {
+                let SemanticBlock::Image { src, .. } = block else {
+                    continue;
+                };
+                let archive_path = resolve_chapter_resource(&chapter.href, src);
+                if let Some(dimensions) = cached.image_sizes.get(&archive_path) {
+                    image_sizes.insert(src.clone(), *dimensions);
+                }
+                if !image_bytes.contains_key(src) {
+                    if let Some(resource) = cached.resources.get(&archive_path) {
+                        image_bytes.insert(src.clone(), resource.clone());
+                    }
+                }
+            }
+            ChapterSource {
+                title: chapter.title.clone(),
+                blocks: chapter.blocks.clone(),
+                image_sizes,
+                image_bytes,
+            }
+        })
+        .collect();
+    Ok(LoadedBook {
+        title,
+        author,
+        format: format.to_string(),
+        chapters,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_book(
+    file_path: &str,
+    cache_dir: Option<&str>,
+    viewport_width: f64,
+    viewport_height: f64,
+    font_size: f64,
+    line_height: f64,
+    code_block_wrap: bool,
+    show_code_line_numbers: bool,
+) -> Result<ReaderBookDto, String> {
+    let path = Path::new(file_path);
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let fallback_title = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
+        .to_string();
+    let loaded = if let Some(cache_dir) = cache_dir {
+        match load_cached_book(path, &extension, &fallback_title, cache_dir) {
+            Ok(book) => book,
+            Err(error) => {
+                // Any cache-related failure degrades to direct parsing.
+                log::warn!("vplib-ffi: cached reader load failed, falling back: {error}");
+                load_direct_book(path, &extension, &fallback_title)?
             }
         }
-        other => return Err(format!("不支持的阅读格式：{other}")),
+    } else {
+        load_direct_book(path, &extension, &fallback_title)?
     };
 
     if loaded.chapters.is_empty() {
@@ -604,6 +741,8 @@ fn default_gap_em(block: &SemanticBlock, base_font_size: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
 
     fn fixture(name: &str) -> String {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -715,6 +854,88 @@ mod tests {
 
         let missing = load_reader_book("does-not-exist.epub", 360.0, 600.0, 18.0, 1.5, true, false);
         assert!(!missing.error.is_empty());
+    }
+
+    #[test]
+    fn cached_load_matches_direct_load_recovers_corruption_and_handles_unwritable_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache").join("reader");
+        let source = fixture("sample_tech.epub");
+        let direct = load_reader_book(&source, 360.0, 600.0, 18.0, 1.55, true, false);
+        assert!(direct.error.is_empty(), "unexpected error: {}", direct.error);
+
+        let cache_arg = cache_dir.to_string_lossy().into_owned();
+        let first = load_reader_book_cached(
+            &source, &cache_arg, 360.0, 600.0, 18.0, 1.55, true, false,
+        );
+        assert!(first.error.is_empty(), "unexpected error: {}", first.error);
+        assert_eq!(first.title, direct.title);
+        assert_eq!(first.author, direct.author);
+        assert_eq!(first.format, direct.format);
+        assert_eq!(first.pages.len(), direct.pages.len());
+        for (a, b) in first.pages.iter().zip(direct.pages.iter()) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.blocks.len(), b.blocks.len());
+        }
+        // Image bytes must be preserved through the cache.
+        let first_images: Vec<&ReaderBlockDto> = first
+            .pages
+            .iter()
+            .flat_map(|page| page.blocks.iter())
+            .filter(|block| block.kind == "image")
+            .collect();
+        let direct_images: Vec<&ReaderBlockDto> = direct
+            .pages
+            .iter()
+            .flat_map(|page| page.blocks.iter())
+            .filter(|block| block.kind == "image")
+            .collect();
+        assert!(!first_images.is_empty());
+        assert_eq!(first_images.len(), direct_images.len());
+        for (a, b) in first_images.iter().zip(direct_images.iter()) {
+            assert_eq!(a.image_data, b.image_data);
+            assert_eq!(a.image_width_px, b.image_width_px);
+            assert_eq!(a.image_height_px, b.image_height_px);
+        }
+
+        let files: Vec<PathBuf> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "first open must write exactly one cache entry");
+        assert!(!files.iter().any(|p| p.extension().is_some_and(|e| e == "tmp")));
+
+        // Second load hits cache and matches.
+        let second = load_reader_book_cached(
+            &source, &cache_arg, 360.0, 600.0, 18.0, 1.55, true, false,
+        );
+        assert!(second.error.is_empty());
+        assert_eq!(second.pages.len(), direct.pages.len());
+
+        // Corrupted cache transparently rebuilds.
+        fs::write(&files[0], b"corrupt").unwrap();
+        let recovered = load_reader_book_cached(
+            &source, &cache_arg, 360.0, 600.0, 18.0, 1.55, true, false,
+        );
+        assert!(recovered.error.is_empty(), "unexpected error: {}", recovered.error);
+        assert_eq!(recovered.pages.len(), direct.pages.len());
+        assert!(fs::metadata(&files[0]).unwrap().len() > 16);
+
+        // Unwritable cache directory still opens the book.
+        let blocker = dir.path().join("cache-blocker");
+        fs::write(&blocker, b"file").unwrap();
+        let fallback = load_reader_book_cached(
+            &source,
+            &blocker.to_string_lossy(),
+            360.0,
+            600.0,
+            18.0,
+            1.55,
+            true,
+            false,
+        );
+        assert!(fallback.error.is_empty(), "unexpected error: {}", fallback.error);
+        assert_eq!(fallback.pages.len(), direct.pages.len());
     }
 
     #[test]

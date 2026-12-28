@@ -9,6 +9,7 @@ pub mod epub_loader;
 pub mod layout;
 pub mod paginator;
 pub mod pdf_bridge;
+pub mod reader_cache;
 pub mod render_pass;
 pub mod sanitizer;
 pub mod selection;
@@ -49,6 +50,18 @@ pub use layout::{
 pub use paginator::{
     AnchorRelocation, BookPaginationSummary, ChapterContent, Paginator, PaginatorBook,
     ReadingAnchor, PRIORITY_RADIUS,
+};
+pub use reader_cache::{
+    cache_file_path, cleanup_cache_for_missing_sources, cleanup_reader_cache,
+    cleanup_stale_versions, content_hash_bytes, content_hash_file, decode_payload, encode_payload,
+    enforce_cache_size_limit, load_book_cached, load_cache_index, load_cache_index_for_hash,
+    load_cached_chapter, load_cached_resource, parse_invocation_count, read_cache,
+    read_cache_header, read_cache_index, reset_parse_invocation_count, warm_cache,
+    write_cache_atomic, write_tmp_and_rename, CacheCleanupReport, CachedBook, LoadedReaderBook,
+    LoadedReaderChapter, ReaderCacheChapter, ReaderCacheError, ReaderCacheHeader, ReaderCacheIndex,
+    ReaderCacheIndexChapter, ReaderCacheIndexResource, ReaderCacheMeta, ReaderCachePayload,
+    ReaderFormat, CACHE_FILE_EXTENSION, CACHE_MAGIC, CACHE_SCHEMA_VERSION,
+    DEFAULT_CACHE_SIZE_LIMIT_BYTES, PARSER_VERSION,
 };
 pub use pdf_bridge::{
     PdfBridgeError, PdfPageFrame, PdfPageTextureCache, PdfPixelFormat,

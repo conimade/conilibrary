@@ -309,6 +309,9 @@ pub struct ImportConfig {
     /// Defaults to `models/` next to the executable (T53); when missing the
     /// importer silently falls back to rule-only classification.
     pub model_dir: Option<PathBuf>,
+    /// Derived parse-cache directory for post-import warm-up and lifecycle
+    /// cleanup. Lives outside `books/` and the database directory.
+    pub reader_cache_dir: PathBuf,
 }
 
 impl Default for ImportConfig {
@@ -326,6 +329,7 @@ impl Default for ImportConfig {
             books_dir,
             device_id: DEFAULT_DEVICE_ID.to_owned(),
             model_dir,
+            reader_cache_dir: crate::ui::reader_hud::default_reader_cache_dir(),
         }
     }
 }
@@ -391,7 +395,11 @@ impl ImportService {
                         continue;
                     }
                     let report = run_import_batch(&config, &paths, &send_event);
+                    let imported_books = report.imported.clone();
                     send_event(ImportEvent::Finished(report));
+                    if !imported_books.is_empty() {
+                        spawn_post_import_cache_maintenance(config.clone(), imported_books);
+                    }
                 }
             })
             .map_err(ImportError::WorkerStart)?;
@@ -434,6 +442,58 @@ impl Drop for ImportService {
         self.command_tx.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+    }
+}
+
+/// Low-priority background warm-up + cache lifecycle cleanup triggered after
+/// an import batch has been committed and reported to the UI. Any failure is
+/// logged only: imports are never rolled back and user data is never touched
+/// outside the derived cache directory.
+fn spawn_post_import_cache_maintenance(config: ImportConfig, imported: Vec<ImportedBook>) {
+    let spawn = thread::Builder::new()
+        .name("conilibrary-cache-warm".to_owned())
+        .spawn(move || {
+            prewarm_imported_books(&config, &imported);
+            let cleanup = vplib_reader::cleanup_reader_cache(
+                &config.reader_cache_dir,
+                &config.books_dir,
+                vplib_reader::DEFAULT_CACHE_SIZE_LIMIT_BYTES,
+            );
+            if cleanup.removed_stale_or_corrupt > 0
+                || cleanup.removed_missing_source > 0
+                || cleanup.removed_lru > 0
+            {
+                eprintln!(
+                    "[ConiLibrary] reader cache cleanup: stale={}, orphan={}, lru={}, bytes_after={}",
+                    cleanup.removed_stale_or_corrupt,
+                    cleanup.removed_missing_source,
+                    cleanup.removed_lru,
+                    cleanup.bytes_after
+                );
+            }
+        });
+    if let Err(error) = spawn {
+        eprintln!("[ConiLibrary] warning: reader cache warm-up thread failed to start: {error}");
+    }
+}
+
+/// Synchronous helper used by the warm-up thread and tests. Only EPUB/TXT
+/// managed copies are pre-parsed; PDF has no text parse cache.
+pub fn prewarm_imported_books(config: &ImportConfig, imported: &[ImportedBook]) {
+    for book in imported {
+        if !matches!(book.format, EbookFormat::Epub | EbookFormat::Txt) {
+            continue;
+        }
+        if let Err(error) = vplib_reader::warm_cache(
+            &book.managed_path,
+            &book.content_hash,
+            &config.reader_cache_dir,
+        ) {
+            eprintln!(
+                "[ConiLibrary] warning: reader cache warm-up failed for {}: {error}",
+                book.title
+            );
         }
     }
 }
@@ -1603,6 +1663,7 @@ mod tests {
             books_dir: data_dir.join("books"),
             device_id: "desktop-test".to_owned(),
             model_dir: None,
+            reader_cache_dir: data_dir.join("cache").join("reader"),
         }
     }
 
@@ -2230,5 +2291,38 @@ mod tests {
         restarted.submit(vec![path]).unwrap();
         let (report, _) = wait_for_finish(&restarted, Duration::from_secs(30));
         assert_eq!(report.imported.len(), 1);
+    }
+
+    #[test]
+    fn post_import_cache_prewarm_generates_cache_and_failure_never_affects_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = temp_config(&dir);
+        let path = write_txt(
+            &dir.path().join("inbox/warm.txt"),
+            "ͨѶԭ��\n���ߣ�Claude Shannon\n��Ϣ�۵����֮��\n",
+        );
+        let report = run_import_batch(&config, &[path], &|_| {});
+        assert!(report.failed.is_empty(), "unexpected failures: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 1);
+        let book = &report.imported[0];
+        let cache_path = vplib_reader::cache_file_path(&config.reader_cache_dir, &book.content_hash);
+        assert!(!cache_path.exists(), "prewarm must run after import, not inside batch");
+
+        prewarm_imported_books(&config, &report.imported);
+        assert!(cache_path.is_file(), "post-import prewarm must generate cache");
+        let cached = vplib_reader::read_cache(&cache_path, &book.content_hash).unwrap();
+        assert!(!cached.payload.chapters.is_empty());
+
+        // Unwritable cache location: warm-up fails silently, managed book copy
+        // and database rows stay intact.
+        let blocker = dir.path().join("cache-is-a-file");
+        fs::write(&blocker, b"not a dir").unwrap();
+        let mut broken = config.clone();
+        broken.reader_cache_dir = blocker;
+        prewarm_imported_books(&broken, &report.imported);
+        assert!(book.managed_path.is_file());
+        let database = Database::open(&config.db_path).unwrap();
+        assert_eq!(database.load_books().unwrap().len(), 1);
+        assert_eq!(fs::read_dir(&config.books_dir).unwrap().count(), 1);
     }
 }

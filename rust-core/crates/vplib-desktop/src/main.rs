@@ -122,7 +122,8 @@ impl DesktopApp {
             }
         };
         let logical_viewport = [state.width as f32, state.height as f32];
-        let mut reader = ReaderHud::new();
+        let mut reader = ReaderHud::new()
+            .with_reader_cache_dir(crate::ui::reader_hud::default_reader_cache_dir());
         reader.resize(logical_viewport[0], logical_viewport[1]);
         reader.attach_settings_store(crate::ui::reader_hud::ReaderSettingsStore::new(
             crate::ui::reader_hud::ReaderSettingsStore::default_path(),

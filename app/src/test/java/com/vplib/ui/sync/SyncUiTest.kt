@@ -98,6 +98,17 @@ class SyncUiTest {
             showCodeLineNumbers: Boolean,
         ): ReaderBookDto = error("unused")
 
+        override fun loadReaderBookCached(
+            filePath: String,
+            cacheDir: String,
+            viewportWidth: Double,
+            viewportHeight: Double,
+            fontSize: Double,
+            lineHeight: Double,
+            codeBlockWrap: Boolean,
+            showCodeLineNumbers: Boolean,
+        ): ReaderBookDto = error("unused")
+
         override fun navigateToShelf(shelfId: ULong, bookId: ULong?) = Unit
 
         override fun openBookInReader(bookId: ULong) = Unit

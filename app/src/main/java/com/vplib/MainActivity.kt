@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
                     eventBus = eventBus,
                     bookImporter = importer,
                     contentStore = contentStore,
+                    readerCacheDir = File(applicationContext.cacheDir, "reader"),
                 ) as T
             }
         }

@@ -28,13 +28,12 @@ use thiserror::Error;
 
 use vplib_reader::{
     build_page_plan, code_block_at as query_code_block_at, code_block_badge_label,
-    compose_spread_plan, expand_wavy_stroke, load_epub, load_txt, read_epub_resource,
-    resolve_chapter_resource, AdaptiveSpreadLayout, CodeBlockHit, GlyphHitBoxIndex,
-    HighlightRange, PageContent, PageLayout, PageRenderPlan, PageSpreadMode, Paginator,
-    PaginatorBook, ReaderChrome, ReaderTextSelection, ReaderTheme, ReadingAnchor, Rect,
-    RgbaColor, SelectionController, SelectionHandle, SelectionRange, SelectionState,
-    SelectionVisual, SpreadSide, SpreadViewport, TextAlign, TextRole, WavyUnderlineRange,
-    spread_pair_for_page,
+    compose_spread_plan, expand_wavy_stroke, load_book_cached, resolve_chapter_resource,
+    AdaptiveSpreadLayout, ChapterContent, CodeBlockHit, GlyphHitBoxIndex, HighlightRange,
+    PageContent, PageLayout, PageRenderPlan, PageSpreadMode, Paginator, PaginatorBook,
+    ReaderChrome, ReaderTextSelection, ReaderTheme, ReadingAnchor, Rect, RgbaColor,
+    SelectionController, SelectionHandle, SelectionRange, SelectionState, SelectionVisual,
+    SpreadSide, SpreadViewport, TextAlign, TextRole, WavyUnderlineRange, spread_pair_for_page,
 };
 
 use crate::db::{BookmarkEntity, Database, DbError, NoteEntity};
@@ -63,6 +62,22 @@ const READER_DOUBLE_CLICK_DISTANCE: f32 = 12.0;
 
 /// Persisted desktop reader settings file name (atomic JSON store).
 pub const READER_SETTINGS_FILE: &str = "reader_settings.json";
+
+/// Resolves the derived reader parse-cache directory:
+/// `%LOCALAPPDATA%\ConiLibrary\cache\reader\` (never under `books/`).
+pub fn default_reader_cache_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join(crate::db::APP_DATA_DIR)
+            .join("cache")
+            .join("reader");
+    }
+    crate::db::default_db_path()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cache")
+        .join("reader")
+}
 pub const DEFAULT_CODE_BLOCK_WRAP: bool = true;
 pub const DEFAULT_SHOW_CODE_LINE_NUMBERS: bool = false;
 
@@ -433,6 +448,8 @@ pub struct ReaderHud {
     settings: ReaderSettings,
     /// Optional atomic JSON store; when attached every toggle persists there.
     settings_store: Option<ReaderSettingsStore>,
+    /// Explicit derived-cache directory for EPUB/TXT parse results.
+    reader_cache_dir: PathBuf,
     /// GPU textures for decoded EPUB images keyed like `ReaderSession::image_sources`.
     image_textures: std::collections::HashMap<String, egui::TextureHandle>,
     /// Pointer press origin and drag flag used to distinguish page-turn clicks
@@ -473,6 +490,7 @@ impl ReaderHud {
             pending_clipboard: None,
             settings: ReaderSettings::default(),
             settings_store: None,
+            reader_cache_dir: default_reader_cache_dir(),
             image_textures: std::collections::HashMap::new(),
             press_origin: None,
             press_moved: false,
@@ -483,6 +501,22 @@ impl ReaderHud {
             pan_drag: None,
             last_zoom_click: None,
         }
+    }
+
+    /// Creates a HUD that reads/writes parse caches under `cache_dir`.
+    pub fn with_reader_cache_dir(mut self, cache_dir: impl Into<PathBuf>) -> Self {
+        self.reader_cache_dir = cache_dir.into();
+        self
+    }
+
+    /// Updates the derived parse-cache directory.
+    pub fn set_reader_cache_dir(&mut self, cache_dir: impl Into<PathBuf>) {
+        self.reader_cache_dir = cache_dir.into();
+    }
+
+    /// Current derived parse-cache directory.
+    pub fn reader_cache_dir(&self) -> &Path {
+        &self.reader_cache_dir
     }
 
     /// Creates a HUD that loads and persists reader settings in `store`.
@@ -727,39 +761,47 @@ impl ReaderHud {
                 book.title, book.content_hash
             ))
         })?;
-        let bytes = fs::read(&path)?;
+        if format == EbookFormat::Pdf {
+            return Err(ReaderError::Message(
+                "PDF 阅读视图正在 WinRT 栅格化桥接中，暂不支持文本批注排版".to_owned(),
+            ));
+        }
+        let loaded = load_book_cached(&path, &book.content_hash, &self.reader_cache_dir)
+            .map_err(|error| {
+                ReaderError::Message(match format {
+                    EbookFormat::Epub => format!("EPUB 解析失败：{error}"),
+                    _ => format!("正文解析失败：{error}"),
+                })
+            })?;
         let mut image_sources = std::collections::HashMap::new();
-        let paginator_book = match format {
-            EbookFormat::Txt => {
-                let txt = load_txt(&bytes);
-                PaginatorBook::from_txt(&txt)
-            }
-            EbookFormat::Epub => {
-                let epub = load_epub(&bytes)
-                    .map_err(|error| ReaderError::Message(format!("EPUB 解析失败：{error}")))?;
-                for (chapter_index, chapter) in epub.chapters.iter().enumerate() {
-                    for block in &chapter.blocks {
-                        let vplib_reader::SemanticBlock::Image { src, .. } = block else {
-                            continue;
-                        };
-                        let key = image_texture_key(chapter_index, src);
-                        if image_sources.contains_key(&key) {
-                            continue;
-                        }
-                        let archive_path = resolve_chapter_resource(&chapter.href, src);
-                        if let Some(resource) = read_epub_resource(&bytes, &archive_path) {
-                            image_sources.insert(key, resource);
-                        }
-                    }
+        let mut chapters = Vec::with_capacity(loaded.chapters.len());
+        for (chapter_index, chapter) in loaded.chapters.iter().enumerate() {
+            let mut chapter_image_sizes = std::collections::HashMap::new();
+            for block in &chapter.blocks {
+                let vplib_reader::SemanticBlock::Image { src, .. } = block else {
+                    continue;
+                };
+                let archive_path = resolve_chapter_resource(&chapter.href, src);
+                if let Some(dimensions) = loaded.image_sizes.get(&archive_path) {
+                    chapter_image_sizes.insert(src.clone(), *dimensions);
                 }
-                PaginatorBook::from_epub(&epub)
+                let key = image_texture_key(chapter_index, src);
+                if image_sources.contains_key(&key) {
+                    continue;
+                }
+                if let Some(resource) = loaded.resources.get(&archive_path) {
+                    image_sources.insert(key, resource.clone());
+                }
             }
-            EbookFormat::Pdf => {
-                return Err(ReaderError::Message(
-                    "PDF 阅读视图正在 WinRT 栅格化桥接中，暂不支持文本批注排版".to_owned(),
-                ));
-            }
-        };
+            chapters.push(ChapterContent {
+                title: chapter.title.clone(),
+                blocks: chapter.blocks.clone(),
+                start_char_offset: chapter.start_char_offset,
+                end_char_offset: chapter.end_char_offset,
+                image_sizes: chapter_image_sizes,
+            });
+        }
+        let paginator_book = PaginatorBook::new(chapters);
         if paginator_book.chapter_count() == 0 {
             return Err(ReaderError::Message(format!(
                 "《{}》没有可排版的正文内容",
@@ -3229,7 +3271,9 @@ mod tests {
         fs::write(&path, &epub).unwrap();
         let book = test_book(1, &content_hash, "READING", false, 100);
         database.upsert_book(&book, "test-device", 100).unwrap();
-        let mut hud = ReaderHud::new().with_settings_store(store.clone());
+        let mut hud = ReaderHud::new()
+            .with_settings_store(store.clone())
+            .with_reader_cache_dir(dir.path().join("cache").join("reader"));
         hud.resize(viewport[0], viewport[1]);
         hud.open_book(1, &books_dir, &database).unwrap();
         CodeReaderFixture {
@@ -3288,7 +3332,8 @@ mod tests {
         fs::write(&path, content.as_bytes()).unwrap();
         let book = test_book(1, &content_hash, "UNREAD", false, 100);
         database.upsert_book(&book, "test-device", 100).unwrap();
-        let mut hud = ReaderHud::new();
+        let mut hud = ReaderHud::new()
+            .with_reader_cache_dir(dir.path().join("cache").join("reader"));
         hud.resize(viewport[0], viewport[1]);
         hud.open_book(1, &books_dir, &database).unwrap();
         ReaderFixture {
@@ -3882,7 +3927,8 @@ mod tests {
         assert!(!controller.catalog.book(1).unwrap().has_reading_ribbon());
         assert!(!controller.catalog.book(1).unwrap().has_finished_glow());
 
-        let mut hud = ReaderHud::new();
+        let mut hud = ReaderHud::new()
+            .with_reader_cache_dir(dir.path().join("cache").join("reader"));
         hud.resize(1360.0, 910.0);
         hud.open_book(1, &books_dir, &database).unwrap();
         let summary = hud.session_summary().unwrap();
@@ -4024,7 +4070,8 @@ func main() {
         let book = test_book(1, &content_hash, "READING", false, 100);
         database.upsert_book(&book, "test-device", 100).unwrap();
 
-        let mut hud = ReaderHud::new();
+        let mut hud = ReaderHud::new()
+            .with_reader_cache_dir(dir.path().join("cache").join("reader"));
         hud.resize(800.0, 900.0);
         hud.open_book(1, &books_dir, &database).unwrap();
         let visible = hud.visible_page_layouts();
@@ -4323,7 +4370,8 @@ func main() {
         let book = test_book(1, &content_hash, "UNREAD", false, 100);
         database.upsert_book(&book, "test-device", 100).unwrap();
 
-        let mut hud = ReaderHud::new();
+        let mut hud = ReaderHud::new()
+            .with_reader_cache_dir(dir.path().join("cache").join("reader"));
         hud.resize(1360.0, 910.0);
         hud.open_book(1, &books_dir, &database).unwrap();
         assert_eq!(hud.current_chapter_index(), Some(1));
@@ -4400,5 +4448,59 @@ func main() {
         assert_eq!(hud.current_chapter_index(), Some(2));
         assert!(!hud.menu_visible());
         assert!(!hud.settings_visible());
+    }
+
+    #[test]
+    fn open_book_generates_reader_cache_recovers_from_corruption_and_survives_unwritable_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        let cache_dir = dir.path().join("cache").join("reader");
+        let mut database = Database::open(dir.path().join("reader-cache-test.db")).unwrap();
+        let content = sample_reader_text();
+        let content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+        let path = managed_book_path(&books_dir, &content_hash, EbookFormat::Txt);
+        fs::write(&path, content.as_bytes()).unwrap();
+        let book = test_book(1, &content_hash, "UNREAD", false, 100);
+        database.upsert_book(&book, "test-device", 100).unwrap();
+
+        let mut hud = ReaderHud::new()
+            .with_reader_cache_dir(cache_dir.clone())
+            .with_settings_store(ReaderSettingsStore::new(
+                dir.path().join(READER_SETTINGS_FILE),
+            ));
+        hud.resize(1360.0, 910.0);
+        hud.open_book(1, &books_dir, &database).unwrap();
+        let cache_path = vplib_reader::cache_file_path(&cache_dir, &content_hash);
+        assert!(cache_path.is_file(), "first open must write parse cache");
+        let first_anchor = hud.session_summary().unwrap();
+
+        // Second open hits the cache and restores the same session.
+        hud.close_session();
+        hud.open_book(1, &books_dir, &database).unwrap();
+        let second_anchor = hud.session_summary().unwrap();
+        assert_eq!(first_anchor.chapter_index, second_anchor.chapter_index);
+        assert!(
+            !cache_dir
+                .join(format!("{}.tmp", cache_path.file_name().unwrap().to_string_lossy()))
+                .exists()
+        );
+
+        // Corrupt cache is transparently rebuilt from the source file.
+        fs::write(&cache_path, b"corrupted-cache-bytes").unwrap();
+        hud.close_session();
+        hud.open_book(1, &books_dir, &database).unwrap();
+        let rebuilt = vplib_reader::read_cache(&cache_path, &content_hash)
+            .expect("corrupted cache must be rebuilt atomically");
+        assert!(!rebuilt.payload.chapters.is_empty());
+        assert!(hud.session_summary().is_some());
+
+        // Unwritable cache location must not block opening the book.
+        let blocker = dir.path().join("cache-is-a-file");
+        fs::write(&blocker, b"not a directory").unwrap();
+        hud.set_reader_cache_dir(&blocker);
+        hud.close_session();
+        hud.open_book(1, &books_dir, &database).unwrap();
+        assert!(hud.session_summary().is_some());
     }
 }

@@ -5,13 +5,14 @@
 //! blockquotes, inline code, colours, alignment, spacing) from the packaged
 //! `text/css` stylesheets and inline `style` attributes with `lightningcss`.
 
+use serde::{Deserialize, Serialize};
 use lightningcss::printer::PrinterOptions;
 use lightningcss::rules::CssRule;
 use lightningcss::stylesheet::{ParserOptions, StyleSheet};
 use lightningcss::traits::ToCss;
 
 /// Font family class retained for typesetting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum FontKind {
     #[default]
     Serif,
@@ -20,7 +21,7 @@ pub enum FontKind {
 }
 
 /// Block text alignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TextAlign {
     #[default]
     Left,

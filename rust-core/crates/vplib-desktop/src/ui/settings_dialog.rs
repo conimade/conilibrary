@@ -15,6 +15,7 @@ pub struct StorageLocations {
     pub database: String,
     pub books_dir: String,
     pub covers_dir: String,
+    pub reader_cache_dir: String,
     pub certs_dir: String,
     pub reader_settings: String,
     pub window_state: String,
@@ -36,6 +37,9 @@ impl Default for StorageLocations {
             database: database.display().to_string(),
             books_dir: root.join("books").display().to_string(),
             covers_dir: root.join("covers").display().to_string(),
+            reader_cache_dir: crate::ui::reader_hud::default_reader_cache_dir()
+                .display()
+                .to_string(),
             certs_dir: root.join("certs").display().to_string(),
             reader_settings: crate::ui::reader_hud::ReaderSettingsStore::default_path()
                 .display()
@@ -72,6 +76,7 @@ pub fn draw(ctx: &Context, open: &mut bool, locations: &StorageLocations) {
                         ("数据库（元数据/进度/笔记）", &locations.database),
                         ("导入的电子书文件", &locations.books_dir),
                         ("书籍封面缩略图", &locations.covers_dir),
+                        ("阅读解析缓存（可安全删除重建）", &locations.reader_cache_dir),
                         ("多端同步证书", &locations.certs_dir),
                         ("阅读器设置", &locations.reader_settings),
                         ("窗口状态", &locations.window_state),

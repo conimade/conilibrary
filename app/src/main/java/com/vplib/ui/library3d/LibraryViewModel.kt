@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
@@ -27,6 +28,7 @@ import com.vplib.data.parser.BookImporter
 import com.vplib.data.parser.BookTextLoader
 import com.vplib.data.parser.CategoryRule
 import com.vplib.data.parser.DefaultReaderLayoutSpec
+import com.vplib.data.parser.ImportedBook
 import com.vplib.data.parser.ReaderLayoutSpec
 import com.vplib.data.parser.ReaderPage
 import com.vplib.data.parser.toReaderLayout
@@ -189,6 +191,7 @@ class LibraryViewModel(
     private val bookImporter: BookImporter? = null,
     private val contentStore: BookContentStore? = null,
     private val textLoader: BookTextLoader = BookTextLoader(),
+    private val readerCacheDir: java.io.File? = null,
 ) : ViewModel() {
     private val _state = MutableStateFlow(LibraryViewModelState())
     val state: StateFlow<LibraryViewModelState> = _state.asStateFlow()
@@ -288,6 +291,45 @@ class LibraryViewModel(
                 onFailure = { error -> "导入失败：${error.message ?: error.javaClass.simpleName}" },
             )
             _state.update { current -> current.copy(isImporting = false, importStatus = status) }
+            outcome.getOrNull()?.let { report ->
+                warmImportedReaderCaches(report.imported)
+            }
+        }
+    }
+
+    /**
+     * Low-priority post-import parse-cache warm-up. Runs in a detached
+     * coroutine on the IO dispatcher after the import transaction has already
+     * committed; failures are logged and never roll back the import.
+     */
+    private fun warmImportedReaderCaches(imported: List<ImportedBook>) {
+        val runtime = runtime ?: return
+        val cacheDir = readerCacheDir ?: return
+        val store = contentStore ?: return
+        val targets = imported.filter { it.format == "EPUB" || it.format == "TXT" }
+        if (targets.isEmpty()) return
+        val spec = _state.value.readerLayoutSpec ?: DefaultReaderLayoutSpec
+        viewModelScope.launch(ioDispatcher) {
+            for (book in targets) {
+                runCatching {
+                    val file = store.locate(book.contentHash) ?: return@runCatching
+                    val dto = runtime.loadReaderBookCached(
+                        filePath = file.absolutePath,
+                        cacheDir = cacheDir.absolutePath,
+                        viewportWidth = spec.widthPx.toDouble(),
+                        viewportHeight = spec.heightPx.toDouble(),
+                        fontSize = spec.fontSizePx.toDouble(),
+                        lineHeight = spec.lineHeight.toDouble(),
+                        codeBlockWrap = spec.codeBlockWrap,
+                        showCodeLineNumbers = spec.showCodeLineNumbers,
+                    )
+                    if (dto.error.isNotEmpty()) {
+                        Log.w(TAG, "reader cache warm-up skipped for ${book.title}: ${dto.error}")
+                    }
+                }.onFailure { error ->
+                    Log.w(TAG, "reader cache warm-up failed for ${book.title}", error)
+                }
+            }
         }
     }
 
@@ -311,6 +353,9 @@ class LibraryViewModel(
                 onFailure = { error -> "导入失败：${error.message ?: error.javaClass.simpleName}" },
             )
             _state.update { current -> current.copy(isImporting = false, importStatus = status) }
+            outcome.getOrNull()?.let { report ->
+                warmImportedReaderCaches(report.imported)
+            }
         }
     }
 
@@ -428,15 +473,30 @@ class LibraryViewModel(
                     ?: throw IllegalStateException("找不到正文文件，请重新导入")
                 val runtime = runtime
                     ?: throw IllegalStateException("Rust 排版引擎未初始化")
-                val layout = runtime.loadReaderBook(
-                    filePath = file.absolutePath,
-                    viewportWidth = spec.widthPx.toDouble(),
-                    viewportHeight = spec.heightPx.toDouble(),
-                    fontSize = spec.fontSizePx.toDouble(),
-                    lineHeight = spec.lineHeight.toDouble(),
-                    codeBlockWrap = spec.codeBlockWrap,
-                    showCodeLineNumbers = spec.showCodeLineNumbers,
-                ).toReaderLayout(book.title, book.author)
+                val cacheDir = readerCacheDir
+                val dto = if (cacheDir != null) {
+                    runtime.loadReaderBookCached(
+                        filePath = file.absolutePath,
+                        cacheDir = cacheDir.absolutePath,
+                        viewportWidth = spec.widthPx.toDouble(),
+                        viewportHeight = spec.heightPx.toDouble(),
+                        fontSize = spec.fontSizePx.toDouble(),
+                        lineHeight = spec.lineHeight.toDouble(),
+                        codeBlockWrap = spec.codeBlockWrap,
+                        showCodeLineNumbers = spec.showCodeLineNumbers,
+                    )
+                } else {
+                    runtime.loadReaderBook(
+                        filePath = file.absolutePath,
+                        viewportWidth = spec.widthPx.toDouble(),
+                        viewportHeight = spec.heightPx.toDouble(),
+                        fontSize = spec.fontSizePx.toDouble(),
+                        lineHeight = spec.lineHeight.toDouble(),
+                        codeBlockWrap = spec.codeBlockWrap,
+                        showCodeLineNumbers = spec.showCodeLineNumbers,
+                    )
+                }
+                val layout = dto.toReaderLayout(book.title, book.author)
                 layout
             }
         }
@@ -768,6 +828,7 @@ class LibraryViewModel(
 
     companion object {
         const val DEFAULT_LOCAL_DEVICE_ID: String = "local"
+        private const val TAG: String = "ConiLibrary"
     }
 }
 

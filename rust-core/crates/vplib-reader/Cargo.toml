@@ -16,6 +16,9 @@ encoding_rs.workspace = true
 regex.workspace = true
 thiserror.workspace = true
 log.workspace = true
+serde.workspace = true
+rmp-serde.workspace = true
+blake3.workspace = true
 bytemuck.workspace = true
 ort.workspace = true
 tokenizers.workspace = true
@@ -26,6 +29,7 @@ jni.workspace = true
 
 [dev-dependencies]
 naga = { version = "24.0", features = ["wgsl-in"] }
+tempfile = "3"
 
 [lints]
 workspace = true

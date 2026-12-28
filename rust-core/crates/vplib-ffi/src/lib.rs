@@ -100,6 +100,32 @@ impl VplibRuntime {
         )
     }
 
+    /// Cached variant of [`Self::load_reader_book`] using the host-provided
+    /// derived cache directory (`context.cacheDir/reader/` on Android).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_reader_book_cached(
+        &self,
+        file_path: String,
+        cache_dir: String,
+        viewport_width: f64,
+        viewport_height: f64,
+        font_size: f64,
+        line_height: f64,
+        code_block_wrap: bool,
+        show_code_line_numbers: bool,
+    ) -> ReaderBookDto {
+        reader_bridge::load_reader_book_cached(
+            &file_path,
+            &cache_dir,
+            viewport_width,
+            viewport_height,
+            font_size,
+            line_height,
+            code_block_wrap,
+            show_code_line_numbers,
+        )
+    }
+
     pub fn register_event_callback(&self, callback: Box<dyn LibraryEventCallback>) -> u64 {
         let handle = self.next_callback_id.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut callbacks) = self.callbacks.lock() {

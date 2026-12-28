@@ -15,10 +15,12 @@ use html5ever::interface::{
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{parse_document, ParseOpts};
 
+use serde::{Deserialize, Serialize};
+
 use crate::style::{ComputedStyle, ElementInfo, FontKind, StyleRuleMap, TextAlign};
 
 /// RGBA colour stored as sRGB bytes (integers keep the IR `Eq`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StyleColor(pub [u8; 4]);
 
 impl StyleColor {
@@ -57,7 +59,7 @@ impl StyleColor {
 }
 
 /// Character formatting retained after sanitizing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextStyle {
     pub bold: bool,
     pub italic: bool,
@@ -121,7 +123,7 @@ impl TextStyle {
 }
 
 /// One styled run of text with a global character offset.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextSpan {
     pub text: String,
     pub style: TextStyle,
@@ -129,7 +131,7 @@ pub struct TextSpan {
 }
 
 /// Block-level box style for code blocks and blockquotes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BlockStyle {
     pub background_color: Option<StyleColor>,
     pub border_color: Option<StyleColor>,
@@ -168,7 +170,7 @@ impl BlockStyle {
 }
 
 /// Coarse semantic block kind exposed to layout and render layers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Heading {
         level: u8,
@@ -189,7 +191,7 @@ pub enum BlockKind {
 }
 
 /// Clean semantic block emitted by the sanitizer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SemanticBlock {
     Heading {
         level: u8,

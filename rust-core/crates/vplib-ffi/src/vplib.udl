@@ -213,6 +213,16 @@ interface VplibRuntime {
         boolean code_block_wrap,
         boolean show_code_line_numbers
     );
+    ReaderBookDto load_reader_book_cached(
+        string file_path,
+        string cache_dir,
+        double viewport_width,
+        double viewport_height,
+        double font_size,
+        double line_height,
+        boolean code_block_wrap,
+        boolean show_code_line_numbers
+    );
     u64 register_event_callback(LibraryEventCallback callback);
     void unregister_event_callback(u64 handle);
     sequence<BookClassificationResultDto> classify_books_batch(

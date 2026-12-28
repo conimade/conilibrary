@@ -5677,6 +5677,7 @@ dependencies = [
  "ndk",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "uniffi",
  "vplib-reader",
@@ -5689,6 +5690,7 @@ dependencies = [
 name = "vplib-reader"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
  "cosmic-text",
  "encoding_rs",
@@ -5701,7 +5703,10 @@ dependencies = [
  "ndarray",
  "ort",
  "regex",
+ "rmp-serde",
  "roxmltree 0.20.0",
+ "serde",
+ "tempfile",
  "thiserror 1.0.69",
  "tokenizers",
  "wgpu",

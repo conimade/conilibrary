@@ -746,3 +746,35 @@
   - **目标路径**：`force-refresh-win-app-data.cmd`
   - **实现要求**：新增 Windows 用户数据重置脚本，停止运行中的 `ConiLibrary.exe` 后删除 `%LOCALAPPDATA%\ConiLibrary`（数据库、已导入电子书、封面缩略图、同步证书）与 `%APPDATA%\ConiLibrary`（窗口状态与阅读器设置），使应用恢复为从未安装过的初始状态；执行前提供 Y/N 确认，支持 `--yes` 非交互参数。
   - **验收标准**：在隔离的临时 `LOCALAPPDATA` / `APPDATA` 环境执行脚本后两处 `ConiLibrary` 目录均被完全移除，退出码为 0。
+
+## 阶段十：阅读打开性能优化（EPUB/TXT 解析缓存与按章懒加载）（R01–R06）
+
+- [x] **R01：实现 `vplib-reader` 解析缓存基础模块与原子读写**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/reader_cache.rs`（新建）、`lib.rs`、`Cargo.toml`、`sanitizer.rs`、`style.rs`、`txt_loader.rs`
+  - **完成情况**：新增 `reader_cache` 模块，定义 `CLRC` 文件头（schema/parser 版本、格式、内容哈希、源长度、载荷长度、BLAKE3 校验和）与消息载荷 `ReaderCachePayload`（元数据、章节块、`image_sizes`、图片资源字节）；实现 `read_cache` / `write_cache_atomic`（`.tmp -> fsync -> rename`，失败清理 `.tmp`）；为缓存相关类型补充 `Serialize`/`Deserialize` 派生；新增 6 项单元测试覆盖往返、截断、位翻转、版本不匹配、哈希不匹配、无残留 `.tmp`。
+  - **验收标准**：`cargo test -p vplib-reader reader_cache` 全部通过；`cargo check --workspace` 通过。
+
+- [x] **R02：接入解析缓存读写与损坏自动降级（EPUB/TXT）**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/reader_cache.rs`、`lib.rs`
+  - **完成情况**：新增统一入口 `load_book_cached(file_path, content_hash, cache_dir) -> LoadedReaderBook`，按扩展名支持 EPUB/TXT；命中缓存时完全跳过 ZIP/HTML/CSS 解析，未命中/损坏/版本不匹配时重新解析原文件并原子写回缓存，缓存目录不可写时静默忽略写入失败；保留原 `load_epub`/`load_txt` API；提供解析调用计数器测试钩子；新增 5 项测试覆盖缓存命中跳过解析、删除/损坏自动重建、不同哈希隔离、缓存目录不可写仍可打开、TXT 往返与直接解析一致。
+  - **验收标准**：`cargo test -p vplib-reader` 与 `cargo check --workspace` 通过。
+
+- [x] **R03：升级缓存为可随机访问的分段索引格式（支持按章节懒加载）**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/reader_cache.rs`、`lib.rs`
+  - **完成情况**：缓存 schema 升级为 2，布局为固定头 + 内容哈希 + 元数据段 + 各章独立数据段 + 图片资源段 + 索引段，头部与索引记录各段偏移/长度/校验和；新增 `read_cache_index`/`load_cache_index`/`load_cache_index_for_hash`、`load_cached_chapter`、`load_cached_resource`，仅按偏移读取目标章节或图片；`read_cache`/`load_book_cached` 复用分段格式并在任一章节/资源损坏时回退重建；新增测试验证索引加载不触碰章节段、单章损坏隔离且可重建、随机章节读取一致、越界章节返回 `ChapterOutOfRange`。
+  - **验收标准**：`cargo test -p vplib-reader reader_cache` 与 `cargo check --workspace` 通过。
+
+- [x] **R04：Windows 桌面端接入解析缓存与按章懒加载**
+  - **目标文件**：`rust-core/crates/vplib-desktop/src/ui/reader_hud.rs`、`main.rs`、`ui/settings_dialog.rs`
+  - **完成情况**：新增 `default_reader_cache_dir()` 解析 `%LOCALAPPDATA%\ConiLibrary\cache\reader\`，`ReaderHud` 增加显式缓存目录配置并在 `main.rs` 透传；`open_book_inner` 改用 `load_book_cached`，缓存命中跳过解压与 HTML/CSS 清洗，缺失/损坏自动回退重建；插图尺寸与图片字节从缓存资源映射重建，保持原锚点与跳过空章节逻辑；设置面板新增只读缓存目录展示；新增 TempDir 隔离测试验证首次生成缓存、二次命中、损坏恢复、缓存目录不可写仍可打开；现有相关测试均改用隔离缓存目录。
+  - **验收标准**：`cargo test -p vplib-desktop` 通过；`cargo check --workspace` 通过。
+
+- [x] **R05：Android 端接入解析缓存与按章懒加载（含 FFI 变更确认）**
+  - **目标文件**：`rust-core/crates/vplib-ffi/src/reader_bridge.rs`、`lib.rs`、`vplib.udl`、`app/src/main/java/com/vplib/MainActivity.kt`、`ui/library3d/LibraryViewModel.kt` 及相关测试桩
+  - **完成情况**：经人工批准后新增 `load_reader_book_cached(file_path, cache_dir, ...)` UDL/FFI 接口，原 `load_reader_book` 保留并转发到无缓存路径（向后兼容）；缓存逻辑完全复用 `vplib-reader::load_book_cached`，图片尺寸/字节从缓存恢复；缓存损坏/不可写透明降级为直接解析；Android 侧 `MainActivity` 传入 `context.cacheDir/reader`，`LibraryViewModel` 优先调用缓存接口；补充 Rust 单元测试覆盖缓存命中与直接加载一致性、损坏重建、不可写目录降级；Kotlin 绑定重新生成，更新测试桩实现。
+  - **验收标准**：`cargo check --workspace`、`cargo test -p vplib-ffi`、`./gradlew testDebugUnitTest` 通过。
+
+- [x] **R06：导入后后台预热缓存与缓存生命周期管理**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/reader_cache.rs`、`lib.rs`、`rust-core/crates/vplib-desktop/src/importer/mod.rs`、`app/src/main/java/com/vplib/ui/library3d/LibraryViewModel.kt`
+  - **完成情况**：新增 `warm_cache`、`cleanup_stale_versions`（按 schema/parser 版本与损坏头清理）、`cleanup_cache_for_missing_sources`（按 `books/` 托管原文件存在性清理孤儿缓存）、`enforce_cache_size_limit`（默认 512MB 可配置上限，按 mtime LRU 淘汰，命中缓存时刷新 mtime）及总入口 `cleanup_reader_cache`，所有清理严格限定在缓存目录的直接 `.clrc` 普通文件（忽略符号链接/子目录）；桌面端 `ImportConfig` 新增 `reader_cache_dir`，导入批次完成并上报事件后启动低优先级 `conilibrary-cache-warm` 后台线程预热 EPUB/TXT 缓存并执行生命周期清理，失败仅记录日志不影响导入；Android `LibraryViewModel` 在导入完成后后台协程调用 `loadReaderBookCached` 预热缓存并记录失败日志；新增 TempDir 测试覆盖版本过期/损坏清理、孤儿缓存清理、大小超限 LRU 淘汰且不越界触碰目录外文件，以及导入后预热生成与预热失败不影响导入结果。
+  - **验收标准**：`cargo check --workspace`、`cargo test --workspace -j 1`、`./gradlew testDebugUnitTest` 通过。
