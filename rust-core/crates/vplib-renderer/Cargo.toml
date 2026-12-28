@@ -12,10 +12,13 @@ mapsynth.workspace = true
 bytemuck.workspace = true
 log.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
 vplib-scene.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile = "3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk.workspace = true

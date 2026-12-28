@@ -5725,6 +5725,7 @@ dependencies = [
 name = "vplib-renderer"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
  "fontdue",
  "glam",
@@ -5733,6 +5734,8 @@ dependencies = [
  "ndk",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
  "vplib-scene",
  "wgpu",
 ]

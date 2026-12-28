@@ -23,8 +23,9 @@ mod ui_overlay;
 mod window_state;
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -79,7 +80,26 @@ struct DesktopApp {
     input: InputMapper,
     import_service: ImportService,
     sync_service: Option<SyncService>,
+    material_cache_dir: PathBuf,
+    material_bake: Option<JoinHandle<Option<vplib_renderer::LibraryMaterials>>>,
+    #[allow(dead_code)]
+    materials: Option<vplib_renderer::LibraryMaterials>,
     last_frame: Instant,
+}
+
+/// Windows host derived material cache directory:
+/// `%LOCALAPPDATA%\ConiLibrary\tex_cache` (falling back to the database
+/// directory's sibling when `LOCALAPPDATA` is unavailable).
+fn default_tex_cache_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join(db::APP_DATA_DIR)
+            .join("tex_cache");
+    }
+    db::default_db_path()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("tex_cache")
 }
 
 impl DesktopApp {
@@ -128,6 +148,33 @@ impl DesktopApp {
         reader.attach_settings_store(crate::ui::reader_hud::ReaderSettingsStore::new(
             crate::ui::reader_hud::ReaderSettingsStore::default_path(),
         ));
+        let material_cache_dir = default_tex_cache_dir();
+        let material_bake_dir = material_cache_dir.clone();
+        let material_bake = std::thread::Builder::new()
+            .name("conilibrary-material-bake".to_string())
+            .spawn(move || {
+                match vplib_renderer::load_or_bake_materials(
+                    &material_bake_dir,
+                    vplib_renderer::MaterialQuality::Desktop,
+                ) {
+                    Ok(materials) => {
+                        eprintln!(
+                            "[ConiLibrary] PBR materials ready ({} shelf_wood={}x{}, cover_atlas={}x{})",
+                            materials.quality.as_str(),
+                            materials.shelf_wood.width,
+                            materials.shelf_wood.height,
+                            materials.book_cover_atlas.width,
+                            materials.book_cover_atlas.height,
+                        );
+                        Some(materials)
+                    }
+                    Err(error) => {
+                        eprintln!("[ConiLibrary] warning: PBR material bake failed: {error}");
+                        None
+                    }
+                }
+            })
+            .ok();
         Ok(Self {
             window: None,
             state,
@@ -150,8 +197,39 @@ impl DesktopApp {
             input,
             import_service,
             sync_service,
+            material_cache_dir,
+            material_bake,
+            materials: None,
             last_frame: Instant::now(),
         })
+    }
+
+    /// Collects the background PBR material bake result once ready.
+    fn poll_material_bake(&mut self) {
+        let finished = self
+            .material_bake
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished());
+        if !finished {
+            return;
+        }
+        if let Some(handle) = self.material_bake.take() {
+            match handle.join() {
+                Ok(Some(materials)) => self.materials = Some(materials),
+                Ok(None) => {
+                    eprintln!(
+                        "[ConiLibrary] warning: PBR materials unavailable for {}",
+                        self.material_cache_dir.display()
+                    );
+                }
+                Err(_) => {
+                    eprintln!(
+                        "[ConiLibrary] warning: PBR material bake worker panicked for {}",
+                        self.material_cache_dir.display()
+                    );
+                }
+            }
+        }
     }
 
     fn build_window_attributes(&self, event_loop: &ActiveEventLoop) -> WindowAttributes {
@@ -680,6 +758,7 @@ impl DesktopApp {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
+        self.poll_material_bake();
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_frame)

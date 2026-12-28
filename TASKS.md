@@ -7,23 +7,6 @@
 
 ---
 
-### [ ] T47：实现磁盘原子持久化缓存与分级分辨率策略
-- **目标文件**：
-  - `rust-core/crates/vplib-renderer/src/material_cache.rs`（新建）
-  - `rust-core/crates/vplib-ffi/src/lib.rs`
-  - `rust-core/crates/vplib-desktop/src/main.rs`
-- **具体动作**：
-  1. 设计缓存文件头（包含 Magic Bytes、材质版本哈希、尺寸 `size` 与 `seed`），将 `BakedPbrMaps` 序列化存储为 `.bin` 缓存文件（如 `shelf_wood_v1_1024.bin`）。
-  2. 实现 `load_or_bake_materials(cache_dir: &Path, quality: MaterialQuality)`：
-     - `MaterialQuality::Mobile`（Android 默认）：书架贴图 `1024×1024`，书封图集单格 `512×512`。
-     - `MaterialQuality::Desktop`（Windows 默认）：书架贴图 `2048×2048`，书封图集单格 `1024×1024`。
-  3. 首次未命中缓存时执行 CPU 烘焙，并通过 `write_tmp_and_rename` 原子写入 `cache_dir`；二次启动校验文件头匹配后直接内存映射/读取加载。
-  4. 打通宿主端路径透传：Android 端通过 `vplib-ffi` 传入 `context.cacheDir`，Windows 端传入 `%LOCALAPPDATA%\ConiLibrary\tex_cache`。
-- **验收标准**：
-  - 单元测试验证损坏的缓存文件能自动降级重新烘焙并覆盖，且不产生残留 `.tmp` 文件；双端编译通过。
-
----
-
 ### [ ] T48：接入 `vplib-renderer` GPU 渲染管线与 PBR 着色器绑定
 - **目标文件**：
   - `rust-core/crates/vplib-renderer/src/pipeline.rs`（或现有 3D 场景渲染管线模块）

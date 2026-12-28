@@ -3,6 +3,7 @@
 //! UniFFI business bridge and thin Android JNI entry points.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +11,31 @@ pub mod android_jni;
 pub mod dto;
 pub mod reader_bridge;
 pub use dto::*;
+
+/// Derived material cache subdirectory under Android's `context.cacheDir`.
+pub const MATERIAL_CACHE_SUBDIR: &str = "tex_cache";
+
+/// Resolves Android's `context.cacheDir` into the dedicated derived PBR
+/// material cache directory (`context.cacheDir/tex_cache`). The same layout is
+/// used by readers: the cache is disposable and never touches library data.
+pub fn android_material_cache_dir(context_cache_dir: &str) -> PathBuf {
+    Path::new(context_cache_dir).join(MATERIAL_CACHE_SUBDIR)
+}
+
+/// Android host entry point for material cache loading/baking.
+///
+/// The host passes `context.cacheDir` plus a quality selector (`mobile` by
+/// default, `desktop` for high-resolution devices). Failures are reported as
+/// plain strings so the Kotlin caller can log and continue with fallback
+/// rendering instead of crashing.
+pub fn load_android_library_materials(
+    context_cache_dir: &str,
+    quality: &str,
+) -> Result<vplib_renderer::LibraryMaterials, String> {
+    let cache_dir = android_material_cache_dir(context_cache_dir);
+    let quality = vplib_renderer::MaterialQuality::parse(quality);
+    vplib_renderer::load_or_bake_materials(&cache_dir, quality).map_err(|error| error.to_string())
+}
 
 /// Active UniFFI runtime object exposed to Kotlin as `VplibRuntime`.
 ///
@@ -299,6 +325,14 @@ mod tests {
         assert_eq!(results[0].category_id, 1);
         assert_eq!(results[0].app_category_id, 2);
         assert!(results[0].confidence > 0.0);
+    }
+
+    #[test]
+    fn android_material_cache_dir_hangs_off_context_cache_dir() {
+        let root = std::path::Path::new("C:/android/cache");
+        let dir = android_material_cache_dir("C:/android/cache");
+        assert_eq!(dir, root.join("tex_cache"));
+        assert!(dir.starts_with(root));
     }
 
     #[test]
