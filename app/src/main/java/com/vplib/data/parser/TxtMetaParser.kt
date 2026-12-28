@@ -84,6 +84,7 @@ class TxtMetaParser {
             language = language,
             pageCount = pageCount,
             format = FORMAT,
+            textSample = sampleText.trim().take(TEXT_SAMPLE_CHARS),
         )
     }
 
@@ -118,6 +119,7 @@ class TxtMetaParser {
         private const val SAMPLE_BYTES = 64 * 1024
         private const val HEADER_SCAN_LINES = 30
         private const val CHARS_PER_PAGE = 500
+        private const val TEXT_SAMPLE_CHARS = 1000
         private val CHARSET_GB18030: Charset = Charset.forName("GB18030")
         private val CJK_REGEX = Regex("[\\u4e00-\\u9fff]")
         private val TITLE_LINE_REGEX = Regex("^(?:书名|标题)[:：]\\s*(.+)$")

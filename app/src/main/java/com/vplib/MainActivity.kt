@@ -114,7 +114,11 @@ class MainActivity : ComponentActivity() {
 
         private fun sharedImporter(context: Context, database: AppDatabase): BookImporter =
             importerInstance ?: synchronized(this) {
-                importerInstance ?: BookImporter(context.applicationContext, database).also {
+                importerInstance ?: BookImporter(
+                    context.applicationContext,
+                    database,
+                    classifierRuntimeProvider = { sharedRuntime(context, sharedEventBus()) },
+                ).also {
                     importerInstance = it
                 }
             }

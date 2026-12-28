@@ -28,6 +28,9 @@ data class BookMetadata(
     val coverBytes: ByteArray? = null,
     val coverExtension: String? = null,
     val format: String = "",
+    val subject: String = "",
+    val toc: List<String> = emptyList(),
+    val textSample: String = "",
 )
 
 /**
@@ -51,6 +54,7 @@ class EpubMetaParser {
         var coverBytes: ByteArray? = null
         var coverExtension: String? = null
         var textChars = 0L
+        val textSampleBuilder = StringBuilder()
 
         ZipInputStream(BufferedInputStream(open.open(), BUFFER_SIZE)).use { zip ->
             while (true) {
@@ -65,10 +69,18 @@ class EpubMetaParser {
                 } else if (isXhtml(name)) {
                     val bytes = readCurrentEntry(zip, MAX_XHTML_ENTRY_BYTES)
                     textChars += countReadableChars(bytes)
+                    if (textSampleBuilder.length < TEXT_SAMPLE_CHARS) {
+                        val readable = readableText(bytes)
+                        if (readable.isNotEmpty()) {
+                            if (textSampleBuilder.isNotEmpty()) textSampleBuilder.append(' ')
+                            textSampleBuilder.append(readable)
+                        }
+                    }
                 }
                 zip.closeEntry()
             }
         }
+        val textSample = textSampleBuilder.toString().take(TEXT_SAMPLE_CHARS)
 
         val estimatedPages = if (textChars > 0) {
             ((textChars + CHARS_PER_PAGE - 1) / CHARS_PER_PAGE).toInt()
@@ -89,6 +101,9 @@ class EpubMetaParser {
             coverBytes = coverBytes,
             coverExtension = coverExtension,
             format = FORMAT,
+            subject = packageInfo.subject,
+            toc = packageInfo.toc,
+            textSample = textSample,
         )
     }
 
@@ -101,6 +116,8 @@ class EpubMetaParser {
         val isbn: String,
         val coverPath: String?,
         val spineCount: Int,
+        val subject: String,
+        val toc: List<String>,
     )
 
     private fun findContainerXml(open: StreamOpener): ByteArray? =
@@ -136,6 +153,15 @@ class EpubMetaParser {
         val publisher = firstTextByLocalName(doc, "publisher").trim()
         val language = firstTextByLocalName(doc, "language").trim()
         val description = cleanText(firstTextByLocalName(doc, "description"))
+        val subject = allTextByLocalName(doc, "subject")
+            .map { cleanText(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(";")
+        val toc = allTextByLocalName(doc, "navLabel")
+            .map { cleanText(it) }
+            .filter { it.isNotEmpty() }
+            .take(10)
         val identifiers = allTextByLocalName(doc, "identifier").map { it.trim() }
         val isbn = identifiers.firstOrNull {
             it.replace("-", "").lowercase(Locale.ROOT).startsWith("isbn") ||
@@ -192,6 +218,8 @@ class EpubMetaParser {
             isbn = isbn,
             coverPath = coverHref?.let { resolveZipPath(baseDir, it) },
             spineCount = spineCount,
+            subject = subject,
+            toc = toc,
         )
     }
 
@@ -284,15 +312,28 @@ class EpubMetaParser {
 
     private fun countReadableChars(bytes: ByteArray): Int {
         if (bytes.isEmpty()) return 0
-        val raw = String(bytes, Charsets.UTF_8)
-        val stripped = raw.replace(Regex("(?is)<(script|style)[^>]*>.*?</\\1>"), " ")
-            .replace(Regex("<[^>]+>"), " ")
+        val stripped = stripMarkup(bytes)
         var count = 0
         for (char in stripped) {
             if (!char.isWhitespace()) count++
         }
         return count
     }
+
+    private fun stripMarkup(bytes: ByteArray): String =
+        String(bytes, Charsets.UTF_8)
+            .replace(Regex("(?is)<(script|style)[^>]*>.*?</\\1>"), " ")
+            .replace(Regex("(?i)<(br|/p|/div|/h[1-6]|/li)[^>]*>"), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+
+    private fun readableText(bytes: ByteArray): String =
+        stripMarkup(bytes).replace(Regex("\\s+"), " ").trim()
 
     private fun isXhtml(name: String): Boolean {
         val lower = name.lowercase(Locale.ROOT)
@@ -334,5 +375,6 @@ class EpubMetaParser {
         private const val MAX_COVER_BYTES = 12 * 1024 * 1024
         private const val MAX_XHTML_ENTRY_BYTES = 4 * 1024 * 1024
         private const val CHARS_PER_PAGE = 500
+        private const val TEXT_SAMPLE_CHARS = 1000
     }
 }

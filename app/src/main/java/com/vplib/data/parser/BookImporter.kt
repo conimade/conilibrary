@@ -10,6 +10,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Log
 import com.vplib.data.db.AppDatabase
 import com.vplib.data.db.BookEntity
 import com.vplib.util.AtomicFileWriter
@@ -28,6 +29,9 @@ import java.io.InputStream
 import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.roundToInt
+import uniffi.vplib.BookClassificationInputDto
+import uniffi.vplib.VplibRuntime
+import uniffi.vplib.VplibRuntimeInterface
 
 /** Supported ebook formats for bulk import. */
 enum class EbookFormat(val extension: String) {
@@ -256,6 +260,8 @@ class BookImporter(
     private val contentDirectory: File = File(context.applicationContext.filesDir, "books"),
     private val clock: () -> Long = System::currentTimeMillis,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val modelAssetStore: ClassifierModelAssetStore = ClassifierModelAssetStore(context.applicationContext),
+    private val classifierRuntimeProvider: () -> VplibRuntimeInterface? = { null },
 ) {
     private val appContext = context.applicationContext
     private val coverStore = CoverStore(coverDirectory)
@@ -316,6 +322,11 @@ class BookImporter(
     private suspend fun importSourcesLocked(sources: List<BookSource>): ImportReport =
         IMPORT_MUTEX.withLock {
             val startedNanos = System.nanoTime()
+            // T53: release/validate the local model directory once on the IO
+            // worker before any rule/semantic classification. Failures degrade
+            // to rules and never abort the import batch.
+            val modelDirectory = modelAssetStore.prepareModelDirectory()
+            val classifierRuntime = if (modelDirectory != null) resolveClassifierRuntime() else null
             val dao = database.bookDao()
             // Include soft-deleted rows so a tombstoned book can never be
             // imported again as a duplicate row; only active rows count toward
@@ -378,13 +389,12 @@ class BookImporter(
                     }
                     val title = metadata.title.trim().ifEmpty { fallbackTitle }
                     val author = metadata.author.trim()
-                    val classification = classifier.classify(
-                        BookClassificationInput(
-                            title = title,
-                            author = author,
-                            publisher = metadata.publisher,
-                            description = metadata.description,
-                        ),
+                    val classification = classifyMetadata(
+                        title = title,
+                        author = author,
+                        metadata = metadata,
+                        modelDirectory = modelDirectory,
+                        runtime = classifierRuntime,
                     )
                     val pageCount = metadata.pageCount.coerceAtLeast(1)
                     val widthMm = SpineSizing.widthMm(pageCount, source.sizeBytes)
@@ -469,6 +479,65 @@ class BookImporter(
             )
         }
 
+    private fun resolveClassifierRuntime(): VplibRuntimeInterface? {
+        return try {
+            classifierRuntimeProvider() ?: run {
+                val library = System.getProperty("uniffi.component.vplib.libraryOverride")
+                if (!library.isNullOrBlank()) VplibRuntime() else null
+            }
+        } catch (error: Throwable) {
+            Log.w(TAG, "UniFFI runtime unavailable; rule-only classification", error)
+            null
+        }
+    }
+
+    private fun classifyMetadata(
+        title: String,
+        author: String,
+        metadata: BookMetadata,
+        modelDirectory: File?,
+        runtime: VplibRuntimeInterface?,
+    ): CategoryClassification {
+        val legacy = classifier.classify(
+            BookClassificationInput(
+                title = title,
+                author = author,
+                publisher = metadata.publisher,
+                description = metadata.description,
+            ),
+        )
+        if (!legacy.isFallback) return legacy
+        val directory = modelDirectory ?: return legacy
+        val bridge = runtime ?: return legacy
+        val result = try {
+            bridge.classifyBooksBatch(
+                listOf(
+                    BookClassificationInputDto(
+                        title = title,
+                        author = author,
+                        publisher = metadata.publisher,
+                        description = metadata.description,
+                        subject = metadata.subject,
+                        toc = metadata.toc,
+                        textSample = metadata.textSample,
+                    ),
+                ),
+                directory.absolutePath,
+            ).firstOrNull()
+        } catch (error: Throwable) {
+            Log.w(TAG, "semantic classification failed; using rule fallback", error)
+            null
+        } ?: return legacy
+        if (result.source == "fallback") return legacy
+        val mapped = classifier.manualCategory(result.appCategoryId.toInt()) ?: return legacy
+        return mapped.copy(
+            score = result.confidence,
+            matchedSignals = listOf("classifier:${result.source}"),
+            isManualOverride = false,
+            isFallback = false,
+        )
+    }
+
     private fun uriToSource(resolver: ContentResolver, uri: Uri): BookSource {
         var displayName: String? = null
         var size = -1L
@@ -548,6 +617,7 @@ class BookImporter(
     companion object {
         const val REASON_DUPLICATE = "DUPLICATE"
         const val REASON_UNSUPPORTED = "UNSUPPORTED_FORMAT"
+        private const val TAG = "BookImporter"
         private const val HASH_BUFFER_BYTES = 64 * 1024
         private val IMPORT_MUTEX = Mutex()
 

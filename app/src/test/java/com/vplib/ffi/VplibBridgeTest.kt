@@ -82,6 +82,44 @@ class VplibBridgeTest {
     }
 
     @Test
+    fun classifyBooksBatchUsesLocalModelAndFallsBackWithoutModelDir() {
+        VplibRuntime().use { runtime ->
+            val input = uniffi.vplib.BookClassificationInputDto(
+                title = "人类简史",
+                author = "",
+                publisher = "",
+                description = "十万年前，地球上至少有六种不同的人，为何最终只剩下智人一种？",
+                subject = "",
+                toc = emptyList(),
+                textSample = "",
+            )
+            val fallback = runtime.classifyBooksBatch(
+                listOf(input),
+                "Z:\\definitely\\missing\\models",
+            )
+            assertEquals(1, fallback.size)
+            assertEquals("fallback", fallback[0].source)
+            assertEquals(1u, fallback[0].appCategoryId)
+
+            val modelDir = File("../assets/models").absoluteFile
+            if (!File(modelDir, "model_quantized.onnx").isFile ||
+                !File(modelDir, "tokenizer.json").isFile
+            ) {
+                return
+            }
+            val semantic = runtime.classifyBooksBatch(
+                listOf(input),
+                modelDir.absolutePath,
+            )
+            assertEquals(1, semantic.size)
+            assertEquals("semantic", semantic[0].source)
+            assertEquals(1u, semantic[0].categoryId)
+            assertEquals(2u, semantic[0].appCategoryId)
+            assertTrue(semantic[0].confidence > 0.0)
+        }
+    }
+
+    @Test
     fun stubAcceptsEventCallbackImplementation() {
         VplibRuntime().use { runtime ->
             val callback = object : LibraryEventCallback {

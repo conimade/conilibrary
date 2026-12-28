@@ -109,6 +109,11 @@ class SyncUiTest {
         override fun testSnapshot(): LibrarySnapshotDto = error("unused")
 
         override fun unregisterEventCallback(handle: ULong) = Unit
+
+        override fun classifyBooksBatch(
+            inputs: List<uniffi.vplib.BookClassificationInputDto>,
+            modelDir: String?,
+        ): List<uniffi.vplib.BookClassificationResultDto> = emptyList()
     }
 
     private fun sampleConflict(

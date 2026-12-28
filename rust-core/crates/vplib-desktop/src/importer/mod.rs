@@ -19,9 +19,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
-pub use classifier::{BookClassificationInput, CategoryClassifier, ClassifierError};
+pub use classifier::{
+    BookClassificationInput, CategoryClassifier, CategoryClassification, ClassifierError,
+};
 
 use crate::db::{BookEntity, Database, DbError};
+use vplib_reader::{
+    model_category_to_app_category, BookClassificationInput as HybridBookInput,
+    BookClassifierPipeline, ClassificationSource,
+};
 
 pub const DEFAULT_DEVICE_ID: &str = "windows-desktop";
 pub const REASON_DUPLICATE: &str = "DUPLICATE";
@@ -102,6 +108,12 @@ pub struct BookMetadata {
     pub author: String,
     pub publisher: String,
     pub description: String,
+    /// `dc:subject` / PDF subject tags for the classifier keyword funnel.
+    pub subject: String,
+    /// Up to the first 10 chapter/table-of-contents titles.
+    pub toc: Vec<String>,
+    /// Leading body-text sample used for language detection and ONNX input.
+    pub text_sample: String,
     pub language: String,
     pub isbn: String,
     pub page_count: u32,
@@ -293,6 +305,10 @@ pub struct ImportConfig {
     pub db_path: PathBuf,
     pub books_dir: PathBuf,
     pub device_id: String,
+    /// Optional directory holding `model_quantized.onnx` and `tokenizer.json`.
+    /// Defaults to `models/` next to the executable (T53); when missing the
+    /// importer silently falls back to rule-only classification.
+    pub model_dir: Option<PathBuf>,
 }
 
 impl Default for ImportConfig {
@@ -302,10 +318,14 @@ impl Default for ImportConfig {
             .parent()
             .map(|parent| parent.join("books"))
             .unwrap_or_else(|| PathBuf::from("books"));
+        let model_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|parent| parent.join("models")));
         Self {
             db_path,
             books_dir,
             device_id: DEFAULT_DEVICE_ID.to_owned(),
+            model_dir,
         }
     }
 }
@@ -521,6 +541,8 @@ fn run_import_batch<F: Fn(ImportEvent)>(
         }
     };
 
+    let mut hybrid_classifier = BookClassifierPipeline::new(config.model_dir.clone());
+
     let mut database = match Database::open(&config.db_path) {
         Ok(database) => database,
         Err(error) => {
@@ -592,6 +614,7 @@ fn run_import_batch<F: Fn(ImportEvent)>(
             candidate,
             config,
             &classifier,
+            &mut hybrid_classifier,
             &mut database,
             &mut known_hashes,
             &mut occupied_ids,
@@ -609,6 +632,9 @@ fn run_import_batch<F: Fn(ImportEvent)>(
             failed: failed.len(),
         }));
     }
+    // T52/T53: the ONNX session is lazily created only for unresolved books
+    // and released before the import batch returns to the caller.
+    hybrid_classifier.release_semantic();
 
     ImportReport {
         imported,
@@ -629,6 +655,7 @@ fn import_candidate(
     candidate: Candidate,
     config: &ImportConfig,
     classifier: &CategoryClassifier,
+    hybrid_classifier: &mut BookClassifierPipeline,
     database: &mut Database,
     known_hashes: &mut HashSet<String>,
     occupied_ids: &mut HashSet<i64>,
@@ -681,13 +708,19 @@ fn import_candidate(
             });
         }
     };
-    let classification = classifier.classify(&BookClassificationInput {
+    let legacy_classification = classifier.classify(&BookClassificationInput {
         title: metadata.title.clone(),
         author: metadata.author.clone(),
         publisher: metadata.publisher.clone(),
         description: metadata.description.clone(),
         clc_code: String::new(),
     });
+    let classification = if legacy_classification.is_fallback {
+        classify_with_hybrid_funnel(classifier, hybrid_classifier, &metadata)
+            .unwrap_or(legacy_classification)
+    } else {
+        legacy_classification
+    };
     let page_count = metadata.page_count.max(1);
     let spine_width_mm = SpineSizing::width_mm(page_count, file_size);
     let spine_height_mm = SpineSizing::height_mm(&content_hash, page_count);
@@ -772,6 +805,41 @@ fn import_candidate(
         shelf_slot,
         managed_path,
         source_path,
+    })
+}
+
+/// Runs the hybrid rule funnel + lazy ONNX classifier only for metadata that
+/// the legacy 1..=21 keyword/CLC classifier could not resolve, then maps the
+/// classifier taxonomy id back to the app/desktop category contract.
+fn classify_with_hybrid_funnel(
+    classifier: &CategoryClassifier,
+    pipeline: &mut BookClassifierPipeline,
+    metadata: &BookMetadata,
+) -> Option<CategoryClassification> {
+    let input = HybridBookInput {
+        title: metadata.title.clone(),
+        author: metadata.author.clone(),
+        publisher: metadata.publisher.clone(),
+        description: metadata.description.clone(),
+        subject: metadata.subject.clone(),
+        toc: metadata.toc.clone(),
+        text_sample: metadata.text_sample.clone(),
+    };
+    let result = pipeline.classify_incremental(&input);
+    if result.source == ClassificationSource::Fallback {
+        return None;
+    }
+    let app_id = model_category_to_app_category(result.category_id) as i32;
+    let mapped = classifier.manual_category(app_id)?;
+    Some(CategoryClassification {
+        category_id: mapped.category_id,
+        category_name: mapped.category_name,
+        zone: mapped.zone,
+        color_hex: mapped.color_hex,
+        score: f64::from(result.confidence),
+        matched_signals: vec![format!("classifier:{}", result.source)],
+        is_manual_override: false,
+        is_fallback: false,
     })
 }
 
@@ -897,6 +965,7 @@ fn parse_metadata(
 struct EpubExtras {
     publisher: String,
     description: String,
+    subject: String,
     isbn: String,
 }
 
@@ -925,16 +994,71 @@ fn parse_epub_metadata(path: &Path, fallback_title: &str) -> Result<BookMetadata
     let page_count = estimated_pages
         .max(book.chapters.len() as u64)
         .clamp(1, u32::MAX as u64) as u32;
+    let toc: Vec<String> = book
+        .chapters
+        .iter()
+        .map(|chapter| chapter.title.trim().to_owned())
+        .filter(|title| !title.is_empty())
+        .take(10)
+        .collect();
+    let text_sample = sample_epub_blocks(&book.chapters);
     Ok(BookMetadata {
         title,
         author,
         publisher: extras.publisher,
         description: extras.description,
+        subject: extras.subject,
+        toc,
+        text_sample,
         language,
         isbn: extras.isbn,
         page_count,
         format: EbookFormat::Epub,
     })
+}
+
+/// Collects at most ~1000 characters from the leading EPUB chapter blocks for
+/// the foreign-original language ratio and lazy ONNX semantic fallback.
+fn sample_epub_blocks(chapters: &[vplib_reader::EpubChapter]) -> String {
+    let mut sample = String::new();
+    for chapter in chapters {
+        for block in &chapter.blocks {
+            if sample.chars().count() >= 1000 {
+                break;
+            }
+            let text = match block {
+                vplib_reader::SemanticBlock::Heading { spans, .. }
+                | vplib_reader::SemanticBlock::Paragraph { spans, .. }
+                | vplib_reader::SemanticBlock::Blockquote { spans, .. }
+                | vplib_reader::SemanticBlock::ListItem { spans, .. } => spans_text(spans),
+                vplib_reader::SemanticBlock::CodeBlock { text, .. } => text.clone(),
+                vplib_reader::SemanticBlock::TableRow { cells, .. } => cells
+                    .iter()
+                    .map(|spans| spans_text(spans))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                vplib_reader::SemanticBlock::Image { .. }
+                | vplib_reader::SemanticBlock::Divider { .. } => String::new(),
+            };
+            if !text.trim().is_empty() {
+                if !sample.is_empty() {
+                    sample.push(' ');
+                }
+                sample.push_str(text.trim());
+            }
+        }
+        if sample.chars().count() >= 1000 {
+            break;
+        }
+    }
+    sample.chars().take(1000).collect()
+}
+
+fn spans_text(spans: &[vplib_reader::TextSpan]) -> String {
+    spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect::<String>()
 }
 
 fn read_epub_opf_metadata(path: &Path) -> Option<EpubExtras> {
@@ -954,6 +1078,14 @@ fn read_epub_opf_metadata(path: &Path) -> Option<EpubExtras> {
 
     let publisher = first_xml_text(&opf_doc, "publisher");
     let description = clean_markup(&first_xml_text(&opf_doc, "description"));
+    let subject = opf_doc
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "subject")
+        .map(xml_text_content)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(";");
     let mut isbn = String::new();
     for node in opf_doc
         .descendants()
@@ -968,6 +1100,7 @@ fn read_epub_opf_metadata(path: &Path) -> Option<EpubExtras> {
     Some(EpubExtras {
         publisher,
         description,
+        subject,
         isbn,
     })
 }
@@ -1098,11 +1231,15 @@ fn parse_txt_metadata(path: &Path, fallback_title: &str) -> Result<BookMetadata,
     } else {
         "en"
     };
+    let text_sample: String = clean_text.chars().take(2000).collect();
     Ok(BookMetadata {
         title,
         author,
         publisher: String::new(),
         description: String::new(),
+        subject: String::new(),
+        toc: Vec::new(),
+        text_sample,
         language: language.to_owned(),
         isbn: String::new(),
         page_count,
@@ -1175,7 +1312,10 @@ fn parse_pdf_metadata(path: &Path, fallback_title: &str) -> Result<BookMetadata,
         title,
         author,
         publisher: String::new(),
-        description,
+        description: description.clone(),
+        subject: description,
+        toc: Vec::new(),
+        text_sample: String::new(),
         language,
         isbn: String::new(),
         page_count: count_pdf_pages(&bytes),
@@ -1462,6 +1602,7 @@ mod tests {
             db_path: data_dir.join("library.db"),
             books_dir: data_dir.join("books"),
             device_id: "desktop-test".to_owned(),
+            model_dir: None,
         }
     }
 
@@ -1580,6 +1721,77 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn classifier_model_assets_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("models")
+    }
+
+    fn copy_model_assets(dest: &Path) -> bool {
+        let source = classifier_model_assets_dir();
+        let onnx = source.join("model_quantized.onnx");
+        let tokenizer = source.join("tokenizer.json");
+        if !onnx.is_file() || !tokenizer.is_file() {
+            return false;
+        }
+        fs::create_dir_all(dest).unwrap();
+        fs::copy(&onnx, dest.join("model_quantized.onnx")).unwrap();
+        fs::copy(&tokenizer, dest.join("tokenizer.json")).unwrap();
+        true
+    }
+
+    #[test]
+    fn metadata_less_epub_and_txt_use_local_model_and_deleted_model_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        if !copy_model_assets(&models_dir) {
+            eprintln!("skipping desktop semantic test: model assets are not present");
+            return;
+        }
+        let mut config = temp_config(&dir);
+        config.model_dir = Some(models_dir.clone());
+
+        let abstract_text =
+            "十万年前，地球上至少有六种不同的人，为何最终只剩下智人一种？";
+        let epub_path = write_minimal_epub(
+            &dir.path().join("inbox/人类简史.epub"),
+            "",
+            "",
+            "",
+            "",
+            abstract_text,
+        );
+        let txt_path = write_txt(
+            &dir.path().join("inbox/人类简史.txt"),
+            &format!("{abstract_text} 这是正文内容的重复说明。{}", "内容".repeat(80)),
+        );
+
+        let report = run_import_batch(&config, &[epub_path, txt_path], &|_| {});
+        assert!(report.failed.is_empty(), "unexpected failures: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 2);
+        for book in &report.imported {
+            // Model id 1 (历史与传记) mapped to app category 2.
+            assert_eq!(book.category_id, 2, "book `{}`", book.title);
+        }
+
+        // T53: deleting the runtime ONNX file must not crash or corrupt data,
+        // the batch degrades to the deterministic rule classifier instead.
+        fs::remove_file(models_dir.join("model_quantized.onnx")).unwrap();
+        let fallback_path = write_txt(
+            &dir.path().join("inbox/降级测试.txt"),
+            &format!("{abstract_text} 这是另一本没有元数据的书。{}", "正文".repeat(80)),
+        );
+        let fallback_report = run_import_batch(&config, &[fallback_path], &|_| {});
+        assert!(fallback_report.failed.is_empty(), "unexpected failures: {:?}", fallback_report.failed);
+        assert_eq!(fallback_report.imported.len(), 1);
+        assert_eq!(fallback_report.imported[0].category_id, 1);
+        let database = Database::open(&config.db_path).unwrap();
+        assert_eq!(database.load_books().unwrap().len(), 3);
     }
 
     #[test]
@@ -1912,7 +2124,9 @@ mod tests {
         assert_eq!(report.imported.len(), 1);
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].source_path, broken);
-        assert_eq!(report.imported[0].category_id, 1);
+        // The hybrid rule funnel routes 《红楼梦》 through the model taxonomy's
+        // 古籍与传统文化 category (17), mapped to app category 2 (历史与传记).
+        assert_eq!(report.imported[0].category_id, 2);
         let db = Database::open(&config.db_path).unwrap();
         assert_eq!(db.load_books().unwrap().len(), 1);
         assert_eq!(db.load_sync_log().unwrap().len(), 1);

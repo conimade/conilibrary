@@ -90,6 +90,11 @@ class LibraryViewModelTest {
         override fun testSnapshot(): LibrarySnapshotDto = error("unused in test")
 
         override fun unregisterEventCallback(handle: ULong) = Unit
+
+        override fun classifyBooksBatch(
+            inputs: List<uniffi.vplib.BookClassificationInputDto>,
+            modelDir: String?,
+        ): List<uniffi.vplib.BookClassificationResultDto> = emptyList()
     }
 
     @Before

@@ -30,6 +30,7 @@ class PdfMetaParser {
             description = subject,
             pageCount = pages,
             format = FORMAT,
+            subject = subject,
         )
     }
 
