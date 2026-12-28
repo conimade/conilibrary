@@ -317,13 +317,18 @@ class BookImporter(
         IMPORT_MUTEX.withLock {
             val startedNanos = System.nanoTime()
             val dao = database.bookDao()
-            val existing = dao.getActiveBooks()
+            // Include soft-deleted rows so a tombstoned book can never be
+            // imported again as a duplicate row; only active rows count toward
+            // shelf slot layout.
+            val existing = dao.getAllIncludingDeleted()
             val knownHashes = HashSet<String>()
             val categoryCounts = HashMap<Int, Int>()
             val occupiedIds = HashSet<Long>()
             for (book in existing) {
                 if (book.contentHash.isNotEmpty()) knownHashes.add(book.contentHash)
-                categoryCounts[book.categoryId] = (categoryCounts[book.categoryId] ?: 0) + 1
+                if (!book.isDeleted) {
+                    categoryCounts[book.categoryId] = (categoryCounts[book.categoryId] ?: 0) + 1
+                }
                 occupiedIds.add(book.bookId)
             }
             val slotAllocator = ShelfSlotAllocator(categoryCounts)

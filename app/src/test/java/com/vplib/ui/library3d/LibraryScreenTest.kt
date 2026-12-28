@@ -269,6 +269,26 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun settingsDialogShowsUserDataStorageLocations() {
+        composeRule.setContent {
+            MaterialTheme {
+                LibraryScreen(
+                    books = sampleBooks,
+                    categories = categories(),
+                    surfaceContent = { modifier -> Box(modifier) },
+                )
+            }
+        }
+        composeRule.onNodeWithTag("settings_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("storage_settings_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("storage_database").assertIsDisplayed()
+        composeRule.onNodeWithTag("storage_books").assertIsDisplayed()
+        composeRule.onNodeWithTag("storage_covers").assertIsDisplayed()
+        composeRule.onNodeWithTag("storage_settings_close").performClick()
+        composeRule.onAllNodesWithTag("storage_settings_dialog").assertCountEquals(0)
+    }
+
+    @Test
     fun librarySearchMatchesTitleAuthorIsbnNotesAndCategory() {
         val resultsByTitle = LibrarySearch.search(sampleBooks, sampleNotes, "python")
         assertEquals(listOf(101uL), resultsByTitle.map { it.book.id })

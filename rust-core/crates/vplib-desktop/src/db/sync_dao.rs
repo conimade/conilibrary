@@ -857,6 +857,20 @@ impl Database {
         Ok(books)
     }
 
+    /// Loads every book row including soft-deleted tombstones, used by the
+    /// importer to guarantee duplicate content is never re-inserted.
+    pub fn load_all_books_including_deleted(&self) -> Result<Vec<BookEntity>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM books ORDER BY book_id ASC")?;
+        let rows = stmt.query_map([], BookEntity::from_row)?;
+        let mut books = Vec::new();
+        for row in rows {
+            books.push(row?);
+        }
+        Ok(books)
+    }
+
     /// Loads all active (non-deleted) note rows, newest update first.
     pub fn load_notes(&self) -> Result<Vec<NoteEntity>, DbError> {
         let mut stmt = self.conn.prepare(

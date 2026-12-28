@@ -266,6 +266,23 @@ class BookImporterTest {
     }
 
     @Test
+    fun softDeletedBookContentStillCountsAsDuplicateOnReimport() {
+        val valid = File(tempFolder.root, "tombstoned.txt")
+        writeTxt(valid, title = "已删除的书", author = "作者", charset = Charsets.UTF_8, bodyRepeats = 40)
+        val first = runBlocking { importer.importFiles(listOf(valid)) }
+        assertEquals(1, first.imported.size)
+        val bookId = first.imported.single().bookId
+        val now = 1_700_000_100_000L
+        assertTrue(database.bookDao().softDelete(bookId, "test-device", now))
+        assertEquals(0, database.bookDao().getActiveBooks().size)
+
+        val second = runBlocking { importer.importFiles(listOf(valid)) }
+        assertEquals(0, second.imported.size)
+        assertEquals(1, second.duplicateCount)
+        assertEquals(1, database.bookDao().getAllIncludingDeleted().size)
+    }
+
+    @Test
     fun safIntentsAndUriExtractionCoverSingleMultiAndFolderPickers() {
         val filesIntent = BookImporter.createImportFilesIntent()
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, filesIntent.action)

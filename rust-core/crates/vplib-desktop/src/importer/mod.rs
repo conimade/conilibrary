@@ -546,7 +546,9 @@ fn run_import_batch<F: Fn(ImportEvent)>(
         }
     };
 
-    let existing_books = match database.load_books() {
+    // Include soft-deleted rows so re-importing a tombstoned file never
+    // creates a duplicate row; only active rows feed category shelf counts.
+    let existing_books = match database.load_all_books_including_deleted() {
         Ok(books) => books,
         Err(error) => {
             for candidate in expansion.candidates {

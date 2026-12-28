@@ -229,6 +229,10 @@ impl DesktopApp {
                 window.request_redraw();
             }
             OverlayAction::OpenSyncDialog => self.open_sync_dialog(&window),
+            OverlayAction::OpenSettings => {
+                self.overlay_state.open_settings();
+                window.request_redraw();
+            }
             OverlayAction::RequestImport => {
                 let paths = pick_ebook_files_with_rfd();
                 self.submit_import(paths, &window);

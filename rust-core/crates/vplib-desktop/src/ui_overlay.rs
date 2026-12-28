@@ -14,6 +14,7 @@ use winit::window::Window;
 use crate::db::Database;
 use crate::gpu_host::GpuHost;
 use crate::scene_pass::ScenePass;
+use crate::ui::settings_dialog::StorageLocations;
 use crate::ui::{
     BookDetailState, CategoryPanelState, ReaderHud, ServiceDeskState, SyncDialogAction,
     SyncDialogState, WorkspaceAction, WorkspaceController,
@@ -27,6 +28,7 @@ pub enum OverlayAction {
     ToggleFullscreen,
     OpenSearch,
     OpenSyncDialog,
+    OpenSettings,
     RequestImport,
     RequestImportFolder,
     Sync(SyncDialogAction),
@@ -39,6 +41,9 @@ pub struct OverlayState {
     pub nearby_devices: usize,
     pub search_open: bool,
     pub sync_open: bool,
+    pub settings_open: bool,
+    /// Resolved user-data paths displayed by the settings dialog.
+    pub storage: StorageLocations,
     pub status_message: Option<String>,
     /// Service-desk search field state (query, search scope, focus request).
     pub search: ServiceDeskState,
@@ -55,6 +60,7 @@ impl OverlayState {
     pub fn open_search(&mut self) {
         self.search_open = true;
         self.sync_open = false;
+        self.settings_open = false;
         self.search.open();
         self.book_detail.close_reclassify();
         self.status_message = None;
@@ -64,10 +70,21 @@ impl OverlayState {
     pub fn open_sync(&mut self) {
         self.sync_open = true;
         self.search_open = false;
+        self.settings_open = false;
         self.search.close();
         self.book_detail.close_reclassify();
         self.status_message = None;
         self.sync.open();
+    }
+
+    /// Opens the read-only user-data location settings dialog.
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.search_open = false;
+        self.sync_open = false;
+        self.search.close();
+        self.book_detail.close_reclassify();
+        self.status_message = None;
     }
 
     /// Closes the sync panel (the background worker keeps syncing).
@@ -90,6 +107,10 @@ impl OverlayState {
             self.sync_open = false;
             return true;
         }
+        if self.settings_open {
+            self.settings_open = false;
+            return true;
+        }
         false
     }
 }
@@ -101,6 +122,8 @@ impl Default for OverlayState {
             nearby_devices: 0,
             search_open: false,
             sync_open: false,
+            settings_open: false,
+            storage: StorageLocations::default(),
             status_message: None,
             search: ServiceDeskState::default(),
             category_panel: CategoryPanelState::default(),
@@ -444,6 +467,18 @@ fn draw_overlay_static(
                         actions.push(OverlayAction::RequestImportFolder);
                     }
 
+                    let settings_fill = if state.settings_open {
+                        Color32::from_rgba_unmultiplied(120, 84, 44, 230)
+                    } else {
+                        Color32::from_rgba_unmultiplied(70, 48, 30, 210)
+                    };
+                    if ui
+                        .add(egui::Button::new("设置").fill(settings_fill))
+                        .clicked()
+                    {
+                        actions.push(OverlayAction::OpenSettings);
+                    }
+
                     let fullscreen_label = if state.fullscreen {
                         "退出全屏  F11"
                     } else {
@@ -467,6 +502,8 @@ fn draw_overlay_static(
     let mut sync_actions = Vec::new();
     crate::ui::sync_dialog::draw(ctx, state.sync_open, &mut state.sync, &mut sync_actions);
     actions.extend(sync_actions.into_iter().map(OverlayAction::Sync));
+
+    crate::ui::settings_dialog::draw(ctx, &mut state.settings_open, &state.storage);
 
     if let Some(message) = &state.status_message {
         egui::Area::new(Id::new("conilibrary_status_toast"))
@@ -493,8 +530,13 @@ mod tests {
         let mut state = OverlayState::default();
         assert_eq!(state.nearby_devices, 0);
         assert!(!state.search_open);
+        assert!(!state.settings_open);
         assert!(!state.fullscreen);
         assert!(state.status_message.is_none());
+        state.open_settings();
+        assert!(state.settings_open);
+        assert!(state.close_top_popup());
+        assert!(!state.settings_open);
         assert!(!state.close_top_popup());
         state.search_open = true;
         assert!(state.close_top_popup());

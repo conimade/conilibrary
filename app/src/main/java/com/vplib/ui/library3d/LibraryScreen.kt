@@ -256,6 +256,7 @@ fun LibraryScreen(
     },
 ) {
     val context = LocalContext.current
+    val storageLocations = remember(context) { StorageLocations.fromContext(context) }
     val resolvedCategories = remember(categories) {
         categories.ifEmpty {
             runCatching { CategoryClassifier.fromAssets(context).categories }
@@ -263,6 +264,7 @@ fun LibraryScreen(
         }
     }
     var showServiceDesk by remember { mutableStateOf(false) }
+    var showStorageSettings by remember { mutableStateOf(false) }
     var showCategoryIndex by remember { mutableStateOf(false) }
     var showPinnedShelf by remember { mutableStateOf(false) }
     var showReadingArea by remember { mutableStateOf(false) }
@@ -453,40 +455,66 @@ fun LibraryScreen(
                     .padding(start = 16.dp, top = 16.dp),
             )
 
-            if (onImportUris != null) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 16.dp, end = 16.dp),
-                    horizontalAlignment = Alignment.End,
-                ) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 16.dp, end = 16.dp),
+                horizontalAlignment = Alignment.End,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Surface(
                         modifier = Modifier
                             .clip(RoundedCornerShape(16.dp))
-                            .clickable(enabled = !isImporting) { launchImportPicker() }
-                            .testTag("import_books_button"),
+                            .clickable { showStorageSettings = true }
+                            .testTag("settings_button"),
                         shape = RoundedCornerShape(16.dp),
                         tonalElevation = 4.dp,
                         shadowElevation = 4.dp,
                     ) {
                         Text(
-                            text = if (isImporting) "导入中…" else "导入图书",
+                            text = "设置",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                         )
                     }
-                    if (!importStatus.isNullOrBlank()) {
-                        Text(
-                            text = importStatus,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
+                    if (onImportUris != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
                             modifier = Modifier
-                                .padding(top = 6.dp)
-                                .testTag("import_status_text"),
-                        )
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(enabled = !isImporting) { launchImportPicker() }
+                                .testTag("import_books_button"),
+                            shape = RoundedCornerShape(16.dp),
+                            tonalElevation = 4.dp,
+                            shadowElevation = 4.dp,
+                        ) {
+                            Text(
+                                text = if (isImporting) "导入中…" else "导入图书",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            )
+                        }
                     }
                 }
+                if (onImportUris != null && !importStatus.isNullOrBlank()) {
+                    Text(
+                        text = importStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .padding(top = 6.dp)
+                            .testTag("import_status_text"),
+                    )
+                }
+            }
+
+            if (showStorageSettings) {
+                StorageSettingsDialog(
+                    locations = storageLocations,
+                    onDismiss = { showStorageSettings = false },
+                )
             }
 
             if (showServiceDesk) {
