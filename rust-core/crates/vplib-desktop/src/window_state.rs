@@ -64,6 +64,14 @@ impl WindowState {
     /// minimum constraints so a corrupted state file can never create an
     /// unusable tiny or NaN window.
     pub fn sanitized(mut self) -> Self {
+        // Windows reports minimized/off-screen windows at roughly (-32000, -32000).
+        // Never persist or restore such a sentinel as a real window position.
+        if let (Some(x), Some(y)) = (self.x, self.y) {
+            if x <= -30000 || y <= -30000 {
+                self.x = None;
+                self.y = None;
+            }
+        }
         if !self.width.is_finite() || self.width < MIN_WIDTH {
             self.width = if self.width.is_finite() {
                 MIN_WIDTH
@@ -107,8 +115,11 @@ impl WindowState {
             return;
         }
         if let Some(position) = position {
-            self.x = Some(position.x);
-            self.y = Some(position.y);
+            // Skip minimized sentinel coordinates; keep the last real position.
+            if position.x > -30000 && position.y > -30000 {
+                self.x = Some(position.x);
+                self.y = Some(position.y);
+            }
         }
         if let Some(size) = inner_size {
             if size.width > 0 && size.height > 0 {
@@ -311,6 +322,35 @@ mod tests {
         assert_eq!(state.y, Some(80));
         assert_eq!(state.width, 1600.0);
         assert_eq!(state.height, 1000.0);
+    }
+
+    #[test]
+    fn sanitize_rejects_minimized_offscreen_position_and_keeps_real_one() {
+        let minimized = WindowState {
+            x: Some(-32000),
+            y: Some(-32000),
+            width: 1360.0,
+            height: 910.0,
+            fullscreen: false,
+        }
+        .sanitized();
+        assert_eq!(minimized.x, None);
+        assert_eq!(minimized.y, None);
+
+        let mut state = WindowState {
+            x: Some(120),
+            y: Some(80),
+            width: 1360.0,
+            height: 910.0,
+            fullscreen: false,
+        };
+        state.capture_windowed_geometry(
+            Some(PhysicalPosition::new(-32000, -32000)),
+            Some(PhysicalSize::new(1360, 910)),
+            1.0,
+        );
+        assert_eq!(state.x, Some(120));
+        assert_eq!(state.y, Some(80));
     }
 
     #[test]

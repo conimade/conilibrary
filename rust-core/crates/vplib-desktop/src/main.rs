@@ -159,8 +159,23 @@ impl DesktopApp {
             .with_inner_size(self.state.logical_size())
             .with_min_inner_size(WindowState::minimum_logical_size());
 
-        if let (Some(x), Some(y)) = (self.state.x, self.state.y) {
-            attributes = attributes.with_position(PhysicalPosition::new(x, y));
+        let saved_on_monitor = match (self.state.x, self.state.y) {
+            (Some(x), Some(y)) => event_loop.available_monitors().any(|monitor| {
+                let pos = monitor.position();
+                let size = monitor.size();
+                let right = i64::from(pos.x) + i64::from(size.width);
+                let bottom = i64::from(pos.y) + i64::from(size.height);
+                i64::from(x) >= i64::from(pos.x)
+                    && i64::from(y) >= i64::from(pos.y)
+                    && i64::from(x) < right
+                    && i64::from(y) < bottom
+            }),
+            _ => false,
+        };
+        if saved_on_monitor {
+            if let (Some(x), Some(y)) = (self.state.x, self.state.y) {
+                attributes = attributes.with_position(PhysicalPosition::new(x, y));
+            }
         } else if let Some(monitor) = event_loop.primary_monitor() {
             let window_size =
                 logical_to_physical(self.state.logical_size(), monitor.scale_factor());
