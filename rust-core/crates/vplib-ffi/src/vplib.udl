@@ -161,6 +161,24 @@ dictionary SyncConflictDto {
     i64 remote_updated_at;
 };
 
+// Hybrid on-device book classifier (rule funnel + ONNX semantic fallback).
+dictionary BookClassificationInputDto {
+    string title;
+    string author;
+    string publisher;
+    string description;
+    string subject;
+    sequence<string> toc;
+    string text_sample;
+};
+
+dictionary BookClassificationResultDto {
+    u32 category_id;        // 0..20 model taxonomy id
+    u32 app_category_id;    // 1..21 app/desktop category contract id
+    double confidence;      // cosine similarity or rule confidence
+    string source;          // rule_journal / rule_keyword / semantic / fallback...
+};
+
 // ---------------------------------------------------------------------------
 // Event callback interface (active calls from Rust -> Kotlin)
 // ---------------------------------------------------------------------------
@@ -197,4 +215,8 @@ interface VplibRuntime {
     );
     u64 register_event_callback(LibraryEventCallback callback);
     void unregister_event_callback(u64 handle);
+    sequence<BookClassificationResultDto> classify_books_batch(
+        sequence<BookClassificationInputDto> inputs,
+        string? model_dir
+    );
 };

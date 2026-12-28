@@ -182,6 +182,30 @@ pub struct SyncConflictDto {
     pub remote_updated_at: i64,
 }
 
+/// Metadata fed into the hybrid book classifier batch API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookClassificationInputDto {
+    pub title: String,
+    pub author: String,
+    pub publisher: String,
+    pub description: String,
+    pub subject: String,
+    pub toc: Vec<String>,
+    pub text_sample: String,
+}
+
+/// Result of one hybrid classification call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookClassificationResultDto {
+    /// Model taxonomy id (`0..=20`).
+    pub category_id: u32,
+    /// Existing app/desktop category contract id (`1..=21`).
+    pub app_category_id: u32,
+    pub confidence: f64,
+    /// `rule_journal`, `rule_foreign_original`, `rule_keyword`, `semantic`, `fallback`.
+    pub source: String,
+}
+
 /// Callback interface implemented on the Kotlin side and invoked by Rust.
 pub trait LibraryEventCallback: Send + Sync {
     fn on_library_changed(&self);

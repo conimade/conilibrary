@@ -17,6 +17,9 @@ regex.workspace = true
 thiserror.workspace = true
 log.workspace = true
 bytemuck.workspace = true
+ort.workspace = true
+tokenizers.workspace = true
+ndarray.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true

@@ -2,6 +2,7 @@
 
 //! Self-developed EPUB/TXT reader, CJK typesetting and page-curl renderer.
 
+pub mod classifier;
 pub mod cjk_rules;
 pub mod dual_page;
 pub mod epub_loader;
@@ -14,6 +15,11 @@ pub mod selection;
 pub mod style;
 pub mod txt_loader;
 
+pub use classifier::{
+    active_semantic_classifiers, app_category_zone_and_color, model_category_to_app_category,
+    BookClassificationInput, BookClassifierPipeline, ClassificationResult, ClassificationSource,
+    SemanticClassifier, SemanticError, APP_CATEGORY_COUNT, CLASSIFIER_CATEGORY_COUNT,
+};
 pub use cjk_rules::{
     adjust_break_index, is_break_opportunity_between, is_cjk, is_cjk_ideograph,
     is_fullwidth_punctuation, is_latin_alnum, is_line_end_prohibited, is_line_start_prohibited,

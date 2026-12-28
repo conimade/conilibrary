@@ -129,6 +129,56 @@ impl VplibRuntime {
         }
     }
 
+    /// Classifies a batch of books with the shared Rust hybrid classifier.
+    ///
+    /// `model_dir` is optional: an empty/missing path or an unreadable model
+    /// only logs a warning and degrades to the deterministic rule funnel, never
+    /// panicking or aborting the host import batch.
+    pub fn classify_books_batch(
+        &self,
+        inputs: Vec<BookClassificationInputDto>,
+        model_dir: Option<String>,
+    ) -> Vec<BookClassificationResultDto> {
+        let model_dir = model_dir.and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                log::warn!(
+                    "classify_books_batch received an empty model_dir; using rule-only classification"
+                );
+                None
+            } else {
+                Some(std::path::PathBuf::from(trimmed))
+            }
+        });
+        let batch: Vec<vplib_reader::BookClassificationInput> = inputs
+            .into_iter()
+            .map(|input| vplib_reader::BookClassificationInput {
+                title: input.title,
+                author: input.author,
+                publisher: input.publisher,
+                description: input.description,
+                subject: input.subject,
+                toc: input.toc,
+                text_sample: input.text_sample,
+            })
+            .collect();
+        let mut pipeline = vplib_reader::BookClassifierPipeline::new(model_dir);
+        let results = pipeline.classify_batch(&batch);
+        results
+            .into_iter()
+            .map(|result| {
+                let app_category_id =
+                    vplib_reader::model_category_to_app_category(result.category_id);
+                BookClassificationResultDto {
+                    category_id: result.category_id as u32,
+                    app_category_id,
+                    confidence: f64::from(result.confidence),
+                    source: result.source.as_str().to_owned(),
+                }
+            })
+            .collect()
+    }
+
     /// Converts a reader-engine selection into a DTO and emits it through the
     /// UniFFI `on_text_selected` callback channel.
     pub fn emit_reader_selection(
@@ -164,6 +214,65 @@ mod tests {
             }
         }
         fn on_sync_state_changed(&self, _state: String, _progress: f64) {}
+    }
+
+    fn sample_classification_input(title: &str, description: &str) -> BookClassificationInputDto {
+        BookClassificationInputDto {
+            title: title.to_string(),
+            author: String::new(),
+            publisher: String::new(),
+            description: description.to_string(),
+            subject: String::new(),
+            toc: Vec::new(),
+            text_sample: String::new(),
+        }
+    }
+
+    #[test]
+    fn classify_books_batch_falls_back_when_model_dir_is_missing_or_empty() {
+        let runtime = VplibRuntime::new();
+        let input = sample_classification_input(
+            "人类简史",
+            "十万年前，地球上至少有六种不同的人，为何最终只剩下智人一种？",
+        );
+        for model_dir in [None, Some(String::new()), Some("Z:\\definitely\\missing\\models".to_string())] {
+            let results = runtime.classify_books_batch(vec![input.clone()], model_dir);
+            assert_eq!(results.len(), 1);
+            // No panic and deterministic fallback (model id 0 -> app id 1).
+            assert_eq!(results[0].source, "fallback");
+            assert_eq!(results[0].category_id, 0);
+            assert_eq!(results[0].app_category_id, 1);
+        }
+    }
+
+    #[test]
+    fn classify_books_batch_uses_local_model_when_available() {
+        let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("models");
+        if !model_dir.join("model_quantized.onnx").is_file()
+            || !model_dir.join("tokenizer.json").is_file()
+        {
+            eprintln!("skipping FFI semantic test: model assets are not present");
+            return;
+        }
+        let runtime = VplibRuntime::new();
+        let input = sample_classification_input(
+            "人类简史",
+            "十万年前，地球上至少有六种不同的人，为何最终只剩下智人一种？",
+        );
+        let results = runtime.classify_books_batch(
+            vec![input],
+            Some(model_dir.to_string_lossy().into_owned()),
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].source, "semantic");
+        assert_eq!(results[0].category_id, 1);
+        assert_eq!(results[0].app_category_id, 2);
+        assert!(results[0].confidence > 0.0);
     }
 
     #[test]
