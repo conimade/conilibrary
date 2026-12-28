@@ -690,3 +690,54 @@
 
 - [x] ./build.cmd 构建完成后，打开目标文件夹，应打开所有的目标文件夹
   - **修复**：	ools/build_gui.ps1 的 Open-TargetFolders 改为对每个目标文件夹以 xplorer.exe /n, 强制在新窗口打开，并规范化路径与去重，确保 Windows（release + dist）与 Android（apk + jniLibs）的所有目标文件夹都会被打开。
+
+## 阶段九：混合式端侧图书自动分类引擎（规则漏斗 + ONNX 语义模型，T50–T53）
+
+- [x] **T50：构建期模型拉取脚本与资产隔离配置**
+  - **执行目标**：建立构建期自动拉取脚本，从 `conimade/semantic-book-classifier-model` 的 GitHub Releases 下载量化模型 `model_quantized.onnx`、`tokenizer.json` 与 `SHA256SUMS.txt` 并执行完整性校验，同时确保大型 `.onnx` 文件不进入 Git 版本控制。
+  - **涉及文件**：
+    - `.gitignore`（追加 `assets/models/*.onnx`、`assets/models/tokenizer.json`）
+    - `scripts/fetch_classifier_model.ps1`（新建：支持 `-Tag` 与 `-Out` 参数；若目标文件不存在或与 `SHA256SUMS.txt` 哈希不匹配则自动下载并复核，校验失败删除损坏文件并退出非零状态码）
+    - `build.cmd`（在非 `-CheckOnly` 构建分支前插入调用 `powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\fetch_classifier_model.ps1"`）
+  - **变更确认门**：修改 `.gitignore` 与 `build.cmd` 前需确认不破坏现有构建目标（1–4）及 `-CheckOnly` 离线检查行为。
+  - **验收标准**：
+    1. 执行 `build.cmd 4` 时，若 `assets/models/` 缺失模型文件可自动拉取并通过 `Get-FileHash` 校验；文件已存在且哈希一致时跳过重复下载。
+    2. 执行 `git status` 确认 `assets/models/*.onnx` 与 `tokenizer.json` 已被正确忽略。
+
+- [x] **T51：`vplib-reader` 混合分类器模块搭建与静态原型向量集成**
+  - **执行目标**：在 `rust-core/crates/vplib-reader` 中建立 `classifier` 子模块，配置跨平台兼容的 `ort` 与 `tokenizers` 依赖，嵌入 21 个书架分类的静态 512 维 L2 归一化原型向量并实现 ONNX 推理打分。
+  - **涉及文件**：
+    - `rust-core/crates/vplib-reader/Cargo.toml`（添加 `ort`、`tokenizers`、`ndarray` 依赖，确保同时兼容 Windows MSVC 与 Android `cargo-ndk` 编译）
+    - `rust-core/crates/vplib-reader/src/classifier/prototype_embeddings.rs`（新建：对齐 21 个标准书架分类名与 `[[f32; 512]; 21]` 静态 L2 归一化向量数组）
+    - `rust-core/crates/vplib-reader/src/classifier/semantic.rs`（新建：`SemanticClassifier` 结构体，封装高信噪比文本拼接与截断、ONNX 前向传播、`[CLS]` 句向量提取、L2 归一化及 21 维点积匹配）
+  - **验收标准**：
+    1. `cargo check --workspace` 编译无错误与新增警告。
+    2. 编写单元测试，模拟输入《三体》《人类简史》《原则》等不含分类关键词的抽象书名与简介，验证返回 Top-1 分类 ID 与余弦相似度分数符合预期。
+
+- [x] **T52：前置确定性规则漏斗与批量导入懒加载生命周期**
+  - **执行目标**：实现“前置确定性规则拦截 + 21 类高频词加权打分漏斗 + ONNX 语义向量兜底”的两级分类流水线，并确保批量导入时按需懒加载模型、批次结束立即释放内存。
+  - **涉及文件**：
+    - `rust-core/crates/vplib-reader/src/classifier/mod.rs`（新建：`BookClassifierPipeline` 及 `ClassificationResult` 结构，输出 `category_id`、`confidence` 与 `source`）
+    - `rust-core/crates/vplib-reader/src/lib.rs`（将批量导入书籍元数据解析入口接入 `BookClassifierPipeline`）
+  - **核心规则与内存约束**：
+    1. **期刊前置拦截（ID 20）**：正则匹配书名或元数据中的 `第X期`、`Vol.`、`No.`、`ISSN`、`月刊/周刊/季刊` 直接归类。
+    2. **外文原版拦截（ID 19）**：统计书名与前 1000 字样本非中文字符占比 > 80% 时直接归类（若含词典/教材/雅思托福等关键词则转入 ID 14 语言学习）。
+    3. **加权关键词漏斗**：对 `dc:subject`、书名（权重 ×4.0）、简介（权重 ×2.5）、目录前 10 条（权重 ×2.0）进行 21 类特征词打分，最高分达标且领先次高分足够大时直接输出（耗时 < 0.5ms）。
+    4. **零常驻内存**：批量导入队列先全量执行规则漏斗；仅当存在规则未命中书籍时才实例化 `SemanticClassifier` 集中推理，循环结束后立即 `drop()` 释放模型内存。
+  - **验收标准**：
+    1. 单元测试覆盖期刊正则拦截、外文原版拦截、关键词加权命中与低置信度回退至语义模型的完整分支。
+    2. 批量导入测试结束后，验证 `SemanticClassifier` 已被销毁，日常阅读与 3D 书架渲染无额外内存驻留。
+
+- [x] **T53：Windows 与 Android 双端模型资产路径桥接与 FFI 降级容错**
+  - **执行目标**：打通 Windows 桌面端与 Android 移动端在运行时定位模型目录的差异，确保双端批量导入均能加载本地模型，并在模型文件缺失时平滑降级为纯规则分类。
+  - **涉及文件**：
+    - `rust-core/crates/vplib-desktop/src/` & `installer/`（Windows 端构建/打包脚本将 `assets/models/` 复制到可执行文件同级 `models/` 目录；桌面端调用批量导入时传入可执行文件同级 `models/` 路径；NSIS 安装包脚本同步包含该目录）
+    - `app/build.gradle.kts` & `app/src/main/java/`（Android 端将 `assets/models/` 纳入 APK assets；首次触发批量导入且 `context.filesDir/models/` 下文件缺失或校验不一致时异步拷贝释放至内部私有目录并传入该路径）
+    - `rust-core/crates/vplib-ffi/src/`（更新 UniFFI 批量导入接口，接收宿主端传入的可选 `model_dir: Option<String>` 参数；若路径为空或模型加载失败，记录日志并自动降级为纯规则分类，严禁 Panic 或中断导入）
+  - **变更确认门**：涉及宿主层与 UniFFI 接口签名变更，修改前需确认不破坏既有导入数据库事务与书籍去重逻辑。
+  - **验收标准**：
+    1. Windows 桌面端与 Android 端批量导入无元数据 EPUB/TXT 时，均能定位本地 `models/` 目录并成功调用 ONNX 模型完成分类。
+    2. 手动删除运行目录下的 `model_quantized.onnx` 后执行批量导入，系统平滑降级为规则分类且无任何崩溃或用户书库数据异常。
+
+ 
+---
