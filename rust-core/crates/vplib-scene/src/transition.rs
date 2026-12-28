@@ -487,7 +487,8 @@ impl SceneTransition {
     }
 
     /// Starts the cinematic L1 -> L2 flight to a category shelf group.
-    /// Also supports switching directly to another shelf from `ShelfViewL2`.
+    /// Also supports switching directly to another shelf from `ShelfViewL2`,
+    /// and cancelling a pulled-out book (detail card) to fly to its shelf.
     pub fn fly_to_shelf(
         &mut self,
         topology: &LibraryTopology,
@@ -496,7 +497,10 @@ impl SceneTransition {
     ) -> Result<(), TransitionError> {
         if !matches!(
             self.state,
-            SceneState::OverviewL1 | SceneState::ShelfViewL2 | SceneState::FlyingToShelf
+            SceneState::OverviewL1
+                | SceneState::ShelfViewL2
+                | SceneState::FlyingToShelf
+                | SceneState::BookPulledOut
         ) {
             return Err(TransitionError::InvalidState {
                 state: self.state,
@@ -1085,6 +1089,26 @@ mod tests {
         scene.update(BOOK_PULL_DURATION);
         assert_eq!(scene.state(), SceneState::ShelfViewL2);
         assert_eq!(scene.book_id(), None);
+
+        // A search hit / category jump while the detail card is open cancels
+        // the pull and starts the shelf flight instead of erroring.
+        scene.pull_book(9).unwrap();
+        scene.update(BOOK_PULL_DURATION);
+        assert_eq!(scene.state(), SceneState::BookPulledOut);
+        let other_shelf = topology.shelf_for_category(13).unwrap();
+        scene.fly_to_shelf(&topology, other_shelf.id, 0.49).unwrap();
+        assert_eq!(scene.state(), SceneState::FlyingToShelf);
+        assert_eq!(scene.direction(), TransitionDirection::Forward);
+        assert_eq!(scene.book_id(), None);
+        assert_eq!(scene.shelf_id(), Some(other_shelf.id));
+        assert!(!scene.pull_active);
+        scene.update(FLY_TO_SHELF_DURATION);
+        assert_eq!(scene.state(), SceneState::ShelfViewL2);
+        assert_pose_close(
+            scene.camera_pose(),
+            shelf_view_pose(other_shelf, 0.49),
+            "flight from pulled book",
+        );
 
         let before_invalid_dt = scene.camera_pose();
         scene.update(0.0);
