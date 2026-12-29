@@ -12,6 +12,10 @@ members = [
 [workspace.lints.cargo]
 unused_dependencies = "allow"
 
+[workspace.lints.rust]
+# Verus verification cfg: declared here so plain cargo builds emit no unexpected_cfgs warning.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
