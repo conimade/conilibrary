@@ -42,6 +42,9 @@ import com.vplib.ui.sync.SyncTransport
 import com.vplib.ui.sync.UnavailableSyncTransport
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import com.vplib.ui.state.ReaderLifecycleEvent
+import com.vplib.ui.state.ReaderLifecycleState
+import com.vplib.ui.state.reduce
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -196,7 +199,7 @@ class LibraryViewModel(
     private val _state = MutableStateFlow(LibraryViewModelState())
     val state: StateFlow<LibraryViewModelState> = _state.asStateFlow()
     private val exitMutex = Mutex()
-    private var readerLoadGeneration = 0L
+    private var readerLifecycle = ReaderLifecycleState()
 
     /** Launches an asynchronous refresh from Room for Compose callers. */
     fun refresh() {
@@ -394,7 +397,7 @@ class LibraryViewModel(
                 readerLayoutSpec = current.readerLayoutSpec ?: DefaultReaderLayoutSpec,
             )
         }
-        readerLoadGeneration += 1
+        readerLifecycle = reduce(readerLifecycle, ReaderLifecycleEvent.TypographyChanged)
         android.util.Log.i("VplibRuntime", "open_book_in_reader book_id=$bookId")
         try {
             runtime?.openBookInReader(bookId)
@@ -452,7 +455,9 @@ class LibraryViewModel(
     }
 
     private suspend fun loadReaderDocument(bookId: ULong, fallbackBook: LibraryBook?) {
-        val generation = ++readerLoadGeneration
+        // Reducer-backed generation gate (T-FV-10, mirrors android_lifecycle.qnt).
+        readerLifecycle = reduce(readerLifecycle, ReaderLifecycleEvent.TypographyChanged)
+        val generation = readerLifecycle.paginationGen
         val book = fallbackBook ?: withContext(ioDispatcher) {
             database.bookDao().getById(bookId.toLong())?.takeIf { !it.isDeleted }?.toLibraryBook()
         }
@@ -500,7 +505,10 @@ class LibraryViewModel(
                 layout
             }
         }
-        if (generation != readerLoadGeneration) return
+        if (!readerLifecycle.acceptsPage(generation)) return
+        if (outcome.isSuccess) {
+            readerLifecycle = reduce(readerLifecycle, ReaderLifecycleEvent.PageCommitted(generation))
+        }
         _state.update { current ->
             val session = current.readerSession
             if (session == null || session.bookId != bookId) return@update current

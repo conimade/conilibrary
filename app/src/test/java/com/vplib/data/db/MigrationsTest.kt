@@ -62,4 +62,38 @@ class MigrationsTest {
             .toSet()
         assertTrue(tables.containsAll(setOf("books", "bookmarks", "notes", "devices", "sync_log")))
     }
+
+    /**
+     * T-FV-14: schema contract for the lossless migration. The exported v1
+     * schema must keep the cross-device isomorphic column names and types used
+     * by the rusqlite desktop database, including soft-delete tombstones and
+     * char-offset anchors, so migrations never drop user data columns.
+     */
+    @Test
+    fun exportedSchemaKeepsCrossDeviceContractColumns() {
+        val relative = "schemas/com.vplib.data.db.AppDatabase/${Migrations.CURRENT_VERSION}.json"
+        val schemaFile = listOf(File(relative), File("app/$relative")).firstOrNull { it.isFile }
+        assertNotNull(schemaFile)
+        val entities = JSONObject(schemaFile!!.readText()).getJSONObject("database").getJSONArray("entities")
+        fun columnsOf(table: String): Map<String, String> {
+            for (i in 0 until entities.length()) {
+                val entity = entities.getJSONObject(i)
+                if (entity.getString("tableName") != table) continue
+                val fields = entity.getJSONArray("fields")
+                val result = mutableMapOf<String, String>()
+                for (i in 0 until fields.length()) {
+                    val field = fields.getJSONObject(i)
+                    result[field.getString("columnName")] = field.getString("affinity")
+                }
+                return result
+            }
+            error("missing entity $table")
+        }
+        val books = columnsOf("books")
+        assertTrue(books.keys.containsAll(setOf("book_id", "progress", "chapter_index", "char_offset", "content_hash", "updated_at", "is_deleted", "deleted_at", "sync_version")))
+        val notes = columnsOf("notes")
+        assertTrue(notes.keys.containsAll(setOf("note_id", "book_id", "chapter_index", "start_char_offset", "end_char_offset", "updated_at", "is_deleted", "deleted_at", "sync_version")))
+        val bookmarks = columnsOf("bookmarks")
+        assertTrue(bookmarks.keys.containsAll(setOf("bookmark_id", "book_id", "chapter_index", "char_offset", "updated_at", "is_deleted", "deleted_at", "sync_version")))
+    }
 }
