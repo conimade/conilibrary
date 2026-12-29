@@ -133,3 +133,26 @@
    - 每次仅完成 `TASKS.md` 中的 1 个任务（T01–T44），修改完成后必须通过对应平台的自动化验证方可标记 `[x]`：
      - Rust / Windows 校验：`cd rust-core && cargo check --workspace && cargo test --workspace`
      - Android 校验：`./gradlew testDebugUnitTest`
+
+---
+
+## 6. 形式化验证同步规范（阶段 N / FORMAL_VERIFICATION）
+
+证明代码隔离在 `verification/verus/` 与 `verification/quint/`，验证入口为
+`scripts/verify.cmd`，详见 `docs/FORMAL_VERIFICATION.md`。
+
+1. **同步更新义务**：后续修改以下核心逻辑时，必须同步更新对应的 Verus 规约
+   与 Quint 模型，并运行 `scripts/verify.cmd`：
+   - `vplib-scene/src/transition.rs`（L1/L2/L3 状态机）↔ `verification/verus/scene_state.rs`
+   - `vplib-reader/src/cjk_rules.rs`、`layout.rs`（避头尾与分页）↔ `verification/verus/paginator.rs`
+   - `vplib-reader/src/selection.rs`（选区规范化与进度锚点）↔ `verification/verus/selection.rs`
+   - `vplib-renderer/src/atlas.rs`、`instancing.rs`（图集装箱与实例缓冲）↔ `verification/verus/renderer_atlas.rs`、`instancing.rs`
+   - `vplib-sync/src/file_transfer.rs`、`merge_engine.rs`（分块与 CRDT/LWW 合并）↔ `verification/verus/sync_protocol_props.rs`、`verification/quint/sync_protocol.qnt`
+   - `vplib-desktop` 书库路径拼接、`vplib-sync/src/atomic_fs.rs`（路径沙盒与原子落盘）↔ `verification/verus/desktop_storage.rs`
+   - Android 阅读页生命周期/分页代次状态 ↔ `verification/quint/android_lifecycle.qnt` 与 `app/src/main/java/com/vplib/ui/state/ReaderLifecycleState.kt`
+2. **禁止破坏常规构建**：形式化代码不得引入到常规 `cargo build` / `build.cmd` /
+   Android Gradle 编译依赖中；`#[cfg(verus_keep_ghost)]` 与独立 `verification/`
+   目录是唯一允许的隔离方式。
+3. **边界契约测试**：修改 FFI 入口或解析器/同步合并逻辑后，必须保持
+   `vplib-ffi` 单元测试、`vplib-reader --test fuzz_parser`、
+   `vplib-sync --test prop_sync` 与数据库迁移契约测试全绿。
