@@ -50,12 +50,13 @@ mod android_log {
                 log::Level::Debug => 3,
                 log::Level::Trace => 2,
             };
-            let tag = CString::new("VplibRender").expect("static tag has no NUL");
+            // Static NUL-terminated tag: no panic path in the logger.
+            let tag = b"VplibRender\0";
             let line = format!("{}: {}", record.target(), record.args()).replace('\0', " ");
             if let Ok(message) = CString::new(line) {
                 // SAFETY: pointers are valid NUL-terminated strings for this call.
                 unsafe {
-                    __android_log_write(priority, tag.as_ptr(), message.as_ptr());
+                    __android_log_write(priority, tag.as_ptr() as *const c_char, message.as_ptr());
                 }
             }
         }

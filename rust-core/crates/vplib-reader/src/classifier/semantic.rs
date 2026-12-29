@@ -294,6 +294,9 @@ fn truncate_chars(text: String, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
+pub(crate) static MODEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -330,6 +333,7 @@ mod tests {
             eprintln!("skipping semantic test: model assets are not present");
             return;
         };
+        let _guard = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut classifier = SemanticClassifier::from_model_dir(&dir).expect("load model");
         let cases = [
             ("三体", "一部让人欲罢不能的畅销作品，讲述叶文洁、汪淼、史强、罗辑、章北海的故事。", 0_usize),

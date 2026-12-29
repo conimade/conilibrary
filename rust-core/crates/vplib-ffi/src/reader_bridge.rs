@@ -103,24 +103,48 @@ fn run_reader_book(
     code_block_wrap: bool,
     show_code_line_numbers: bool,
 ) -> ReaderBookDto {
-    match load_book(
-        file_path,
-        cache_dir,
-        viewport_width,
-        viewport_height,
-        font_size,
-        line_height,
-        code_block_wrap,
-        show_code_line_numbers,
-    ) {
-        Ok(book) => book,
-        Err(message) => ReaderBookDto {
-            title: String::new(),
-            author: String::new(),
-            format: String::new(),
-            error: message,
-            pages: Vec::new(),
-        },
+    // Boundary contract (mirrors T-FV-11 / Verus preconditions): reject
+    // malformed FFI inputs before touching the file system or layout engine.
+    if file_path.trim().is_empty() {
+        return reader_error("无效的书籍文件路径".to_string());
+    }
+    for (name, value) in [
+        ("viewport_width", viewport_width),
+        ("viewport_height", viewport_height),
+        ("font_size", font_size),
+        ("line_height", line_height),
+    ] {
+        if !value.is_finite() || value <= 0.0 || value > 100_000.0 {
+            return reader_error(format!("无效的排版参数 {name}：{value}"));
+        }
+    }
+    // Panic isolation: no Rust panic may cross the UniFFI boundary (SIGABRT).
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        load_book(
+            file_path,
+            cache_dir,
+            viewport_width,
+            viewport_height,
+            font_size,
+            line_height,
+            code_block_wrap,
+            show_code_line_numbers,
+        )
+    }));
+    match outcome {
+        Ok(Ok(book)) => book,
+        Ok(Err(message)) => reader_error(message),
+        Err(_) => reader_error("阅读器内部错误：已拦截异常".to_string()),
+    }
+}
+
+fn reader_error(message: String) -> ReaderBookDto {
+    ReaderBookDto {
+        title: String::new(),
+        author: String::new(),
+        format: String::new(),
+        error: message,
+        pages: Vec::new(),
     }
 }
 
@@ -936,6 +960,26 @@ mod tests {
         );
         assert!(fallback.error.is_empty(), "unexpected error: {}", fallback.error);
         assert_eq!(fallback.pages.len(), direct.pages.len());
+    }
+
+    #[test]
+    fn malicious_boundary_inputs_return_structured_error_not_panic() {
+        let bad_nan = load_reader_book("x.epub", f64::NAN, 600.0, 18.0, 1.5, true, false);
+        assert!(bad_nan.pages.is_empty());
+        assert!(bad_nan.error.contains("viewport_width"), "{}", bad_nan.error);
+        let bad_inf = load_reader_book("x.epub", 360.0, f64::INFINITY, 18.0, 1.5, true, false);
+        assert!(bad_inf.pages.is_empty());
+        assert!(bad_inf.error.contains("viewport_height"), "{}", bad_inf.error);
+        let bad_font = load_reader_book("x.epub", 360.0, 600.0, -1.0, 1.5, true, false);
+        assert!(bad_font.pages.is_empty());
+        assert!(!bad_font.error.is_empty());
+        let bad_line = load_reader_book("x.epub", 360.0, 600.0, 18.0, 0.0, true, false);
+        assert!(!bad_line.error.is_empty());
+        let empty_path = load_reader_book("   ", 360.0, 600.0, 18.0, 1.5, true, false);
+        assert!(empty_path.pages.is_empty());
+        assert!(!empty_path.error.is_empty());
+        let huge = load_reader_book("x.epub", 1.0e12, 600.0, 18.0, 1.5, true, false);
+        assert!(!huge.error.is_empty());
     }
 
     #[test]

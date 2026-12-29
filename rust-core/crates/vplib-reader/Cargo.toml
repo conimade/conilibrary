@@ -30,6 +30,7 @@ jni.workspace = true
 [dev-dependencies]
 naga = { version = "24.0", features = ["wgsl-in"] }
 tempfile = "3"
+proptest = "1"
 
 [lints]
 workspace = true

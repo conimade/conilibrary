@@ -717,4 +717,86 @@ mod tests {
         assert!(!backup_path_for(&path).exists());
         assert!(!sibling_with_suffix(&path, ".migrate-backup.tmp").exists());
     }
+
+    /// T-FV-14: non-destructive migration contract. A legacy user-version-0
+    /// database carrying books, notes (with soft-deleted tombstones and char
+    /// offsets) and bookmarks must upgrade to CURRENT_VERSION with every row,
+    /// field and tombstone marker intact.
+    #[test]
+    fn migration_contract_preserves_books_notes_offsets_and_tombstones() {
+        let (_dir, path) = temp_db_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(super::schema::CREATE_BOOKS_SQL).unwrap();
+            conn.execute_batch(super::schema::CREATE_NOTES_SQL).unwrap();
+            conn.execute_batch(super::schema::CREATE_BOOKMARKS_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO books (book_id, title, author, category_id, zone, category_color_hex, spine_width_mm, spine_height_mm, progress, chapter_index, char_offset, status, is_pinned, content_hash, source_device, cover_path, imported_at, updated_at, is_deleted, deleted_at, sync_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                params![9_i64, "迁移契约书籍", "契约作者", 5_i64, "B", "#0EA5E9", 30_i64, 210_i64, 73.25_f64, 4_i64, 1234_i64, "READING", 1_i64, "hash-contract", "android", Option::<String>::None, 1_700_000_000_000_i64, 1_700_000_000_500_i64, 0_i64, Option::<i64>::None, 6_i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (note_id, book_id, chapter_index, start_char_offset, end_char_offset, style_type, selected_text, note_text, created_at, updated_at, is_deleted, deleted_at, sync_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params!["note-live", 9_i64, 4_i64, 100_i64, 140_i64, "HIGHLIGHT", "保留的划线", "笔记正文", 1_700_000_000_100_i64, 1_700_000_000_200_i64, 0_i64, Option::<i64>::None, 2_i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (note_id, book_id, chapter_index, start_char_offset, end_char_offset, style_type, selected_text, note_text, created_at, updated_at, is_deleted, deleted_at, sync_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params!["note-tombstone", 9_i64, 2_i64, 20_i64, 30_i64, "WAVY", "已删除划线", "", 1_700_000_000_300_i64, 1_700_000_000_400_i64, 1_i64, Some(1_700_000_000_400_i64), 3_i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bookmarks (bookmark_id, book_id, chapter_index, char_offset, excerpt, created_at, updated_at, is_deleted, deleted_at, sync_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params!["bm-1", 9_i64, 4_i64, 1234_i64, "书签摘录", 1_700_000_000_100_i64, 1_700_000_000_600_i64, 0_i64, Option::<i64>::None, 2_i64],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), CURRENT_VERSION);
+        let conn = db.connection();
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM books), (SELECT COUNT(*) FROM notes), (SELECT COUNT(*) FROM bookmarks)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 2, 1), "row counts must be preserved");
+        let book = db.load_book(9).unwrap().unwrap();
+        assert_eq!(book.progress, 73.25);
+        assert_eq!(book.char_offset, 1234);
+        assert_eq!(book.sync_version, 6);
+        let (live_deleted, live_start, live_end): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT is_deleted, start_char_offset, end_char_offset FROM notes WHERE note_id = 'note-live'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((live_deleted, live_start, live_end), (0, 100, 140));
+        let (tomb_deleted, tomb_deleted_at, tomb_updated): (i64, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT is_deleted, deleted_at, updated_at FROM notes WHERE note_id = 'note-tombstone'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(tomb_deleted, 1, "soft-delete tombstone must survive migration");
+        assert_eq!(tomb_deleted_at, Some(1_700_000_000_400));
+        assert_eq!(tomb_updated, 1_700_000_000_400);
+        let bm_offset: i64 = conn
+            .query_row(
+                "SELECT char_offset FROM bookmarks WHERE bookmark_id = 'bm-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bm_offset, 1234);
+        drop(db);
+        // Reopen is idempotent and does not touch rows.
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(reopened.load_book(9).unwrap().unwrap().title, "迁移契约书籍");
+    }
 }

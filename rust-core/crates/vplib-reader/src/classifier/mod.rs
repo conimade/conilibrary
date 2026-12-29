@@ -809,6 +809,9 @@ mod tests {
             eprintln!("skipping semantic batch test: model assets are not present");
             return;
         };
+        let _guard = crate::classifier::semantic::MODEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(active_semantic_classifiers(), 0);
         let mut pipeline = BookClassifierPipeline::new(Some(dir));
         let inputs = vec![
