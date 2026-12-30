@@ -39,7 +39,7 @@ pub use dual_page::{
     spread_mode_for_viewport, spread_pair_for_page, spread_selection_for_anchor,
     spine_shadow_strips, viewport_aspect_ratio, AdaptiveSpreadLayout, PageSpreadMode,
     SpineGutter, SpreadChrome, SpreadPageContent, SpreadPaneChrome, SpreadReflow,
-    SpreadSelection, SpreadSide, SpreadViewport, DUAL_PAGE_ASPECT_THRESHOLD,
+    SpreadSelection, SpreadSide, SpreadViewport, DUAL_PAGE_ASPECT_THRESHOLD, MAX_BLANK_LINES,
     SPREAD_CURL_SHADER_MODE, SPINE_GUTTER_HALF_WIDTH_FRACTION, SPINE_GUTTER_STRENGTH,
     SPREAD_GUTTER_STRIPS, SPINE_X_FRACTION,
 };

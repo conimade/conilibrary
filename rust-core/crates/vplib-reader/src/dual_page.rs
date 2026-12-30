@@ -32,6 +32,8 @@ pub const SPREAD_CURL_SHADER_MODE: u32 = 3;
 /// Number of horizontal strips used to rasterize the spine gutter gradient
 /// with the solid-quad overlay pipeline.
 pub const SPREAD_GUTTER_STRIPS: usize = 24;
+/// Upper bound for user-configurable top/bottom blank lines kept clear of text.
+pub const MAX_BLANK_LINES: u32 = 8;
 
 /// Page layout mode selected automatically from the viewport aspect ratio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -709,6 +711,10 @@ pub struct AdaptiveSpreadLayout {
     font_size: f32,
     mode: PageSpreadMode,
     config: LayoutConfig,
+    /// Extra blank lines reserved at the top/bottom of each content box
+    /// (on top of the viewport's safe-area insets).
+    top_blank_lines: u32,
+    bottom_blank_lines: u32,
 }
 
 impl AdaptiveSpreadLayout {
@@ -740,7 +746,57 @@ impl AdaptiveSpreadLayout {
             font_size,
             mode,
             config,
+            top_blank_lines: 0,
+            bottom_blank_lines: 0,
         }
+    }
+
+    /// Sets the user-configurable blank line count reserved at the top and
+    /// bottom of every page content box. Call before opening the paginator or
+    /// use [`Self::set_blank_lines`] to reflow an active session.
+    pub fn with_blank_lines(mut self, top: u32, bottom: u32) -> Self {
+        self.top_blank_lines = top.min(MAX_BLANK_LINES);
+        self.bottom_blank_lines = bottom.min(MAX_BLANK_LINES);
+        self.recompute_padding();
+        self
+    }
+
+    pub fn blank_lines(&self) -> (u32, u32) {
+        (self.top_blank_lines, self.bottom_blank_lines)
+    }
+
+    fn recompute_padding(&mut self) {
+        let [width, height] = self.viewport;
+        let mode = self.mode;
+        let (left, right) = horizontal_page_insets(width, mode);
+        let (top, bottom) = vertical_page_insets(height);
+        let line_px = self.font_size.max(1.0) * self.config.line_height_multiplier.max(1.0);
+        self.config.viewport_width = mode.page_width(width).max(1.0);
+        self.config.viewport_height = height.max(1.0);
+        self.config.padding_left = left;
+        self.config.padding_right = right;
+        self.config.padding_top = top + self.top_blank_lines as f32 * line_px;
+        self.config.padding_bottom = bottom + self.bottom_blank_lines as f32 * line_px;
+    }
+
+    /// Updates the top/bottom blank line counts and reflows while preserving
+    /// the reading anchor.
+    pub fn set_blank_lines(
+        &mut self,
+        paginator: &Paginator,
+        top: u32,
+        bottom: u32,
+    ) -> Option<SpreadReflow> {
+        let top = top.min(MAX_BLANK_LINES);
+        let bottom = bottom.min(MAX_BLANK_LINES);
+        if self.top_blank_lines == top && self.bottom_blank_lines == bottom {
+            return None;
+        }
+        self.top_blank_lines = top;
+        self.bottom_blank_lines = bottom;
+        let [width, height] = self.viewport;
+        let font_size = self.font_size;
+        self.apply(paginator, width, height, font_size)
     }
 
     pub fn viewport(&self) -> [f32; 2] {
@@ -875,10 +931,11 @@ impl AdaptiveSpreadLayout {
         config.viewport_height = height.max(1.0);
         let (left, right) = horizontal_page_insets(width, mode);
         let (top, bottom) = vertical_page_insets(height);
+        let line_px = font_size.max(1.0) * config.line_height_multiplier.max(1.0);
         config.padding_left = left;
         config.padding_right = right;
-        config.padding_top = top;
-        config.padding_bottom = bottom;
+        config.padding_top = top + self.top_blank_lines as f32 * line_px;
+        config.padding_bottom = bottom + self.bottom_blank_lines as f32 * line_px;
         config.dual_page = mode.is_dual();
         let mut config = config.with_font_size(font_size);
         config.code_block_wrap = code_block_wrap;

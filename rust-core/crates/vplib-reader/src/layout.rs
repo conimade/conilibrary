@@ -1292,8 +1292,12 @@ fn build_flow_lines(
                     Some([intrinsic_w, intrinsic_h]) => {
                         let max_width = content_width;
                         let max_height = (config.content_height() * 0.8).max(1.0);
+                        // Fit large images into the content box, but never
+                        // upscale small images beyond their intrinsic pixel
+                        // size (a tiny icon must not be blown up to page size).
                         let scale = (max_width / intrinsic_w as f32)
                             .min(max_height / intrinsic_h as f32)
+                            .min(1.0)
                             .max(0.0001);
                         (
                             (intrinsic_w as f32 * scale).min(max_width).max(1.0),
@@ -3770,6 +3774,28 @@ mod tests {
             .find(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
             .unwrap();
         assert!((image_line.width / image_line.height - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn small_images_keep_intrinsic_size_instead_of_upscaling() {
+        let measurer = TextMeasurer::shared();
+        let config =
+            LayoutConfig::new(360.0, 600.0, 16.0).with_image_size("images/icon.png", 48, 32);
+        let icon = SemanticBlock::Image {
+            src: "images/icon.png".to_string(),
+            width: None,
+            height: None,
+            char_offset: 0,
+            char_len: 0,
+        };
+        let pages = paginate_chapter(0, &[icon], &config, &measurer, None);
+        let image_line = pages[0]
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LayoutLineKind::Image { .. }))
+            .expect("image line");
+        assert!((image_line.width - 48.0).abs() < 0.01, "width={}", image_line.width);
+        assert!((image_line.height - 32.0).abs() < 0.01, "height={}", image_line.height);
     }
 
     #[test]
