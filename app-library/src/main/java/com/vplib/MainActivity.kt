@@ -16,7 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
+import com.vplib.ui.reader.ConiLibraryTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -70,7 +70,7 @@ class MainActivity : ComponentActivity() {
         }
         viewModel = ViewModelProvider(this, factory)[LibraryViewModel::class.java]
         setContent {
-            MaterialTheme {
+            ConiLibraryTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         LibraryViewModelHost(

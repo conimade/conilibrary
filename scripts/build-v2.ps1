@@ -12,7 +12,7 @@
       5 = 仅 Windows 阅读器 (ConiReader.exe)
 
     Windows staging layout (consumed by installer\ConiLibrary.nsi):
-      dist\staging\common\assets\*
+      dist\staging\common\assets\* (including assets\fonts\*)
       dist\staging\library\ConiLibrary.exe + models\*
       dist\staging\reader\ConiReader.exe
 #>
@@ -101,7 +101,14 @@ function Stage-CommonAssets {
         # NSIS File /r requires at least one file under assets.
         New-Item -ItemType File -Path (Join-Path $dest "README.txt") -Force | Out-Null
     }
-    Write-Host "[build-v2] Staged common assets -> $dest"
+    $fontsSource = Join-Path $RepoRoot "fonts"
+    if (-not (Test-Path -LiteralPath $fontsSource -PathType Container)) {
+        throw "Missing bundled fonts directory: $fontsSource"
+    }
+    $fontsDest = Join-Path $dest "fonts"
+    New-Item -ItemType Directory -Path $fontsDest -Force | Out-Null
+    Copy-Item -Path (Join-Path $fontsSource "*") -Destination $fontsDest -Recurse -Force
+    Write-Host "[build-v2] Staged common assets (including fonts) -> $dest"
 }
 
 function Build-NsisInstaller {

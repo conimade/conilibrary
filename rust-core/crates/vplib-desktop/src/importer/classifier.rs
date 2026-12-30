@@ -1,6 +1,6 @@
 //! 21-category automatic book classification (desktop parity with Android).
 //!
-//! Rules are embedded from the shared `app/src/main/assets/category_rules.json`
+//! Rules are embedded from the shared `core-common/src/main/assets/category_rules.json`
 //! asset at build time and validated with the same contract as Android's
 //! `CategoryClassifier`: exactly 5 zones (A~E), exactly 21 categories with ids
 //! 1..=21, zone colours matching their category colours, normalized keywords
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::Deserialize;
 
 pub const EMBEDDED_RULES_JSON: &str =
-    include_str!("../../../../../app/src/main/assets/category_rules.json");
+    include_str!("../../../../../core-common/src/main/assets/category_rules.json");
 pub const CATEGORY_COUNT: usize = 21;
 pub const ZONE_COUNT: usize = 5;
 pub const UNKNOWN_FALLBACK_CATEGORY_ID: i32 = 1;

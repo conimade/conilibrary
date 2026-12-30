@@ -27,6 +27,16 @@ pub const COMMON_DIR_ENV: &str = "VPLIB_COMMON_DIR";
 pub const PAGE_CURL_ASSET_PATH: &str = "shaders/page_curl.wgsl";
 /// Relative path of the bundled monospace font under the common assets root.
 pub const MONOSPACE_FONT_ASSET_PATH: &str = "fonts/JetBrainsMono-Regular.ttf";
+/// Relative paths of the bundled default CJK fonts under the common assets root.
+///
+/// The WenJin Mincho files cover Unicode planes 0, 2 and 3 respectively. They
+/// are loaded in this order so the plane-0 face is the primary default family
+/// while the remaining planes fill in rare CJK extension glyphs.
+pub const BUNDLED_CJK_FONT_ASSET_PATHS: &[&str] = &[
+    "fonts/WenJinMinchoP0-Regular.ttf",
+    "fonts/WenJinMinchoP2-Regular.ttf",
+    "fonts/WenJinMinchoP3-Regular.ttf",
+];
 
 /// Resolves public assets relative to a set of candidate asset roots.
 pub trait AssetLocator: Send + Sync {
@@ -179,6 +189,18 @@ pub fn load_monospace_font(locator: &dyn AssetLocator) -> Vec<u8> {
     BUNDLED_MONOSPACE_FONT.to_vec()
 }
 
+/// Loads every present bundled WenJin CJK font in default fallback order.
+///
+/// Missing or unreadable files are skipped so the host can still fall back to
+/// system fonts; the returned byte vectors are never empty.
+pub fn load_bundled_cjk_fonts(locator: &dyn AssetLocator) -> Vec<Vec<u8>> {
+    BUNDLED_CJK_FONT_ASSET_PATHS
+        .iter()
+        .filter_map(|path| locator.read_asset(path))
+        .filter(|bytes| !bytes.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +293,23 @@ mod tests {
         assert_eq!(load_page_curl_wgsl(&locator), PAGE_CURL_WGSL);
         assert_eq!(load_monospace_font(&locator), BUNDLED_MONOSPACE_FONT);
         assert!(load_page_curl_wgsl(&locator).contains("@"));
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn loads_bundled_cjk_fonts_in_default_plane_order() {
+        let base = temp_dir("cjk_fonts");
+        let assets = base.join("assets");
+        fs::create_dir_all(assets.join("fonts")).unwrap();
+        for (index, relative) in BUNDLED_CJK_FONT_ASSET_PATHS.iter().enumerate() {
+            fs::write(assets.join(relative), vec![index as u8; 8]).unwrap();
+        }
+        let locator = DefaultAssetLocator::with_roots(vec![assets]);
+        let loaded = load_bundled_cjk_fonts(&locator);
+        assert_eq!(loaded.len(), BUNDLED_CJK_FONT_ASSET_PATHS.len());
+        assert_eq!(loaded[0], vec![0u8; 8]);
+        assert_eq!(loaded[1], vec![1u8; 8]);
+        assert_eq!(loaded[2], vec![2u8; 8]);
         fs::remove_dir_all(base).ok();
     }
 

@@ -47,6 +47,7 @@ import com.vplib.ui.library3d.LibraryUiEvent
 import com.vplib.ui.library3d.LibraryViewModel
 import com.vplib.ui.library3d.LibraryViewModelState
 import com.vplib.ui.library3d.normalizeReadingProgress
+import com.vplib.ui.reader.ConiLibraryTheme
 import com.vplib.ui.reader.ReaderContentScreen
 import java.io.File
 import java.io.IOException
@@ -76,7 +77,7 @@ class ReaderActivity : ComponentActivity() {
         // runtime load, Room creation, shared-book copy) runs off the main
         // thread so the first frame is never blocked and there is no white flash.
         setContent {
-            MaterialTheme {
+            ConiLibraryTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = Color(0xFFF3E7D3),

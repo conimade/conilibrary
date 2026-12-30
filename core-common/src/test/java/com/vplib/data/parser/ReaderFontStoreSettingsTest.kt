@@ -14,6 +14,28 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class ReaderFontStoreSettingsTest {
     @Test
+    fun bundledWenJinFontsAreDefaultAndPackagedInAssets() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        try {
+            val store = ReaderFontStore(context)
+            assertEquals(ReaderFontStore.BUNDLED_FONT_ID, store.loadFontId())
+            val bundled = store.listFonts().first()
+            assertEquals(ReaderFontStore.BUNDLED_FONT_ID, bundled.id)
+            assertEquals(ReaderFontStore.BUNDLED_FONT_LABEL, bundled.label)
+            assertEquals(ReaderFontStore.BUNDLED_FONT_ASSETS, bundled.assetPaths)
+            for (assetPath in ReaderFontStore.BUNDLED_FONT_ASSETS) {
+                context.assets.open(assetPath).use { input ->
+                    assertTrue("asset $assetPath should contain font bytes", input.read() >= 0)
+                }
+            }
+        } finally {
+            prefs.edit().clear().commit()
+        }
+    }
+
+    @Test
     fun codeTogglesDefaultAndPersistWithoutChangingExistingKeys() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)

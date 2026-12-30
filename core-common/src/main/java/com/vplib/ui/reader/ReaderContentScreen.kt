@@ -82,7 +82,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -278,8 +277,9 @@ fun ReaderContentScreen(
         }
     }
 
-    val fontFamily = remember(selectedFontId, fonts) {
-        resolveReaderFontFamily(selectedFontId, fonts)
+    val assetManager = context.assets
+    val fontFamily = remember(selectedFontId, fonts, assetManager) {
+        resolveReaderFontFamily(selectedFontId, fonts, assetManager)
     }
     val chapterEntries = remember(pages, bookTitle) {
         pages.mapIndexedNotNull { index, readerPage ->
@@ -998,8 +998,8 @@ fun ReaderContentScreen(
                     fonts.forEach { option ->
                         key(option.id) {
                         val selected = option.id == selectedFontId
-                        val previewFamily = remember(option.id) {
-                            resolveReaderFontFamily(option.id, fonts)
+                        val previewFamily = remember(option.id, fonts, assetManager) {
+                            resolveReaderFontFamily(option.id, fonts, assetManager)
                         }
                         Row(
                             modifier = Modifier
@@ -1734,17 +1734,3 @@ private fun readerColor(hex: String, fallback: Color): Color {
     return Color(0xFF000000L or value)
 }
 
-/** Maps the persisted font id to a Compose font family. */
-private fun resolveReaderFontFamily(fontId: String, fonts: List<ReaderFontOption>): FontFamily {
-    val option = fonts.firstOrNull { it.id == fontId }
-    val file = option?.file
-    if (file != null && file.exists()) {
-        return runCatching { FontFamily(Font(file)) }.getOrElse { FontFamily.Default }
-    }
-    return when (fontId) {
-        "system:serif" -> FontFamily.Serif
-        "system:sans" -> FontFamily.SansSerif
-        "system:cursive" -> FontFamily.Cursive
-        else -> FontFamily.Default
-    }
-}

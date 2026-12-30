@@ -7,11 +7,13 @@ import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 
-/** One selectable reader font: built-in system family or an imported font file. */
+/** One selectable reader font: bundled app font, system family or imported file. */
 data class ReaderFontOption(
     val id: String,
     val label: String,
     val file: File? = null,
+    /** APK asset paths for bundled fonts; empty for system/imported fonts. */
+    val assetPaths: List<String> = emptyList(),
 )
 
 /**
@@ -169,10 +171,25 @@ class ReaderFontStore(context: Context) {
         const val MAX_FONT_SIZE_SP = 28
         const val FONT_SIZE_STEP = 1
         const val IMPORT_PREFIX = "file:"
+        const val BUNDLED_FONT_ID = "bundled:wenjin"
+        const val BUNDLED_FONT_LABEL = "文津宋体"
+        const val BUNDLED_FONT_P0_ASSET = "WenJinMinchoP0-Regular.ttf"
+        const val BUNDLED_FONT_P2_ASSET = "WenJinMinchoP2-Regular.ttf"
+        const val BUNDLED_FONT_P3_ASSET = "WenJinMinchoP3-Regular.ttf"
+        val BUNDLED_FONT_ASSETS: List<String> = listOf(
+            BUNDLED_FONT_P0_ASSET,
+            BUNDLED_FONT_P2_ASSET,
+            BUNDLED_FONT_P3_ASSET,
+        )
         private const val MAX_FONT_BYTES = 32L * 1024L * 1024L
         private val SUPPORTED_EXTENSIONS = setOf("ttf", "otf", "ttc")
 
         val BUILTIN_FONTS: List<ReaderFontOption> = listOf(
+            ReaderFontOption(
+                id = BUNDLED_FONT_ID,
+                label = BUNDLED_FONT_LABEL,
+                assetPaths = BUNDLED_FONT_ASSETS,
+            ),
             ReaderFontOption("system:default", "系统默认"),
             ReaderFontOption("system:serif", "宋体"),
             ReaderFontOption("system:sans", "黑体"),

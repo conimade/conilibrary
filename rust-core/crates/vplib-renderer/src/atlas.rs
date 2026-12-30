@@ -30,6 +30,10 @@ pub const DEFAULT_ATLAS_CACHE_SHELVES: usize = 3;
 /// Default background rasterizer worker pool size.
 pub const DEFAULT_RASTER_WORKERS: usize = 2;
 
+/// Bundled default CJK font file name shipped under `common/assets/fonts/`
+/// and Android APK `assets/`.
+pub const BUNDLED_CHINESE_FONT_FILE: &str = "WenJinMinchoP0-Regular.ttf";
+
 /// Font paths searched in order for a system Chinese font.
 pub const SYSTEM_CHINESE_FONT_PATHS: &[&str] = &[
     "/system/fonts/NotoSansCJK-Regular.ttc",
@@ -253,6 +257,40 @@ pub trait SpineRasterizer: Send + Sync {
         -> RasterizedLabel;
 }
 
+/// Candidate locations of the bundled WenJin Mincho plane-0 font, following
+/// the same common-assets priority order used by the desktop apps.
+fn bundled_chinese_font_candidates() -> Vec<PathBuf> {
+    let relative = Path::new("fonts").join(BUNDLED_CHINESE_FONT_FILE);
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if path.is_file() && !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Some(common_dir) = std::env::var_os("VPLIB_COMMON_DIR") {
+        let common_dir = PathBuf::from(common_dir);
+        if !common_dir.as_os_str().is_empty() {
+            push_unique(common_dir.join("assets").join(&relative));
+            push_unique(common_dir.join(&relative));
+        }
+    }
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+    {
+        if let Some(install_root) = exe_dir.parent() {
+            push_unique(install_root.join("common").join("assets").join(&relative));
+        }
+        push_unique(exe_dir.join("..").join("common").join("assets").join(&relative));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique(cwd.join("assets").join(&relative));
+        // Repository/development layout: `<repo>/fonts/WenJinMinchoP0-Regular.ttf`.
+        push_unique(cwd.join(&relative));
+    }
+    candidates
+}
+
 /// Loaded system Chinese font wrapper around fontdue::Font.
 pub struct SpineFont {
     font: Font,
@@ -276,6 +314,7 @@ impl SpineFont {
                 candidates.push(PathBuf::from(override_path));
             }
         }
+        candidates.extend(bundled_chinese_font_candidates());
         candidates.extend(SYSTEM_CHINESE_FONT_PATHS.iter().map(PathBuf::from));
         let mut searched = Vec::with_capacity(candidates.len());
         for path in candidates {

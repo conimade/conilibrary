@@ -33,9 +33,11 @@ android {
 
     sourceSets {
         getByName("main") {
-            // Shared classifier model assets and category rules packaged into
-            // both ConiLibrary and ConiReader APKs.
+            // Shared classifier model assets, category rules and bundled
+            // WenJin Mincho fonts packaged into both ConiLibrary and ConiReader
+            // APKs as default UI/reader fonts.
             assets.srcDir(rootProject.file("assets"))
+            assets.srcDir(rootProject.file("fonts"))
         }
     }
 }
