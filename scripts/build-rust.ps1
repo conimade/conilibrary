@@ -57,6 +57,23 @@ $AbiToRustTarget = @{
     "arm64-v8a" = "aarch64-linux-android"
 }
 
+function Copy-SharedCppRuntime {
+    param([string]$NdkPath, [string]$Abi, [string]$DestDir)
+    $triple = $AbiToRustTarget[$Abi]
+    if (-not $triple) { return }
+    $prebuiltRoot = Join-Path $NdkPath "toolchains\llvm\prebuilt"
+    if (-not (Test-Path -LiteralPath $prebuiltRoot -PathType Container)) {
+        throw "NDK llvm prebuilt directory not found: $prebuiltRoot"
+    }
+    $prebuilt = Get-ChildItem -LiteralPath $prebuiltRoot -Directory | Select-Object -First 1
+    if (-not $prebuilt) { throw "NDK llvm prebuilt platform not found under $prebuiltRoot" }
+    $source = Join-Path $prebuilt.FullName ("sysroot\usr\lib\{0}\libc++_shared.so" -f $triple)
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw "NDK shared C++ runtime not found: $source"
+    }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $DestDir "libc++_shared.so") -Force
+}
+
 function Resolve-AndroidNdk {
     $candidates = @()
     if ($env:ANDROID_NDK_HOME) { $candidates += $env:ANDROID_NDK_HOME }
@@ -156,6 +173,7 @@ foreach ($name in $Selected) {
             continue
         }
         Move-Item -LiteralPath $src -Destination $dst -Force
+        Copy-SharedCppRuntime -NdkPath $NdkPath -Abi $a -DestDir $abiDir
         $size = (Get-Item -LiteralPath $dst).Length
         $sizeMb = "{0:N2}" -f ($size / 1MB)
         if ($size -gt $limitBytes) {

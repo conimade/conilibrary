@@ -160,6 +160,20 @@ for name in "${components[@]}"; do
       continue
     fi
     mv -f "$src" "$dst"
+    case "$abi" in
+      arm64-v8a) triple="aarch64-linux-android" ;;
+      *) triple="" ;;
+    esac
+    if [[ -n "$triple" ]]; then
+      prebuilt_dir="$(find "$NDK_PATH/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+      cpp_shared="$prebuilt_dir/sysroot/usr/lib/$triple/libc++_shared.so"
+      if [[ ! -f "$cpp_shared" ]]; then
+        echo "error: NDK shared C++ runtime not found: $cpp_shared" >&2
+        failed=1
+        continue
+      fi
+      cp -f "$cpp_shared" "$abi_dir/libc++_shared.so"
+    fi
     size="$(file_size "$dst")"
     size_mb="$(awk -v s="$size" 'BEGIN { printf "%.2f", s / 1048576 }')"
     if (( size > SIZE_WARN_BYTES )); then
