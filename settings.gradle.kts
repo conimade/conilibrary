@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "ConiLibrary"
-include(":app")
+rootProject.name = "ConiLibraryV2"
+include(":core-common", ":app-library", ":app-reader")

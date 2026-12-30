@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ConiReader" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/reader_parchment</item>
+        <item name="android:colorBackground">@color/reader_parchment</item>
+        <item name="android:statusBarColor">@color/reader_parchment</item>
+        <item name="android:navigationBarColor">@color/reader_parchment</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowSplashScreenBackground">@color/reader_parchment</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+</resources>

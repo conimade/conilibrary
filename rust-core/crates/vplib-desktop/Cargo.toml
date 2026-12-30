@@ -1,6 +1,6 @@
 [package]
-name = "vplib-desktop"
-version.workspace = true
+name = "vplib-desktop-lib"
+version = "2.0.0"
 edition.workspace = true
 license.workspace = true
 
@@ -22,6 +22,7 @@ windows.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+vplib-common.workspace = true
 vplib-renderer.workspace = true
 vplib-scene.workspace = true
 vplib-sync.workspace = true

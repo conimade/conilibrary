@@ -2,6 +2,7 @@
 
 //! Self-developed EPUB/TXT reader, CJK typesetting and page-curl renderer.
 
+pub mod assets;
 pub mod classifier;
 pub mod cjk_rules;
 pub mod dual_page;
@@ -16,6 +17,11 @@ pub mod selection;
 pub mod style;
 pub mod txt_loader;
 
+pub use assets::{
+    default_asset_locator, load_monospace_font, load_page_curl_wgsl, load_shader_asset,
+    locate_asset, resolve_roots, AssetLocator, DefaultAssetLocator, COMMON_DIR_ENV,
+    MONOSPACE_FONT_ASSET_PATH, PAGE_CURL_ASSET_PATH,
+};
 pub use classifier::{
     active_semantic_classifiers, app_category_zone_and_color, model_category_to_app_category,
     BookClassificationInput, BookClassifierPipeline, ClassificationResult, ClassificationSource,

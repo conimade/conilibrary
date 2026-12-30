@@ -13,7 +13,12 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["cli"]
 
 [features]
+default = ["library", "reader"]
 cli = ["uniffi/cli"]
+# ConiLibrary: 3D scene, renderer, sync engine and JNI surface bindings.
+library = ["dep:vplib-renderer", "dep:vplib-scene", "dep:vplib-sync", "reader"]
+# ConiReader: reading engine and classifier only (no scene/sync/quinn).
+reader = ["dep:vplib-reader"]
 
 [dependencies]
 uniffi.workspace = true
@@ -21,10 +26,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
-vplib-renderer.workspace = true
-vplib-scene.workspace = true
-vplib-reader.workspace = true
-vplib-sync.workspace = true
+vplib-renderer = { workspace = true, optional = true }
+vplib-scene = { workspace = true, optional = true }
+vplib-reader = { workspace = true, optional = true }
+vplib-sync = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true

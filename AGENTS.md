@@ -47,8 +47,8 @@
 如果你是接手本项目的 AI Coding Agent（OpenCode / Claude Code / Cursor Agent 等），在编写或修改任何代码前，**必须按顺序读取以下核心文件**：
 
 1. **产品需求与全端技术方案（唯一真实来源 / Source of Truth）**：
-   - **核心总纲**：前往 **`D:\workspace\private\conilibrary\docs`**（相对路径 `./docs/`）完整阅读 **`PRD_V1.1.md`**（《虚拟3D个人图书馆 App 产品需求文档与技术开发方案 V1.1》）。
-   - **Windows 桌面端专项规范**：执行阶段九（T35–T44）前，必须先完整阅读 **`D:\workspace\private\conilibrary\docs\WINDOWS_DESKTOP_SPEC.md`**（相对路径 `./docs/WINDOWS_DESKTOP_SPEC.md`），掌握 `1360 × 910`（3:2 双页比例）默认窗口、`F11` 沉浸全屏、双页对开阅读排版及 `rusqlite` 跨端同构表结构规范。
+   - **V2.0 双 App 架构（当前）**：完整阅读 **`docs/V2.0/PRD.md`**（ConiLibrary 3D 图书馆 + ConiReader 纯阅读器产品需求）与 **`docs/V2.0/TECH_SPEC.md`**（多模块工程、共享 SQLite/命名管道、`conireader://`、NSIS 三组件、Android 双 APK 联动规范）。
+   - **V1.1 历史总纲**：`docs/PRD_V1.1.md` 与 `docs/WINDOWS_DESKTOP_SPEC.md` 保留作历史参考（旧的单 App 架构与 44 项 T01–T44 任务已由 V2.0 重构替代）。
 2. **数据安全与架构宪章**：
    - 阅读根目录下的 **[`AGENTS.md`](./AGENTS.md)**，严格遵守《用户数据绝对安全规范》与《技术栈铁律》（严禁引入 WebView/Electron/外部游戏引擎，严格执行原子写入、Tombstone 软删除与变更前强制确认机制）。
 3. **原子化开发任务清单**：

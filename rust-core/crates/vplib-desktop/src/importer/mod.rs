@@ -335,7 +335,7 @@ impl Default for ImportConfig {
             books_dir,
             device_id: DEFAULT_DEVICE_ID.to_owned(),
             model_dir,
-            reader_cache_dir: crate::ui::reader_hud::default_reader_cache_dir(),
+            reader_cache_dir: crate::ui::paths::default_reader_cache_dir(),
         }
     }
 }
@@ -554,6 +554,20 @@ pub fn book_id_from_hash(content_hash: &str, salt: u64) -> i64 {
 }
 
 /// Path of the managed desktop copy for a content hash (`books/<hash>.<ext>`).
+/// Resolves the managed copy of a book by content hash across supported formats.
+pub fn find_managed_book_path(books_dir: &Path, content_hash: &str) -> Option<PathBuf> {
+    if content_hash.trim().is_empty() {
+        return None;
+    }
+    for format in [EbookFormat::Txt, EbookFormat::Epub, EbookFormat::Pdf] {
+        let path = managed_book_path(books_dir, content_hash, format);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 pub fn managed_book_path(books_dir: &Path, content_hash: &str, format: EbookFormat) -> PathBuf {
     let safe_hash: String = content_hash
         .chars()

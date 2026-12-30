@@ -5,21 +5,21 @@
 #   1. Rust workspace tests.
 #   2. library_bench: 5,000 synthetic books L1 cold start <= 2.5 s and a
 #      >10 MiB Chinese novel reader first page <= 150 ms.
-#   3. Release arm64-v8a librust_core.so build, size <= 10 MB.
+#   3. Release arm64-v8a libvplib_library.so build, size <= 10 MB.
 #   4. Android unit tests, including the Room migration / lossless data tests.
 #   5. Signed installable Release APK build and signature verification.
 #
 # Signing: uses keystore.properties (gitignored) or VPLIB_RELEASE_* env vars
 # when provided. Otherwise a local self-signed release keystore is generated
-# under app/build/release-signing/ (gitignored build output).
+# under app-library/build/release-signing/ (gitignored build output).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 RUST_DIR="$REPO_ROOT/rust-core"
-ANDROID_APP="$REPO_ROOT/app"
-JNI_SO="$ANDROID_APP/src/main/jniLibs/arm64-v8a/librust_core.so"
-RELEASE_APK="$ANDROID_APP/build/outputs/apk/release/app-release.apk"
+ANDROID_APP="$REPO_ROOT/app-library"
+JNI_SO="$ANDROID_APP/src/main/jniLibs/arm64-v8a/libvplib_library.so"
+RELEASE_APK="$ANDROID_APP/build/outputs/apk/release/app-library-release.apk"
 MAX_SO_BYTES=$((10 * 1024 * 1024))
 
 step() { printf '\n[release-check] == %s ==\n' "$*"; }
@@ -149,13 +149,13 @@ pass "L1 cold start <= 2.5 s with 5,000 books and reader first page <= 150 ms fo
 # ---------------------------------------------------------------------------
 step "3/5 Release Rust core .so (<= 10 MB)"
 (cd "$REPO_ROOT" && bash "$SCRIPT_DIR/build-rust.sh") || fail "release Rust core build failed"
-[[ -f "$JNI_SO" ]] || fail "missing release shared library: app/src/main/jniLibs/arm64-v8a/librust_core.so"
+[[ -f "$JNI_SO" ]] || fail "missing release shared library: app-library/src/main/jniLibs/arm64-v8a/libvplib_library.so"
 so_size="$(wc -c <"$JNI_SO" | tr -d '[:space:]')"
 so_size_mb="$(awk -v bytes="$so_size" 'BEGIN { printf "%.2f", bytes / 1048576 }')"
 if (( so_size > MAX_SO_BYTES )); then
-  fail "release librust_core.so is ${so_size_mb} MB (${so_size} bytes), exceeds 10.00 MB"
+  fail "release libvplib_library.so is ${so_size_mb} MB (${so_size} bytes), exceeds 10.00 MB"
 fi
-pass "release librust_core.so is ${so_size_mb} MB (${so_size} bytes) <= 10.00 MB"
+pass "release libvplib_library.so is ${so_size_mb} MB (${so_size} bytes) <= 10.00 MB"
 
 # ---------------------------------------------------------------------------
 # 4. Room migration and Android unit tests
@@ -223,13 +223,13 @@ else
     )
   else
     [[ -f "$SIGN_PROPS" ]] ||
-      fail "found app/build/release-signing/vplib-release.jks without keystore.properties; configure keystore.properties or VPLIB_RELEASE_* env vars"
+      fail "found app-library/build/release-signing/vplib-release.jks without keystore.properties; configure keystore.properties or VPLIB_RELEASE_* env vars"
   fi
   sign_store_file="$(resolve_store_path "$(prop_value "$SIGN_PROPS" "storeFile")" "$SIGN_DIR")"
   sign_store_password="$(prop_value "$SIGN_PROPS" "storePassword")"
   sign_key_alias="$(prop_value "$SIGN_PROPS" "keyAlias")"
   sign_key_password="$(prop_value "$SIGN_PROPS" "keyPassword")"
-  signing_origin="local generated release keystore (app/build/release-signing)"
+  signing_origin="local generated release keystore (app-library/build/release-signing)"
 fi
 
 [[ -n "$sign_store_file" && -n "$sign_store_password" && -n "$sign_key_alias" && -n "$sign_key_password" ]] ||
@@ -242,7 +242,7 @@ export VPLIB_RELEASE_KEY_PASSWORD="$sign_key_password"
 
 run_gradle assembleRelease --console=plain || fail "./gradlew assembleRelease"
 [[ -f "$RELEASE_APK" ]] ||
-  fail "signed release APK not found at app/build/outputs/apk/release/app-release.apk"
+  fail "signed release APK not found at app-library/build/outputs/apk/release/app-library-release.apk"
 
 APKSIGNER="$(find_apksigner || true)"
 if [[ -n "$APKSIGNER" ]]; then
@@ -257,12 +257,12 @@ else
 fi
 
 if command -v unzip >/dev/null 2>&1; then
-  unzip -l "$RELEASE_APK" | grep -Fq 'lib/arm64-v8a/librust_core.so' ||
-    fail "release APK does not contain lib/arm64-v8a/librust_core.so"
+  unzip -l "$RELEASE_APK" | grep -Fq 'lib/arm64-v8a/libvplib_library.so' ||
+    fail "release APK does not contain lib/arm64-v8a/libvplib_library.so"
 fi
 
 apk_size="$(wc -c <"$RELEASE_APK" | tr -d '[:space:]')"
 apk_size_mb="$(awk -v bytes="$apk_size" 'BEGIN { printf "%.2f", bytes / 1048576 }')"
-pass "signed installable Release APK (${apk_size_mb} MB, signature verified, signing: ${signing_origin}) -> app/build/outputs/apk/release/app-release.apk"
+pass "signed installable Release APK (${apk_size_mb} MB, signature verified, signing: ${signing_origin}) -> app-library/build/outputs/apk/release/app-library-release.apk"
 
 printf '\n[release-check] [PASS] All release checks passed.\n'

@@ -38,11 +38,11 @@ impl Default for StorageLocations {
             database: database.display().to_string(),
             books_dir: root.join("books").display().to_string(),
             covers_dir: root.join("covers").display().to_string(),
-            reader_cache_dir: crate::ui::reader_hud::default_reader_cache_dir()
+            reader_cache_dir: crate::ui::paths::default_reader_cache_dir()
                 .display()
                 .to_string(),
             certs_dir: root.join("certs").display().to_string(),
-            reader_settings: crate::ui::reader_hud::ReaderSettingsStore::default_path()
+            reader_settings: crate::ui::paths::default_reader_settings_path()
                 .display()
                 .to_string(),
             window_state: appdata_root

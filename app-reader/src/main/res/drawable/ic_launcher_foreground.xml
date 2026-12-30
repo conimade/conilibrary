@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Open book (ConiReader). -->
+    <path
+        android:fillColor="#F3E7D3"
+        android:pathData="M24,37 L52,43 L52,78 L24,72 Z" />
+    <path
+        android:fillColor="#E8C98F"
+        android:pathData="M84,37 L56,43 L56,78 L84,72 Z" />
+    <!-- Page text lines. -->
+    <path
+        android:fillColor="#B98A4E"
+        android:pathData="M29,48 L47,52 L47,55 L29,51 Z" />
+    <path
+        android:fillColor="#B98A4E"
+        android:pathData="M29,56 L47,60 L47,63 L29,59 Z" />
+    <path
+        android:fillColor="#B98A4E"
+        android:pathData="M61,52 L79,48 L79,51 L61,55 Z" />
+    <path
+        android:fillColor="#B98A4E"
+        android:pathData="M61,60 L79,56 L79,59 L61,63 Z" />
+    <!-- Spine. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.85"
+        android:pathData="M53,43 L55,43 L55,78 L53,78 Z" />
+</vector>

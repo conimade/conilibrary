@@ -576,7 +576,17 @@ impl SceneTransition {
         Ok(())
     }
 
-    /// Starts rotating/opening the pulled book from `BookPulledOut` into L3.
+    /// Builds the V2.0 external open-book event without entering L3.
+    pub fn request_open_book(
+        book_id: u64,
+        file_path: impl Into<String>,
+        progress: f32,
+    ) -> vplib_common::SceneAction {
+        vplib_common::SceneAction::request_open_book(book_id, file_path, progress)
+    }
+
+    /// Legacy V1.x internal L3 transition kept only for old host compatibility.
+    /// V2.0 hosts must use [`Self::request_open_book`] instead.
     pub fn open_book(&mut self) -> Result<(), TransitionError> {
         let ready = self.state == SceneState::BookPulledOut
             && self.direction == TransitionDirection::Forward

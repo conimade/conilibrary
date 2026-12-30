@@ -11,13 +11,12 @@ use egui::{Align2, Color32, Context, FontData, FontDefinitions, FontFamily, Fram
 use winit::event::WindowEvent;
 use winit::window::Window;
 
-use crate::db::Database;
 use crate::gpu_host::GpuHost;
 use crate::scene_pass::ScenePass;
 use crate::ui::l2_shelf::L2SpineTextCache;
 use crate::ui::settings_dialog::StorageLocations;
 use crate::ui::{
-    BookDetailState, CategoryPanelState, ReaderHud, ServiceDeskState, SyncDialogAction,
+    BookDetailState, CategoryPanelState, ServiceDeskState, SyncDialogAction,
     SyncDialogState, WorkspaceAction, WorkspaceController,
 };
 use vplib_renderer::RenderMode;
@@ -60,6 +59,16 @@ pub struct OverlayState {
     pub book_detail: BookDetailState,
     /// Nearby-device / multi-device sync panel and conflict modal state.
     pub sync: SyncDialogState,
+    /// Fallback prompt shown when `ConiReader.exe` is not installed.
+    pub reader_missing: Option<ReaderMissingDialog>,
+}
+
+/// Data for the "reader component not installed" fallback dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderMissingDialog {
+    pub uri: String,
+    pub file_path: String,
+    pub detail: String,
 }
 
 impl OverlayState {
@@ -138,6 +147,7 @@ impl Default for OverlayState {
             category_panel: CategoryPanelState::default(),
             book_detail: BookDetailState::default(),
             sync: SyncDialogState::default(),
+            reader_missing: None,
         }
     }
 }
@@ -251,9 +261,6 @@ impl UiOverlay {
         window: &Window,
         controller: &WorkspaceController,
         state: &mut OverlayState,
-        reader: &mut ReaderHud,
-        database: &mut Database,
-        device_id: &str,
     ) -> Result<OverlayOutcome, OverlayRenderError> {
         let raw_input = self.winit_state.take_egui_input(window);
         let mut actions = Vec::new();
@@ -265,9 +272,6 @@ impl UiOverlay {
                 ui_ctx,
                 state,
                 controller,
-                reader,
-                database,
-                device_id,
                 &mut actions,
                 &mut workspace_actions,
                 l2_spine_cache,
@@ -284,14 +288,10 @@ impl UiOverlay {
         };
 
         let scene_state = controller.scene.state();
-        let mode = if scene_state == SceneState::ReadingL3 {
-            RenderMode::ReaderL3
-        } else {
-            RenderMode::Library3D
-        };
+        let mode = RenderMode::Library3D;
         // The L1 3D overview is only shown in L1 and during the fly-to-shelf
-        // camera flight; L2 and the pulled-book/reader states use the frontal
-        // 2D bookshelf screen drawn by egui.
+        // camera flight; L2 and the pulled-book detail use the frontal 2D
+        // bookshelf screen drawn by egui.
         let draw_l1 = matches!(
             scene_state,
             SceneState::OverviewL1 | SceneState::FlyingToShelf
@@ -412,23 +412,14 @@ impl UiOverlay {
 
 /// Draws the control bar and all workspace overlays (service desk, category
 /// legend, pinned shelf and pulled-book detail card).
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn draw_overlay_static(
     ctx: &Context,
     state: &mut OverlayState,
     controller: &WorkspaceController,
-    reader: &mut ReaderHud,
-    database: &mut Database,
-    device_id: &str,
     actions: &mut Vec<OverlayAction>,
     workspace_actions: &mut Vec<WorkspaceAction>,
     l2_spine_cache: &mut L2SpineTextCache,
 ) {
-    if controller.scene.state() == SceneState::ReadingL3 {
-        reader.draw(ctx, database, device_id);
-        return;
-    }
     if matches!(
         controller.scene.state(),
         SceneState::ShelfViewL2 | SceneState::BookPulledOut | SceneState::OpeningBook
@@ -540,6 +531,53 @@ fn draw_overlay_static(
         actions.push(OverlayAction::SetMaterialPreset(preset));
     }
 
+    if let Some(dialog) = state.reader_missing.clone() {
+        egui::Window::new("未安装 ConiReader 阅读器")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(format!("无法打开《{}》。", dialog.file_path));
+                ui.label(&dialog.detail);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("运行安装程序补装阅读器").clicked() {
+                        match crate::reader_launch::find_installer() {
+                            Some(installer) => {
+                                if let Err(error) = crate::reader_launch::launch_shell_program(
+                                    &installer.to_string_lossy(),
+                                    None,
+                                ) {
+                                    state.status_message =
+                                        Some(format!("无法启动安装程序：{error}"));
+                                }
+                            }
+                            None => {
+                                state.status_message = Some(
+                                    "未找到 ConiLibrary-V2.0-Setup.exe，请重新运行安装程序勾选“纯阅读软件”组件。"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        state.reader_missing = None;
+                    }
+                    if ui.button("使用系统默认程序打开").clicked() {
+                        if let Err(error) =
+                            crate::reader_launch::open_with_system_default(&dialog.file_path)
+                        {
+                            state.status_message = Some(format!("无法用系统默认程序打开：{error}"));
+                        }
+                        state.reader_missing = None;
+                    }
+                    if ui.button("取消").clicked() {
+                        state.reader_missing = None;
+                    }
+                });
+            });
+    }
+
     if let Some(message) = &state.status_message {
         egui::Area::new(Id::new("conilibrary_status_toast"))
             .anchor(Align2::CENTER_BOTTOM, [0.0, -22.0])
@@ -568,6 +606,7 @@ mod tests {
         assert!(!state.settings_open);
         assert!(!state.fullscreen);
         assert!(state.status_message.is_none());
+        assert!(state.reader_missing.is_none());
         state.open_settings();
         assert!(state.settings_open);
         assert!(state.close_top_popup());

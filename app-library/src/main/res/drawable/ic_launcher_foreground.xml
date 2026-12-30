@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Three upright books on a shelf (ConiLibrary). -->
+    <path
+        android:fillColor="#F3E7D3"
+        android:pathData="M29,35 L40,35 L40,74 L29,74 Z" />
+    <path
+        android:fillColor="#E8C98F"
+        android:pathData="M43,29 L54,29 L54,74 L43,74 Z" />
+    <path
+        android:fillColor="#F3E7D3"
+        android:pathData="M57,38 L68,38 L68,74 L57,74 Z" />
+    <!-- Book spine accents. -->
+    <path
+        android:fillColor="#B98A4E"
+        android:pathData="M31.5,41 L37.5,41 L37.5,44 L31.5,44 Z" />
+    <path
+        android:fillColor="#B98A4E"
+        android:pathData="M45.5,35 L51.5,35 L51.5,38 L45.5,38 Z" />
+    <path
+        android:fillColor="#B98A4E"
+        android:pathData="M59.5,44 L65.5,44 L65.5,47 L59.5,47 Z" />
+    <!-- Shelf. -->
+    <path
+        android:fillColor="#D9A55B"
+        android:pathData="M24,77 L84,77 L84,81 L24,81 Z" />
+</vector>

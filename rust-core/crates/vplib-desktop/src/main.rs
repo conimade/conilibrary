@@ -14,8 +14,10 @@ mod db;
 mod gpu_host;
 mod importer;
 mod input_mapper;
+mod ipc;
 #[allow(dead_code)]
 mod platform;
+mod reader_launch;
 mod scene_pass;
 mod sync;
 mod ui;
@@ -31,7 +33,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 use vplib_scene::SceneState;
 
@@ -42,14 +44,14 @@ use importer::{
     ImportService,
 };
 use input_mapper::{
-    map_winit_key, InputEffect, InputMapper, MappedKey, L2_SCROLL_LINE_THRESHOLD,
+    map_winit_key, InputEffect, InputMapper, L2_SCROLL_LINE_THRESHOLD,
     L2_SCROLL_PIXEL_THRESHOLD, MAX_SCROLL_STEP, PIXEL_WHEEL_ZOOM_SENSITIVITY, WHEEL_ZOOM_PER_LINE,
 };
 use sync::{
     apply_reading_position, SyncCommand, SyncConfig, SyncEvent, SyncReport, SyncService, SyncWake,
 };
 use ui::{
-    ConflictSide, LibraryCatalog, ReaderHud, SyncDialogAction, WorkspaceAction, WorkspaceController,
+    ConflictSide, LibraryCatalog, SyncDialogAction, WorkspaceAction, WorkspaceController,
 };
 use ui_overlay::{OverlayAction, OverlayState, UiOverlay};
 use window_state::{
@@ -68,12 +70,8 @@ struct DesktopApp {
     controller: WorkspaceController,
     database: Database,
     device_id: String,
-    books_dir: PathBuf,
-    reader: ReaderHud,
     logical_viewport: [f32; 2],
     cursor_logical: Option<[f32; 2]>,
-    reader_dragging: bool,
-    reader_wheel_accum: f32,
     l2_dragging: bool,
     l2_drag_last: Option<[f32; 2]>,
     input: InputMapper,
@@ -107,11 +105,19 @@ fn default_tex_cache_dir() -> PathBuf {
         .join("tex_cache")
 }
 
+/// Cross-thread events delivered to the winit event loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UserEvent {
+    Wake,
+    /// Real-time progress pushed by ConiReader over the named pipe.
+    RefreshBookRibbon(String),
+}
+
 impl DesktopApp {
     fn new(
         state: WindowState,
         store: WindowStateStore,
-        event_proxy: EventLoopProxy<()>,
+        event_proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self, Box<dyn Error>> {
         let state = state.sanitized();
         let import_config = ImportConfig::default();
@@ -119,22 +125,23 @@ impl DesktopApp {
         let books_dir = import_config.books_dir.clone();
         let database = Database::open(&import_config.db_path)?;
         let catalog = LibraryCatalog::from_database(&database)?;
-        let controller = WorkspaceController::new(
+        let controller = WorkspaceController::new_with_books_dir(
             state.width as f32,
             state.height as f32,
             catalog,
+            books_dir.clone(),
         )?;
         let input = InputMapper::new(state.width as f32, state.height as f32);
         let import_proxy = event_proxy.clone();
         let import_service = ImportService::with_config_and_wake(
             import_config,
             Some(Box::new(move || {
-                let _ = import_proxy.send_event(());
+                let _ = import_proxy.send_event(UserEvent::Wake);
             })),
         )?;
         let sync_proxy = event_proxy.clone();
         let sync_wake: SyncWake = Box::new(move || {
-            let _ = sync_proxy.send_event(());
+            let _ = sync_proxy.send_event(UserEvent::Wake);
         });
         let sync_service = match SyncService::with_config_and_wake(
             SyncConfig::default(),
@@ -147,16 +154,14 @@ impl DesktopApp {
             }
         };
         let logical_viewport = [state.width as f32, state.height as f32];
-        let mut reader = ReaderHud::new()
-            .with_reader_cache_dir(crate::ui::reader_hud::default_reader_cache_dir());
-        reader.resize(logical_viewport[0], logical_viewport[1]);
-        reader.attach_settings_store(crate::ui::reader_hud::ReaderSettingsStore::new(
-            crate::ui::reader_hud::ReaderSettingsStore::default_path(),
-        ));
         let material_cache_dir = default_tex_cache_dir();
         let material_proxy = event_proxy.clone();
         let mut material_loader = vplib_renderer::AsyncMaterialLoader::with_wake(move || {
-            let _ = material_proxy.send_event(());
+            let _ = material_proxy.send_event(UserEvent::Wake);
+        });
+        let ipc_proxy = event_proxy.clone();
+        ipc::spawn_progress_listener(move |book_id| {
+            let _ = ipc_proxy.send_event(UserEvent::RefreshBookRibbon(book_id));
         });
         let material_preset = vplib_renderer::MaterialPreset::HighPbr;
         material_loader.request(material_preset, material_cache_dir.clone());
@@ -174,12 +179,8 @@ impl DesktopApp {
             controller,
             database,
             device_id,
-            books_dir,
-            reader,
             logical_viewport,
             cursor_logical: None,
-            reader_dragging: false,
-            reader_wheel_accum: 0.0,
             l2_dragging: false,
             l2_drag_last: None,
             input,
@@ -537,7 +538,37 @@ impl DesktopApp {
         ) {
             self.overlay_state.status_message = Some(format!("操作失败：{error}"));
         }
+        self.dispatch_scene_actions();
         window.request_redraw();
+    }
+
+    /// Consumes V2.0 external scene events and hands open-book requests to
+    /// the standalone ConiReader process.
+    fn dispatch_scene_actions(&mut self) {
+        for action in self.controller.take_scene_actions() {
+            match reader_launch::launch_reader(&action) {
+                Ok(()) => {
+                    self.overlay_state.status_message =
+                        Some("正在唤起 ConiReader 阅读器...".to_owned());
+                }
+                Err(reader_launch::ReaderLaunchError::Missing {
+                    uri,
+                    file_path,
+                    detail,
+                }) => {
+                    self.overlay_state.status_message = None;
+                    self.overlay_state.reader_missing = Some(ui_overlay::ReaderMissingDialog {
+                        uri,
+                        file_path,
+                        detail,
+                    });
+                }
+                Err(error) => {
+                    self.overlay_state.status_message =
+                        Some(format!("无法唤起阅读器：{error}"));
+                }
+            }
+        }
     }
 
     fn highlight_shelf(&mut self, shelf_id: u64, book_id: Option<u64>) {
@@ -711,72 +742,11 @@ impl DesktopApp {
                 self.highlight_shelf(shelf_id, Some(book_id));
                 window.request_redraw();
             }
-            InputEffect::CloseBook => {
-                self.persist_and_close_reader();
-                window.request_redraw();
-            }
-            InputEffect::ClosePopup
+            InputEffect::CloseBook
+            | InputEffect::ClosePopup
             | InputEffect::ReshelveBook
             | InputEffect::ReturnToOverview => window.request_redraw(),
         }
-    }
-
-    /// Persists the L3 reading position/status/annotations into SQLite and
-    /// refreshes the catalog, shelf deck, bookmark ribbon and pinned shelf.
-    fn persist_and_close_reader(&mut self) {
-        if self.reader.is_active() || self.reader.session_summary().is_some() {
-            if let Some(summary) = self.reader.session_summary() {
-                let now_ms = ui::unix_time_ms();
-                if let Err(error) = self.controller.finish_reading_session(
-                    &mut self.database,
-                    &self.device_id,
-                    summary.book_id,
-                    summary.chapter_index.min(i32::MAX as usize) as i32,
-                    summary.char_offset.min(i32::MAX as u64) as i32,
-                    summary.progress,
-                    now_ms,
-                    &mut self.overlay_state,
-                ) {
-                    self.overlay_state.status_message =
-                        Some(format!("保存阅读进度失败：{error}"));
-                }
-            }
-        }
-        self.reader_dragging = false;
-        self.reader.close_session();
-    }
-
-    /// Ensures the reader session follows the scene's L3 book selection.
-    fn ensure_reader_session(&mut self) {
-        if self.controller.scene.state() == SceneState::ReadingL3 {
-            let book_id = self
-                .controller
-                .scene
-                .book_id()
-                .and_then(|id| i64::try_from(id).ok());
-            if let Some(book_id) = book_id {
-                if self.reader.needs_open(book_id) {
-                    if let Err(error) = self.reader.open_book(
-                        book_id,
-                        &self.books_dir,
-                        &self.database,
-                    ) {
-                        eprintln!("[ConiLibrary] reader open failed: {error}");
-                    }
-                }
-            }
-        } else if self.reader.is_active() {
-            self.reader_dragging = false;
-            self.reader.close_session();
-        }
-    }
-
-    fn leave_reader_to_l2(&mut self, window: &Arc<Window>) {
-        if self.controller.scene.state() == SceneState::ReadingL3 {
-            let _ = self.controller.scene.request_back();
-        }
-        self.persist_and_close_reader();
-        window.request_redraw();
     }
 
     fn logical_window_size(window: &Window) -> [f32; 2] {
@@ -788,17 +758,16 @@ impl DesktopApp {
         ]
     }
 
-    fn update_reader_viewport(&mut self, window: &Window) {
+    fn update_viewport(&mut self, window: &Window) {
         let [width, height] = Self::logical_window_size(window);
         self.logical_viewport = [width, height];
-        self.reader.resize(width, height);
     }
 
     fn sync_surface_size(&mut self, window: &Window) {
         let size = window.inner_size();
         self.input.resize(size.width, size.height);
         self.controller.resize(size.width, size.height);
-        self.update_reader_viewport(window);
+        self.update_viewport(window);
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.resize(size.width, size.height);
         }
@@ -825,10 +794,7 @@ impl DesktopApp {
             || self.controller.camera.velocity().length_squared() > 0.0;
         self.controller.sync_overlay(&mut self.overlay_state);
         self.overlay_state.fullscreen = self.state.fullscreen;
-        self.ensure_reader_session();
-        if self.reader.take_exit_requested() {
-            self.leave_reader_to_l2(window);
-        }
+        self.dispatch_scene_actions();
 
         let render_result = match (self.gpu.as_mut(), self.ui.as_mut()) {
             (Some(gpu), Some(ui)) => ui.render(
@@ -836,9 +802,6 @@ impl DesktopApp {
                 window,
                 &self.controller,
                 &mut self.overlay_state,
-                &mut self.reader,
-                &mut self.database,
-                &self.device_id,
             ),
             _ => return,
         };
@@ -929,9 +892,6 @@ impl DesktopApp {
                 &self.controller.deck,
             );
         }
-        if self.controller.scene.state() == SceneState::ReadingL3 && self.reader_dragging {
-            self.reader.pointer_move(logical[0], logical[1]);
-        }
         window.request_redraw();
     }
 
@@ -960,64 +920,6 @@ impl DesktopApp {
 
     fn on_key_event(&mut self, event: winit::event::KeyEvent, window: &Arc<Window>) {
         let ctrl = self.modifiers.state().control_key();
-        if self.controller.scene.state() == SceneState::ReadingL3 {
-            if self.reader.is_editing_note() {
-                // Esc cancels the note editor; all other keys belong to the
-                // focused egui text field (never paging or leaving L3).
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && matches!(
-                        event.logical_key,
-                        Key::Named(NamedKey::Escape)
-                    )
-                {
-                    self.reader.cancel_note_editor();
-                    window.request_redraw();
-                }
-                return;
-            }
-            if event.state == ElementState::Pressed && !event.repeat {
-                if let Some(key) = map_winit_key(&event.logical_key, ctrl) {
-                    match key {
-                        MappedKey::ArrowRight
-                        | MappedKey::ArrowDown
-                        | MappedKey::Space
-                        | MappedKey::PageDown => {
-                            self.reader.next_page();
-                            window.request_redraw();
-                            return;
-                        }
-                        MappedKey::ArrowLeft | MappedKey::ArrowUp | MappedKey::PageUp => {
-                            self.reader.prev_page();
-                            window.request_redraw();
-                            return;
-                        }
-                        MappedKey::CtrlB => {
-                            let now_ms = ui::unix_time_ms();
-                            if let Err(error) = self.reader.toggle_bookmark(
-                                &mut self.database,
-                                &self.device_id,
-                                now_ms,
-                            ) {
-                                self.overlay_state.status_message =
-                                    Some(format!("切换书签失败：{error}"));
-                            }
-                            window.request_redraw();
-                            return;
-                        }
-                        MappedKey::Escape if self.reader.dismiss_reader_menu() => {
-                            window.request_redraw();
-                            return;
-                        }
-                        MappedKey::Escape if self.reader.dismiss_selection() => {
-                            window.request_redraw();
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
         let Some(key) = map_winit_key(&event.logical_key, ctrl) else {
             return;
         };
@@ -1038,9 +940,31 @@ impl DesktopApp {
     }
 }
 
-impl ApplicationHandler<()> for DesktopApp {
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+impl ApplicationHandler<UserEvent> for DesktopApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         if let Some(window) = self.window.clone() {
+            if let UserEvent::RefreshBookRibbon(book_id) = event {
+                match book_id.parse::<i64>() {
+                    Ok(id) => match self.controller.refresh_book_ribbon(id, &self.database) {
+                        Ok(true) => {
+                            if let Some(book) = self.controller.catalog.book(id) {
+                                self.overlay_state.status_message =
+                                    Some(format!("《{}》阅读进度已同步", book.title));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "[ConiLibrary] warning: ribbon refresh failed for {id}: {error}"
+                            );
+                        }
+                    },
+                    Err(_) => {
+                        eprintln!("[ConiLibrary] warning: invalid book id from reader: {book_id}");
+                    }
+                }
+                window.request_redraw();
+            }
             if self.apply_ready_materials() {
                 window.request_redraw();
             }
@@ -1060,7 +984,7 @@ impl ApplicationHandler<()> for DesktopApp {
                 let size = window.inner_size();
                 self.input.resize(size.width, size.height);
                 self.controller.resize(size.width, size.height);
-                self.update_reader_viewport(&window);
+                self.update_viewport(&window);
                 self.apply_fullscreen(&window);
                 match GpuHost::new(window.clone()) {
                     Ok(gpu) => {
@@ -1114,7 +1038,6 @@ impl ApplicationHandler<()> for DesktopApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.persist_and_close_reader();
                 self.capture_and_save();
                 event_loop.exit();
             }
@@ -1128,61 +1051,9 @@ impl ApplicationHandler<()> for DesktopApp {
                 self.input.on_cursor_left();
                 self.l2_dragging = false;
                 self.l2_drag_last = None;
-                if self.reader_dragging {
-                    self.reader_dragging = false;
-                    if let Some([x, y]) = self.cursor_logical {
-                        self.reader.pointer_up(x, y);
-                    }
-                }
                 window.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.controller.scene.state() == SceneState::ReadingL3 {
-                    // Scrolling over the floating HUD (TOC panel, toolbar,
-                    // selection toolbar, note editor) must only scroll the
-                    // egui widget and never zoom the page. Elsewhere the wheel
-                    // scales the page sheet around the cursor like Android
-                    // pinch zoom; the text layout is unchanged.
-                    if self.reader.wheel_turns_pages_at(
-                        self.cursor_logical.map(|[x, _]| x).unwrap_or(-1.0),
-                        self.cursor_logical.map(|[_, y]| y).unwrap_or(-1.0),
-                    ) {
-                        let cursor = self.cursor_logical.unwrap_or([
-                            self.logical_viewport[0] * 0.5,
-                            self.logical_viewport[1] * 0.5,
-                        ]);
-                        let shift = self.modifiers.state().shift_key();
-                        match delta {
-                            MouseScrollDelta::LineDelta(x, y) => {
-                                if self.reader.handle_code_wheel(x, y, shift) {
-                                    window.request_redraw();
-                                    return;
-                                }
-                                if y.abs() > 0.05 {
-                                    self.reader.handle_wheel_zoom_lines(y, cursor[0], cursor[1]);
-                                }
-                            }
-                            MouseScrollDelta::PixelDelta(position) => {
-                                let dx_lines = position.x as f32 / 32.0;
-                                let dy_lines = position.y as f32 / 32.0;
-                                if self.reader.handle_code_wheel(dx_lines, dy_lines, shift) {
-                                    window.request_redraw();
-                                    return;
-                                }
-                                self.reader_wheel_accum += position.y as f32;
-                                if self.reader_wheel_accum.abs() >= 24.0 {
-                                    let delta = self.reader_wheel_accum;
-                                    self.reader_wheel_accum = 0.0;
-                                    self.reader.handle_wheel_zoom_pixels(
-                                        delta, cursor[0], cursor[1],
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    window.request_redraw();
-                    return;
-                }
                 if self.controller.scene.state() == SceneState::ShelfViewL2 {
                     let (delta_x, delta_y, is_lines) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (x, y, true),
@@ -1238,44 +1109,6 @@ impl ApplicationHandler<()> for DesktopApp {
                 window.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if self.controller.scene.state() == SceneState::ReadingL3
-                    && button == MouseButton::Right
-                    && state == ElementState::Pressed
-                {
-                    if let Some([x, y]) = self.cursor_logical {
-                        if !self.reader.is_editing_note() && !self.reader.pointer_over_ui(x, y) {
-                            self.reader.copy_code_block_at(x, y);
-                            window.request_redraw();
-                        }
-                    }
-                    return;
-                }
-                if self.controller.scene.state() == SceneState::ReadingL3
-                    && button == MouseButton::Left
-                {
-                    match state {
-                        ElementState::Pressed => {
-                            if let Some([x, y]) = self.cursor_logical {
-                                if !self.reader.is_editing_note()
-                                    && !self.reader.pointer_over_ui(x, y)
-                                {
-                                    self.reader_dragging = true;
-                                    self.reader.pointer_down(x, y);
-                                }
-                            }
-                        }
-                        ElementState::Released => {
-                            if self.reader_dragging {
-                                self.reader_dragging = false;
-                                if let Some([x, y]) = self.cursor_logical {
-                                    self.reader.pointer_up(x, y);
-                                }
-                            }
-                        }
-                    }
-                    window.request_redraw();
-                    return;
-                }
                 if self.controller.scene.state() == SceneState::ShelfViewL2
                     && button == MouseButton::Left
                 {
@@ -1345,7 +1178,6 @@ impl ApplicationHandler<()> for DesktopApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.persist_and_close_reader();
         self.capture_and_save();
     }
 }
@@ -1369,7 +1201,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         debug_assert!(parent.ends_with(APP_DATA_DIR));
     }
 
-    let event_loop = EventLoop::<()>::with_user_event().build()?;
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let mut app = DesktopApp::new(state, store, proxy)?;
     event_loop.run_app(&mut app)?;

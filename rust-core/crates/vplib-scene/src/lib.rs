@@ -28,6 +28,7 @@ pub use topology::{
     LANDMARK_PINNED_RING, LANDMARK_READING_AREA, LANDMARK_SERVICE_DESK, LIBRARY_MAX, LIBRARY_MIN,
     SHELF_DEPTH, SHELF_HEIGHT, SHELF_WIDTH, ZONE_COUNT,
 };
+pub use vplib_common::SceneAction;
 pub use transition::{
     cubic_bezier_ease, reading_pose_from_l2, shelf_front_direction, shelf_view_pose,
     shelf_view_pose_by_id, CameraPose, SceneState, SceneTransition, TransitionDirection,

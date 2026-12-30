@@ -15,16 +15,18 @@
 pub mod book_detail;
 pub mod category_panel;
 pub mod l2_shelf;
-pub mod reader_hud;
+pub mod paths;
 pub mod service_desk;
 pub mod settings_dialog;
 pub mod sync_dialog;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
+use vplib_common::SceneAction;
 use vplib_scene::{
     category_spec, L1Camera, L2ShelfDeck, L2ShelfError, LibraryTopology, SceneState, SceneTransition,
     ShelfBayGeometry, ShelfBayLayout, ShelfLayoutConfig, SpineBook, TransitionDirection,
@@ -39,7 +41,6 @@ use crate::ui_overlay::OverlayState;
 
 pub use book_detail::BookDetailState;
 pub use category_panel::CategoryPanelState;
-pub use reader_hud::ReaderHud;
 pub use service_desk::{search_books, SearchField, SearchHit, ServiceDeskState};
 pub use sync_dialog::{ConflictSide, SyncDialogAction, SyncDialogState};
 
@@ -536,6 +537,10 @@ pub struct WorkspaceController {
     pub highlighted_category_id: Option<i32>,
     /// Zoom/pan of the L2 frontal shelf bay (wheel zoom + drag pan).
     pub l2_view: l2_shelf::L2ShelfView,
+    /// Managed copies directory used to resolve `SceneAction::RequestOpenBook`.
+    books_dir: PathBuf,
+    /// External hand-off actions emitted by the V2.0 library host.
+    pending_scene_actions: Vec<SceneAction>,
     viewport_width: f32,
     viewport_height: f32,
 }
@@ -545,6 +550,19 @@ impl WorkspaceController {
         viewport_width: f32,
         viewport_height: f32,
         catalog: LibraryCatalog,
+    ) -> Result<Self, WorkspaceError> {
+        let books_dir = crate::db::default_db_path()
+            .parent()
+            .map(|parent| parent.join("books"))
+            .unwrap_or_else(|| PathBuf::from("books"));
+        Self::new_with_books_dir(viewport_width, viewport_height, catalog, books_dir)
+    }
+
+    pub fn new_with_books_dir(
+        viewport_width: f32,
+        viewport_height: f32,
+        catalog: LibraryCatalog,
+        books_dir: PathBuf,
     ) -> Result<Self, WorkspaceError> {
         let viewport_width = sanitize_dimension(viewport_width);
         let viewport_height = sanitize_dimension(viewport_height);
@@ -564,11 +582,18 @@ impl WorkspaceController {
             highlighted_book_id: None,
             highlighted_category_id: None,
             l2_view: l2_shelf::L2ShelfView::default(),
+            books_dir,
+            pending_scene_actions: Vec::new(),
             viewport_width,
             viewport_height,
         };
         controller.reload_deck()?;
         Ok(controller)
+    }
+
+    /// Drains external scene actions emitted since the previous frame.
+    pub fn take_scene_actions(&mut self) -> Vec<SceneAction> {
+        std::mem::take(&mut self.pending_scene_actions)
     }
 
     pub fn viewport(&self) -> (f32, f32) {
@@ -631,6 +656,39 @@ impl WorkspaceController {
         }
         self.deck.load_books(shelf_id, &spines[..lo])?;
         Ok(())
+    }
+
+    /// Applies a reader-reported progress update from the shared database and
+    /// refreshes only the affected category shelf (ribbon/glow update without
+    /// rebuilding the whole 3D scene).
+    pub fn refresh_book_ribbon(
+        &mut self,
+        book_id: i64,
+        database: &Database,
+    ) -> Result<bool, WorkspaceError> {
+        let Some(entity) = database.load_book(book_id)? else {
+            return Ok(false);
+        };
+        let Some(book) = self
+            .catalog
+            .books
+            .iter_mut()
+            .find(|book| book.book_id == book_id)
+        else {
+            return Ok(false);
+        };
+        book.progress = entity.progress;
+        book.chapter_index = entity.chapter_index;
+        book.char_offset = entity.char_offset;
+        book.status = entity.status.clone();
+        book.updated_at = entity.updated_at;
+        let category_id = u32::try_from(book.category_id).unwrap_or(0);
+        self.catalog.revision = self.catalog.revision.wrapping_add(1);
+        if let Some(group) = self.topology.shelf_for_category(category_id) {
+            let shelf_id = group.id;
+            self.reload_shelf(shelf_id, category_id)?;
+        }
+        Ok(true)
     }
 
     /// Reloads the catalog after a sync session and refreshes only the 3D
@@ -765,7 +823,8 @@ impl WorkspaceController {
             && !self.scene.is_animating()
     }
 
-    /// Opens the pulled book from the detail card into the L3 reading view.
+    /// Emits the V2.0 `SceneAction::RequestOpenBook` hand-off instead of
+    /// switching the library scene into an internal L3 reading state.
     pub fn start_reading(
         &mut self,
         book_id: i64,
@@ -773,6 +832,7 @@ impl WorkspaceController {
     ) -> Result<(), WorkspaceError> {
         if self.scene.state() != SceneState::BookPulledOut
             || self.scene.direction() != TransitionDirection::Forward
+            || !self.book_detail_ready()
         {
             return Err(WorkspaceError::InvalidScene);
         }
@@ -786,7 +846,29 @@ impl WorkspaceController {
                 selected,
             });
         }
-        self.scene.open_book()?;
+        let book = self
+            .catalog
+            .book(book_id)
+            .ok_or(WorkspaceError::BookNotFound(book_id))?;
+        let file_path = crate::importer::find_managed_book_path(
+            &self.books_dir,
+            &book.content_hash,
+        )
+        .unwrap_or_else(|| {
+            self.books_dir
+                .join(format!("{}.txt", book.content_hash))
+        });
+        let progress = if book.progress.is_finite() {
+            book.progress.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let action = SceneAction::request_open_book(
+            u64::try_from(book_id).unwrap_or(0),
+            file_path.to_string_lossy().into_owned(),
+            progress,
+        );
+        self.pending_scene_actions.push(action);
         overlay.book_detail.reclassify_open = false;
         overlay.status_message = None;
         Ok(())
@@ -1203,7 +1285,7 @@ mod tests {
     use crate::db::{BookEntity, Database, NoteEntity};
     use crate::input_mapper::{InputEffect, InputMapper, MappedKey};
     use vplib_scene::{
-        shelf_view_pose_by_id, BOOK_PULL_DURATION, FLY_TO_SHELF_DURATION, OPEN_BOOK_DURATION,
+        shelf_view_pose_by_id, BOOK_PULL_DURATION, FLY_TO_SHELF_DURATION,
     };
 
     fn test_book(
@@ -1448,7 +1530,7 @@ mod tests {
             "desktop-test",
             &mut overlay,
         );
-        assert!(matches!(early, Err(WorkspaceError::Transition(_))));
+        assert!(matches!(early, Err(WorkspaceError::InvalidScene)));
 
         controller.advance(BOOK_PULL_DURATION);
         assert!(controller.book_detail_ready());
@@ -1462,11 +1544,22 @@ mod tests {
                 &mut overlay,
             )
             .unwrap();
-        assert_eq!(controller.scene.state(), SceneState::OpeningBook);
+        assert_eq!(controller.scene.state(), SceneState::BookPulledOut);
         assert!(!overlay.book_detail.reclassify_open);
-        controller.advance(OPEN_BOOK_DURATION);
-        assert_eq!(controller.scene.state(), SceneState::ReadingL3);
-        assert_eq!(controller.scene.book_id(), Some(42));
+        let actions = controller.take_scene_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            SceneAction::RequestOpenBook {
+                book_id,
+                file_path,
+                progress,
+            } => {
+                assert_eq!(*book_id, 42);
+                assert!(file_path.ends_with("hash-42.txt"));
+                assert!((*progress - 0.25).abs() < 1e-6);
+            }
+        }
+        assert!(controller.take_scene_actions().is_empty());
     }
 
     #[test]

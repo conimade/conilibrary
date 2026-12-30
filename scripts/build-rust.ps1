@@ -4,19 +4,24 @@
     Cross-compile the Rust core (vplib-ffi) for Android ABIs with cargo-ndk.
 
 .DESCRIPTION
-    Builds librust_core.so for arm64-v8a (ARMv8 only), then copies
-    the shared libraries into app/src/main/jniLibs/<abi>/.
-    Warns when a produced .so exceeds the 10 MB size threshold.
+    Builds split native libraries using vplib-ffi Cargo features:
+      library -> libvplib_library.so (ConiLibrary: scene, renderer, sync, JNI)
+      reader  -> libvplib_reader.so  (ConiReader: reader + classifier only)
+    Each artifact is copied to its own module's jniLibs/<abi>/ directory.
+    Warns when a produced .so exceeds the size threshold.
 
 .EXAMPLE
     ./scripts/build-rust.ps1
-    ./scripts/build-rust.ps1 -Abi arm64-v8a
-    ./scripts/build-rust.ps1 -DebugBuild
+    ./scripts/build-rust.ps1 -Component reader
+    ./scripts/build-rust.ps1 -Component all -Abi arm64-v8a -DebugBuild
 #>
 [CmdletBinding()]
 param(
     [ValidateSet("arm64-v8a")]
     [string[]]$Abi = @("arm64-v8a"),
+
+    [ValidateSet("library", "reader", "all")]
+    [string]$Component = "all",
 
     [switch]$DebugBuild,
 
@@ -27,13 +32,26 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$RepoRoot     = Split-Path -Parent $PSScriptRoot
-$RustDir      = Join-Path $RepoRoot "rust-core"
-$JniDir       = Join-Path $RepoRoot "app\src\main\jniLibs"
-$Crate        = "vplib-ffi"
-$ArtifactName = "libvplib_ffi.so"
-$OutputName   = "librust_core.so"
-$AndroidApi   = 26
+$RepoRoot   = Split-Path -Parent $PSScriptRoot
+$RustDir    = Join-Path $RepoRoot "rust-core"
+$Crate      = "vplib-ffi"
+$Artifact   = "libvplib_ffi.so"
+$AndroidApi = 26
+
+$Components = @{
+    "library" = @{
+        Feature    = "library"
+        OutputName = "libvplib_library.so"
+        JniDir     = Join-Path $RepoRoot "app-library\src\main\jniLibs"
+    }
+    "reader" = @{
+        Feature    = "reader"
+        OutputName = "libvplib_reader.so"
+        JniDir     = Join-Path $RepoRoot "app-reader\src\main\jniLibs"
+    }
+}
+
+$Selected = if ($Component -eq "all") { @("library", "reader") } else { @($Component) }
 
 $AbiToRustTarget = @{
     "arm64-v8a" = "aarch64-linux-android"
@@ -76,7 +94,8 @@ function Invoke-Native {
 }
 
 Write-Host "[build-rust] Repo root : $RepoRoot"
-Write-Host "[build-rust] ABIs      : $($Abi -join ', ')"
+Write-Host "[build-rust] Abis      : $($Abi -join ', ')"
+Write-Host "[build-rust] Component : $Component"
 Write-Host "[build-rust] Profile   : $(if ($DebugBuild) { 'debug' } else { 'release' })"
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -105,41 +124,47 @@ if (Get-Command rustup -ErrorAction SilentlyContinue) {
     }
 }
 
-New-Item -ItemType Directory -Force -Path $JniDir | Out-Null
-
-$cargoArgs = @("ndk", "--platform", "$AndroidApi")
-foreach ($a in $Abi) { $cargoArgs += @("-t", $a) }
-$cargoArgs += @("-o", $JniDir, "build", "-p", $Crate)
-if (-not $DebugBuild) { $cargoArgs += "--release" }
-
-Push-Location -LiteralPath $RustDir
-try {
-    Write-Host "[build-rust] Running: cargo $($cargoArgs -join ' ')"
-    $buildCode = Invoke-Native "cargo" $cargoArgs
-    if ($buildCode -ne 0) { throw "cargo ndk build failed with exit code $buildCode" }
-} finally {
-    Pop-Location
-}
-
 $limitBytes = [int64]$SizeWarnMb * 1MB
 $failed = $false
-foreach ($a in $Abi) {
-    $abiDir = Join-Path $JniDir $a
-    $src = Join-Path $abiDir $ArtifactName
-    $dst = Join-Path $abiDir $OutputName
-    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
-        Write-Error "[build-rust] Expected artifact not found: $src" -ErrorAction Continue
-        $failed = $true
-        continue
+
+foreach ($name in $Selected) {
+    $spec = $Components[$name]
+    $jniDir = $spec.JniDir
+    New-Item -ItemType Directory -Force -Path $jniDir | Out-Null
+
+    $cargoArgs = @("ndk", "--platform", "$AndroidApi")
+    foreach ($a in $Abi) { $cargoArgs += @("-t", $a) }
+    $cargoArgs += @("-o", $jniDir, "build", "-p", $Crate, "--no-default-features", "--features", $spec.Feature)
+    if (-not $DebugBuild) { $cargoArgs += "--release" }
+
+    Push-Location -LiteralPath $RustDir
+    try {
+        Write-Host "[build-rust] Running: cargo $($cargoArgs -join ' ')"
+        $buildCode = Invoke-Native "cargo" $cargoArgs
+        if ($buildCode -ne 0) { throw "cargo ndk build failed for $name with exit code $buildCode" }
+    } finally {
+        Pop-Location
     }
-    Move-Item -LiteralPath $src -Destination $dst -Force
-    $size = (Get-Item -LiteralPath $dst).Length
-    $sizeMb = "{0:N2}" -f ($size / 1MB)
-    if ($size -gt $limitBytes) {
-        Write-Warning ("[build-rust] {0} size {1} MB exceeds the {2} MB warning threshold" -f $dst, $sizeMb, $SizeWarnMb)
+
+    foreach ($a in $Abi) {
+        $abiDir = Join-Path $jniDir $a
+        $src = Join-Path $abiDir $Artifact
+        $dst = Join-Path $abiDir $spec.OutputName
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+            Write-Error "[build-rust] Expected artifact not found: $src" -ErrorAction Continue
+            $failed = $true
+            continue
+        }
+        Move-Item -LiteralPath $src -Destination $dst -Force
+        $size = (Get-Item -LiteralPath $dst).Length
+        $sizeMb = "{0:N2}" -f ($size / 1MB)
+        if ($size -gt $limitBytes) {
+            Write-Warning ("[build-rust] {0} size {1} MB exceeds the {2} MB warning threshold" -f $dst, $sizeMb, $SizeWarnMb)
+        }
+        Write-Host ("[build-rust] OK {0} {1} -> {2} ({3} MB)" -f $name, $a, $dst, $sizeMb)
     }
-    Write-Host ("[build-rust] OK {0} -> {1} ({2} MB)" -f $a, $dst, $sizeMb)
 }
+
 if ($failed) { exit 1 }
 Write-Host "[build-rust] Done."
 exit 0

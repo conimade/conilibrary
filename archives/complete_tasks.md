@@ -818,3 +818,72 @@
 
 ### [x] T56：补充 Windows 批量导入可观测性与回归测试
 - 完成：run_import_batch 增加结构化阶段耗时日志（每 25 本/末本/慢本，仅 stderr）；新增 120 本事件链回归与 21 类批量书架刷新测试；workspace 全量测试通过；报告见 problems/20261228-windows-import-observability-regression.md。
+---
+
+# ConiLibrary & ConiReader V2.0 架构重构（V2.0）
+
+- [x] **T-V2-01：创建 `vplib-common` 共享基础 Crate**
+  - **目标**：在 `rust-core/crates/` 下新建 `vplib-common`（version = `"2.0.0"`），纳入根 `Cargo.toml` workspace members。
+  - **细节**：抽离跨端共享的数据结构（`BookMeta`、`ReadProgress`、`HighlightNote`、`ReaderThemeConfig`），定义统一的错误码与常量（`IPC_PIPE_NAME = r"\\.\pipe\conilibrary_v2_ipc"`、`URI_SCHEME = "conireader"`）。
+  - **验收**：`cargo check -p vplib-common` 编译零警告通过。
+- [x] **T-V2-02：实现专用协议 URI 编解码器（conireader://）**
+  - **目标**：在 `vplib-common::uri` 实现 Windows / Android 通用的协议地址解析与生成。
+  - **细节**：支持 `conireader://open?book_id={id}&file={url_encoded_path}&progress={0.0..1.0}&caller=library|standalone`；强制路径安全校验（禁止 `..` 路径穿越、空路径与非 UTF-8 参数）。
+  - **验收**：单元测试覆盖中文路径、空格路径、非法协议与越界进度的解析与回退处理。
+
+- [x] **T-V2-03：实现多进程并发 SQLite (WAL 模式) 访问层与 V1 无损迁移**
+  - **目标**：在 `vplib-common::db` 封装统一的数据库连接工厂与 V1.x → V2.0 自动迁移逻辑。
+  - **细节**：
+    - 强制开启 `PRAGMA journal_mode=WAL;`、`PRAGMA synchronous=NORMAL;` 与 `PRAGMA busy_timeout=5000;`。
+    - 首次检测到旧版 V1.x 数据库时，先复制为 `library_v1_backup.db`，再无损迁移至 `%LOCALAPPDATA%\ConiLibrary\shared\library_v2.db`。
+  - **验收**：编写多线程并发读写集成测试（模拟图书馆与阅读器同时高频写入），零 `SQLITE_BUSY` 报错。
+
+- [x] **T-V2-04：剥离 `vplib-scene` 中的阅读器 UI 与排版耦合**
+  - **目标**：清理 `vplib-scene` 中直接调用 `vplib-reader` 内部渲染状态的逻辑，改为通过 `vplib-common` 的事件接口解耦。
+  - **细节**：L2 书架点击书籍触发“打开阅读”时，仅输出 `SceneAction::RequestOpenBook { book_id, file_path, progress }` 外部事件，不再切换至内部 L3 阅读状态机。
+  - **验收**：`vplib-scene/Cargo.toml` 移除对 `vplib-reader` 的直接强依赖，`cargo check -p vplib-scene` 通过。
+
+- [x] **T-V2-05：独立化 `vplib-reader` 渲染上下文与资产路径解析**
+  - **目标**：确保 `vplib-reader` 可在无 `vplib-scene` 的环境下独立初始化 `wgpu` 渲染管线与中文字体图集。
+  - **细节**：抽象 `AssetLocator` trait，支持通过环境变量或相对路径 `../common/assets/` 加载公共字体与翻页 Shader（`page_curl.wgsl`）。
+  - **验收**：`vplib-reader/Cargo.toml` 不依赖 `vplib-scene` 与 `vplib-sync`，`cargo test -p vplib-reader` 通过。
+
+---
+
+- [x] **T-V2-06：拆分 `vplib-desktop-lib`（3D 图书馆宿主 `ConiLibrary.exe`）**
+  - **完成**：`crates/vplib-desktop` 包名改为 `vplib-desktop-lib`（2.0.0），二进制 `ConiLibrary.exe`；移除 `ui/reader_hud.rs` 及全部 L3 阅读器工具栏/划词/翻页 UI 代码，新增 `ui/paths.rs` 与 `reader_launch.rs`；`start_reading` 改为输出 `vplib_common::SceneAction::RequestOpenBook` 并由 `reader_launch::launch_reader` 通过 `conireader://` 跨进程唤起；`vplib-scene` 移除 `vplib-reader` 依赖并导出 `SceneAction`。验证：`cargo check --workspace`、`cargo test --workspace -j 2` 全绿（vplib-desktop-lib 108 项通过），`cargo build --release -p vplib-desktop-lib` 生成 `ConiLibrary.exe`。
+
+---
+
+- [x] **T-V2-07：新建 `vplib-desktop-reader`（纯阅读器宿主 `ConiReader.exe`）**
+  - **完成**：`crates/vplib-desktop-reader`（2.0.0，bin `ConiReader`）；CLI 支持 `conireader://open?...` 与绝对路径 `.epub/.txt/.pdf`（外部文件按 BLAKE3 哈希登记到共享库并原子复制到托管书库）；无参数显示“最近阅读（最多 20 本）”卡片；`db::begin_deferred_bookmark_writes` + 2 秒防抖持久化进度与书签，切书/退出时立即刷盘；快速加载系统 CJK 字体（直接读 simhei/msyh，跳过全量 fontdb 扫描）。
+  - **验证**：`cargo test -p vplib-desktop-reader` 48 项全过；`cargo build --release -p vplib-desktop-reader` 生成 `ConiReader.exe`；隔离数据目录冒烟启动 3 次首帧日志 300–447 ms（热启动约 300–303 ms，Intel UHD 核显，冷启动 447 ms 未稳定 ≤ 300 ms，待后续优化）。
+- [x] **T-V2-08：实现 Windows 跨进程唤起与降级引导逻辑**
+  - **完成**：`vplib-desktop/src/reader_launch.rs` 优先查找 `<install>\reader\ConiReader.exe`（及同目录回退），其次检查 `HKCR\conireader` 注册表协议，通过 `ShellExecuteW` 传 `conireader://` URI；未安装返回 `ReaderLaunchError::Missing`，主窗口弹出 `ReaderMissingDialog`，提供“运行安装程序补装阅读器”“使用系统默认程序打开”“取消”三个操作。
+  - **验证**：`cargo test -p vplib-desktop-lib` 111 项通过（1 ignored）；未在真实安装环境下执行带窗体的两条分支点击验证。
+- [x] **T-V2-09：实现 Windows 命名管道 (Named Pipe) 实时进度回传**
+  - **完成**：`vplib-common::ipc` 定义 `ProgressUpdated` JSON 编解码与客户端 `send_progress_update`；图书馆后台线程监听 `\.\pipe\conilibrary_v2_ipc`，解析后投递 `UserEvent::RefreshBookRibbon(book_id)`，仅重载对应分类书架以刷新进度丝带；阅读器持久化进度后异步发送消息，图书馆未运行时静默忽略错误。
+  - **验证**：单元测试含真实命名管道端到端投递测试（`named_pipe_delivers_progress_update_to_listener`）通过；`cargo test -p vplib-common -p vplib-desktop-lib -p vplib-desktop-reader` 全绿；未双开窗口实机翻页验证 500ms 同步。
+- [x] **T-V2-10：重构 `installer/` NSIS 脚本支持三组件选择安装**
+  - **完成**：`installer/ConiLibrary.nsi` 启用 `MUI_PAGE_COMPONENTS`，`SEC_COMMON`（必选，部署 `common\assets`，初始化共享数据目录）、`SEC_LIBRARY`（`library\ConiLibrary.exe` + models + 快捷方式）、`SEC_READER`（`reader\ConiReader.exe` + 快捷方式 + `conireader://` 协议与 `.epub`/`.txt` 关联）；卸载仅清理程序文件，保留 `%LOCALAPPDATA%\ConiLibrary\shared` 用户数据。
+  - **验证**：`makensis` 编译生成 `dist\ConiLibrary-V2.0-Setup.exe`（约 36 MB）；四种组件组合的静默安装未执行（会改动本机注册表与桌面快捷方式）。
+- [x] **T-V2-11：升级根目录 `build.cmd` 构建菜单与 CI 参数**
+  - **完成**：`build.cmd` 支持 `1..5` 目标参数并转交 `scripts/build-v2.ps1`（1=全部、2=Windows 完整 NSIS 安装包、3=Android 双 APK、4=仅图书馆、5=仅阅读器）；自动归集 `dist\staging\{common\assets,library,reader}` 供 NSIS 打包。
+  - **验证**：`build.cmd 2` / `scripts/build-v2.ps1 -Choice 2` 非交互输出 `dist\ConiLibrary-V2.0-Setup.exe`；Android 目标 1/3 未验证（依赖 T-V2-12/13）。
+
+- [x] **T-V2-12：拆分 Android Gradle 多模块工程 (`core-common` / `app-library` / `app-reader`)**
+  - **完成**：`settings.gradle.kts` 改为 `:core-common`、`:app-library`、`:app-reader`；旧 `app/` 模块移除。`core-common`（Android Library，namespace `com.vplib.common`）承载共享 data/Room/parser/ui/state/uniFFI 绑定与 IPC 契约 `com.vplib.ipc.ReadingSyncContract`，并附 `CategoryRules`/models 资产与 Room schema；`app-library`（`com.conimade.conilibrary` v2.0.0）包含 `MainActivity`、3D 同步 UI 与 `FileProvider`；`app-reader`（`com.conimade.conireader` v2.0.0）包含新建 `ReaderActivity` 纯阅读入口（支持 `ACTION_OPEN_BOOK`/`ACTION_VIEW`/最近阅读）；原 21 个 Android 单元测试全部迁至 `core-common/src/test`（`:core-common:testDebugUnitTest` 通过）。
+  - **验证**：`./gradlew :app-library:assembleDebug :app-reader:assembleDebug` 通过；Android 端未做真机/模拟器运行验证。
+- [x] **T-V2-13：拆分 `vplib-ffi` 产物与 `scripts/` `cargo-ndk` 编译脚本**
+  - **完成**：`vplib-ffi` 新增 Cargo features：`library = [dep:vplib-renderer, dep:vplib-scene, dep:vplib-sync, reader]`、`reader = [dep:vplib-reader]`、`default = [library, reader]`；`android_jni` 仅在 `library` feature 下编译，阅读器/材质函数按 feature 条件降级；重写 `scripts/build-rust.ps1`（`-Component library|reader|all`）与 `scripts/build-rust.sh` 分别输出 `app-library/.../libvplib_library.so` 与 `app-reader/.../libvplib_reader.so`；`MainActivity`/`LibrarySurfaceView` 加载 `vplib_library`，`ReaderActivity` 加载 `vplib_reader`；新增 `UserActivityNotifier` 使阅读器 UI 不再触发 `LibrarySurfaceView` 类初始化。
+  - **验证**：`cargo check -p vplib-ffi --no-default-features --features reader` 与 `--features library` 通过；`scripts/build-rust.ps1 -Component all` 生成 `libvplib_library.so`（51.5 MB）与 `libvplib_reader.so`（45.1 MB）；`llvm-nm` 检查阅读器 .so 中 `vplib_scene`/`quinn` 符号为 0、JNI `Java_com_vplib_ui_library3d` 符号为 0，保留 25 个 UniFFI runtime 符号；图书馆 .so 含 scene/quinn 与 13 个 JNI 符号；两 APK 重新编译通过（阅读器 APK 体积仍约 79 MB，未达到“显著下降”预期，因 vplib-reader 仍链接 tokenizers/css 等依赖，待后续裁剪）。
+- [x] **T-V2-14：实现 Android 跨 App `Intent` 唤起与 `FileProvider` 安全授权**
+  - **完成**：`app-library` 配置 `FileProvider`（`com.conimade.conilibrary.fileprovider`，`res/xml/file_paths.xml` 暴露 `files/books/`）；`MainActivity` 点击书籍时通过 `ReadingSyncContract.ACTION_OPEN_BOOK` 拉起 `com.conimade.conireader`，携带 `FileProvider` Uri、`FLAG_GRANT_READ_URI_PERMISSION`、`ClipData`、`book_id`、`progress`、`book_title`；`ActivityNotFoundException` 时弹出降级对话框，可改用系统 `ACTION_VIEW` 选择器打开或取消；`ReaderActivity` 接收 Uri 后复制到本地 `BookContentStore` 并按同一 `book_id` 登记本地 Room 记录。
+  - **验证**：`assembleDebug` 通过；未在双 APK 真机/模拟器环境点击验证。
+- [x] **T-V2-15：实现 Android `ContentProvider` 进度与书签同步**
+  - **完成**：定义签名权限 `com.conimade.permission.SYNC_READING_STATE`；`app-library` 新增 `ReadingStateProvider`（authority `com.conimade.conilibrary.provider`，路径 `/reading_progress`），通过 `BookDao.update` 写入进度/章节/偏移/状态并追加 sync_log，再 `notifyChange` 带 `book_id` 的 URI；`MainActivity` 注册 `ContentObserver`，收到变更后调用 `viewModel.applySyncResult(listOf(bookId))` 刷新 3D 书脊；`app-reader` 声明权限，并在翻页状态变化 700ms 防抖与 `onStop()` 时通过 `ContentResolver.update` 回写。
+  - **验证**：`assembleDebug` 通过；未在真机/模拟器验证跨 App 实时刷新。
+
+- [x] **T-V2-16：全链路端到端验证与文档同步更新**
+  - **完成**：`README.md` 目录结构与构建目标说明更新为 V2.0（`core-common`/`app-library`/`app-reader`、`vplib-common`、`vplib-desktop-reader`、`installer/`、`docs/V2.0`）；`AGENTS.md` 导航索引将 `docs/V2.0/PRD.md` 与 `docs/V2.0/TECH_SPEC.md` 设为当前唯一真实来源，V1.1 文档标注为历史参考。
+  - **验证**：Rust：`cargo test -p vplib-ffi -j 1` 20 项通过（V2.0 前序任务已跑过 `cargo test --workspace -j 1` 全绿）；Android：`:core-common:testDebugUnitTest` 全绿，`:app-library:assembleDebug :app-reader:assembleDebug` 通过；Windows 安装包此前已生成 `dist/ConiLibrary-V2.0-Setup.exe`。**未执行**的实机/带窗验证：NSIS 四种组件组合静默安装/卸载、Windows 双开窗口 500ms 丝带同步与唤起居中点击、Android 双 APK 真机/模拟器独立运行与跨包 Intent/ContentProvider 联动（环境无真机/模拟器且会改动本机安装与数据）。

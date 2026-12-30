@@ -5741,8 +5741,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65dd7eed29412da847b0f78bcec0ac98588165988a8cfe41d4ea1d429f8ccfff"
 
 [[package]]
-name = "vplib-desktop"
-version = "0.1.0"
+name = "vplib-common"
+version = "2.0.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "url",
+]
+
+[[package]]
+name = "vplib-desktop-lib"
+version = "2.0.0"
 dependencies = [
  "blake3",
  "egui",
@@ -5762,12 +5773,38 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "vplib-common",
  "vplib-reader",
  "vplib-renderer",
  "vplib-scene",
  "vplib-sync",
  "wgpu",
  "windows",
+ "winit",
+ "zip",
+]
+
+[[package]]
+name = "vplib-desktop-reader"
+version = "2.0.0"
+dependencies = [
+ "blake3",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "fontdb",
+ "image",
+ "rmp-serde",
+ "roxmltree 0.20.0",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "vplib-common",
+ "vplib-reader",
+ "vplib-sync",
+ "wgpu",
  "winit",
  "zip",
 ]
@@ -5843,7 +5880,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "serde",
- "vplib-reader",
+ "vplib-common",
 ]
 
 [[package]]

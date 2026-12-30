@@ -1,34 +1,33 @@
 #!/usr/bin/env bash
 # Cross-compile the Rust core (vplib-ffi) for Android ABIs with cargo-ndk.
+#
 # Usage:
-#   ./scripts/build-rust.sh                 # arm64-v8a only (release)
-#   ./scripts/build-rust.sh arm64-v8a       # explicit arm64-v8a
-#   ./scripts/build-rust.sh --debug         # debug profile
-# Produces app/src/main/jniLibs/<abi>/librust_core.so and warns when a
-# shared library exceeds the 10 MB size threshold.
+#   ./scripts/build-rust.sh                 # both components, arm64-v8a (release)
+#   ./scripts/build-rust.sh --debug
+#   ./scripts/build-rust.sh --component reader
+#
+# Outputs:
+#   app-library/src/main/jniLibs/<abi>/libvplib_library.so  (--features library)
+#   app-reader/src/main/jniLibs/<abi>/libvplib_reader.so    (--features reader)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 RUST_DIR="$REPO_ROOT/rust-core"
-JNI_DIR="$REPO_ROOT/app/src/main/jniLibs"
 CRATE="vplib-ffi"
 ARTIFACT_NAME="libvplib_ffi.so"
-OUTPUT_NAME="librust_core.so"
 ANDROID_API=26
 SIZE_WARN_BYTES=$((10 * 1024 * 1024))
 
 usage() {
   cat <<'EOF'
-Usage: build-rust.sh [options] [abi ...]
+Usage: build-rust.sh [options]
 
 Options:
-  --release        Build optimized release libraries (default)
-  --debug          Build debug libraries
-  -h, --help       Show this help
-
-ABIs (default: arm64-v8a; ARMv8 only):
-  arm64-v8a        Target ABI (aarch64-linux-android)
+  --release             Build optimized release libraries (default)
+  --debug               Build debug libraries
+  --component <name>    library | reader | all (default: all)
+  -h, --help            Show this help
 
 Environment:
   ANDROID_NDK_HOME / ANDROID_NDK_ROOT  Android NDK path
@@ -37,13 +36,17 @@ EOF
 }
 
 PROFILE="release"
-TARGETS=()
+COMPONENT="all"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release) PROFILE="release"; shift ;;
     --debug)   PROFILE="debug"; shift ;;
+    --component)
+      COMPONENT="${2:-}"
+      [[ "$COMPONENT" == "library" || "$COMPONENT" == "reader" || "$COMPONENT" == "all" ]] || {
+        echo "error: invalid --component: $COMPONENT" >&2; usage >&2; exit 2; }
+      shift 2 ;;
     -h|--help) usage; exit 0 ;;
-    arm64-v8a) TARGETS+=("$1"); shift ;;
     *)
       echo "error: unknown argument: $1" >&2
       usage >&2
@@ -51,13 +54,8 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
-if [[ ${#TARGETS[@]} -eq 0 ]]; then
-  TARGETS=(arm64-v8a)
-fi
 
-declare -A ABI_TO_RUST_TARGET=(
-  [arm64-v8a]=aarch64-linux-android
-)
+ABIS=(arm64-v8a)
 
 resolve_ndk() {
   local candidates=()
@@ -90,7 +88,8 @@ file_size() {
 }
 
 echo "[build-rust] Repo root : $REPO_ROOT"
-echo "[build-rust] ABIs      : ${TARGETS[*]}"
+echo "[build-rust] ABIs      : ${ABIS[*]}"
+echo "[build-rust] Component : $COMPONENT"
 echo "[build-rust] Profile   : $PROFILE"
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -110,47 +109,64 @@ fi
 export ANDROID_NDK_HOME="$NDK_PATH"
 echo "[build-rust] NDK       : $NDK_PATH"
 
-# Ensure the Rust Android targets are installed.
 if command -v rustup >/dev/null 2>&1; then
   installed="$(rustup target list --installed)"
-  for abi in "${TARGETS[@]}"; do
-    triple="${ABI_TO_RUST_TARGET[$abi]}"
-    if ! grep -qx "$triple" <<<"$installed"; then
-      echo "[build-rust] Installing Rust target $triple ..."
-      rustup target add "$triple"
-    fi
-  done
+  if ! grep -qx "aarch64-linux-android" <<<"$installed"; then
+    echo "[build-rust] Installing Rust target aarch64-linux-android ..."
+    rustup target add aarch64-linux-android
+  fi
 fi
 
-mkdir -p "$JNI_DIR"
-
-cargo_args=(ndk --platform "$ANDROID_API")
-for abi in "${TARGETS[@]}"; do
-  cargo_args+=(-t "$abi")
-done
-cargo_args+=(-o "$JNI_DIR" build -p "$CRATE")
-[[ "$PROFILE" == "release" ]] && cargo_args+=(--release)
-
-echo "[build-rust] Running: cargo ${cargo_args[*]}"
-(cd "$RUST_DIR" && cargo "${cargo_args[@]}")
+components=()
+if [[ "$COMPONENT" == "all" ]]; then
+  components=(library reader)
+else
+  components=("$COMPONENT")
+fi
 
 failed=0
-for abi in "${TARGETS[@]}"; do
-  abi_dir="$JNI_DIR/$abi"
-  src="$abi_dir/$ARTIFACT_NAME"
-  dst="$abi_dir/$OUTPUT_NAME"
-  if [[ ! -f "$src" ]]; then
-    echo "error: expected artifact not found: $src" >&2
-    failed=1
-    continue
-  fi
-  mv -f "$src" "$dst"
-  size="$(file_size "$dst")"
-  size_mb="$(awk -v s="$size" 'BEGIN { printf "%.2f", s / 1048576 }')"
-  if (( size > SIZE_WARN_BYTES )); then
-    echo "WARNING: $dst size ${size_mb} MB exceeds the 10 MB warning threshold" >&2
-  fi
-  echo "[build-rust] OK $abi -> $dst (${size_mb} MB)"
+for name in "${components[@]}"; do
+  case "$name" in
+    library)
+      feature="library"
+      output_name="libvplib_library.so"
+      jni_dir="$REPO_ROOT/app-library/src/main/jniLibs"
+      ;;
+    reader)
+      feature="reader"
+      output_name="libvplib_reader.so"
+      jni_dir="$REPO_ROOT/app-reader/src/main/jniLibs"
+      ;;
+  esac
+  mkdir -p "$jni_dir"
+
+  cargo_args=(ndk --platform "$ANDROID_API")
+  for abi in "${ABIS[@]}"; do
+    cargo_args+=(-t "$abi")
+  done
+  cargo_args+=(-o "$jni_dir" build -p "$CRATE" --no-default-features --features "$feature")
+  [[ "$PROFILE" == "release" ]] && cargo_args+=(--release)
+
+  echo "[build-rust] Running: cargo ${cargo_args[*]}"
+  (cd "$RUST_DIR" && cargo "${cargo_args[@]}")
+
+  for abi in "${ABIS[@]}"; do
+    abi_dir="$jni_dir/$abi"
+    src="$abi_dir/$ARTIFACT_NAME"
+    dst="$abi_dir/$output_name"
+    if [[ ! -f "$src" ]]; then
+      echo "error: expected artifact not found: $src" >&2
+      failed=1
+      continue
+    fi
+    mv -f "$src" "$dst"
+    size="$(file_size "$dst")"
+    size_mb="$(awk -v s="$size" 'BEGIN { printf "%.2f", s / 1048576 }')"
+    if (( size > SIZE_WARN_BYTES )); then
+      echo "WARNING: $dst size ${size_mb} MB exceeds the 10 MB warning threshold" >&2
+    fi
+    echo "[build-rust] OK $name $abi -> $dst (${size_mb} MB)"
+  done
 done
 
 if [[ "$failed" -ne 0 ]]; then

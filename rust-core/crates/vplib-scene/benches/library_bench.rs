@@ -1,29 +1,22 @@
-//! Release performance benchmark for the 5,000-book library and a 10 MB novel.
+//! Release performance benchmark for the 5,000-book L1 library scene.
 //!
 //! Run with:
 //!   cargo bench -p vplib-scene --bench library_bench
 //!
-//! Checks required by T34:
+//! Checks required by T34 (scene part):
 //! - Cold start into the L1 3D scene with 5,000 injected synthetic books
 //!   must complete within 2.5 s.
-//! - Opening a >10 MiB Chinese novel and paginating its first screen must
-//!   complete within 150 ms.
+//! Reader pagination benchmarks live in the `vplib-reader` crate (V2.0
+//! decoupling: `vplib-scene` must not depend on `vplib-reader`).
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use vplib_reader::{
-    ChapterContent, LayoutConfig, Paginator, PaginatorBook, ReadingAnchor, SemanticBlock,
-    TextMeasurer, TextSpan, TextStyle,
-};
 use vplib_scene::{
     L1Camera, L2ShelfDeck, LibraryTopology, ShelfLayoutConfig, SpineBook,
 };
 
 const BOOK_COUNT: usize = 5_000;
-const NOVEL_TARGET_BYTES: usize = 10 * 1024 * 1024;
 const L1_COLD_START_BUDGET: Duration = Duration::from_millis(2_500);
-const READER_FIRST_PAGE_BUDGET: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone)]
 struct SyntheticBook {
@@ -91,7 +84,6 @@ fn build_l1_scene(books: &[SyntheticBook]) -> (Duration, usize, usize) {
     let mut camera = L1Camera::new(topology.bounds);
     camera.fit_overview(&topology.bounds, 1080.0 / 2400.0);
     let view_projection = camera.view_projection(1080.0 / 2400.0);
-    // Touch the first-frame projection path for every loaded shelf layout.
     let mut projected_books = 0usize;
     for group in &topology.shelf_groups {
         let Some(layout) = deck.shelf_layout(group.id) else {
@@ -103,90 +95,6 @@ fn build_l1_scene(books: &[SyntheticBook]) -> (Duration, usize, usize) {
     assert!(view_projection.is_finite());
     let elapsed = started.elapsed();
     (elapsed, projected_books, deck.config().columns)
-}
-
-fn sample_paragraph(text: &str, offset: u64) -> SemanticBlock {
-    SemanticBlock::Paragraph {
-        spans: vec![TextSpan {
-            text: text.to_string(),
-            style: TextStyle::default(),
-            char_offset: offset,
-        }],
-        char_offset: offset,
-        char_len: text.chars().count() as u64,
-    }
-}
-
-fn build_ten_megabyte_novel() -> PaginatorBook {
-    let sentence = "春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。\
-黄河远上白云间，一片孤城万仞山。羌笛何须怨杨柳，春风不度玉门关。\
-白日依山尽，黄河入海流。欲穷千里目，更上一层楼。\
-床前明月光，疑是地上霜。举头望明月，低头思故乡。";
-    let base = sentence.repeat(12);
-    let base_len = base.chars().count() as u64;
-    let base_bytes = base.len();
-    let paragraph_count = NOVEL_TARGET_BYTES.div_ceil(base_bytes);
-    let paragraphs_per_chapter = 2;
-    let chapter_count = paragraph_count.div_ceil(paragraphs_per_chapter);
-
-    let mut offset = 0u64;
-    let mut chapters = Vec::with_capacity(chapter_count);
-    for chapter_index in 0..chapter_count {
-        let mut blocks = Vec::with_capacity(paragraphs_per_chapter);
-        for _ in 0..paragraphs_per_chapter {
-            blocks.push(sample_paragraph(&base, offset));
-            offset += base_len + 1;
-        }
-        chapters.push(ChapterContent::from_blocks(
-            format!("第{}章", chapter_index + 1),
-            blocks,
-        ));
-    }
-    PaginatorBook::new(chapters)
-}
-
-fn novel_byte_len(book: &PaginatorBook) -> usize {
-    book.chapters
-        .iter()
-        .flat_map(|chapter| chapter.blocks.iter())
-        .map(|block| {
-            block
-                .spans()
-                .iter()
-                .map(|span| span.text.len())
-                .sum::<usize>()
-        })
-        .sum()
-}
-
-fn measure_reader_first_page(book: PaginatorBook) -> (Duration, usize, usize) {
-    let total_bytes = novel_byte_len(&book);
-    assert!(
-        total_bytes >= NOVEL_TARGET_BYTES,
-        "novel fixture must be at least 10 MiB, got {total_bytes} bytes"
-    );
-    let measurer = TextMeasurer::shared();
-    let config = LayoutConfig::new(320.0, 560.0, 18.0);
-    let anchor_chapter = book.chapter_count() / 2;
-    let anchor = ReadingAnchor::new(
-        anchor_chapter,
-        book.chapters[anchor_chapter].start_char_offset,
-    );
-    // Warm the shared CJK/Latin width catalog before timing (mirrors opening
-    // the reader after the app's font service is already initialized).
-    let _ = measurer.width('中', TextStyle::default(), config.font_size);
-    let _ = measurer.width('A', TextStyle::default(), config.font_size);
-
-    let started = Instant::now();
-    let paginator = Paginator::open_with_measurer(Arc::new(book), config, anchor, measurer);
-    let elapsed = started.elapsed();
-    let page = paginator.current_page();
-    let lines = page.as_ref().map(|page| page.lines.len()).unwrap_or(0);
-    assert!(
-        page.is_some(),
-        "first reader page must be ready after opening the novel"
-    );
-    (elapsed, total_bytes, lines)
 }
 
 fn main() {
@@ -220,28 +128,6 @@ fn main() {
     println!(
         "[bench] [PASS] L1 cold start with {loaded_books} books: {cold_start_ms:.2} ms <= {} ms (columns={columns})",
         L1_COLD_START_BUDGET.as_millis()
-    );
-
-    let novel = build_ten_megabyte_novel();
-    let fixture_reader_ms = fixture_started.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "[bench] fixture: novel_chapters={} fixture_elapsed_ms={fixture_reader_ms:.2}",
-        novel.chapter_count()
-    );
-    let (reader_first_page, novel_bytes, lines) = measure_reader_first_page(novel);
-    let reader_ms = reader_first_page.as_secs_f64() * 1000.0;
-    println!("[bench] metric: reader_first_page_ms={reader_ms:.2}");
-    println!("[bench] metric: novel_bytes={novel_bytes}");
-    if reader_first_page > READER_FIRST_PAGE_BUDGET {
-        eprintln!(
-            "[bench] [FAIL] 10 MB novel first page {reader_ms:.2} ms exceeds {} ms",
-            READER_FIRST_PAGE_BUDGET.as_millis()
-        );
-        std::process::exit(1);
-    }
-    println!(
-        "[bench] [PASS] 10 MB novel first page ({novel_bytes} bytes, {lines} lines): {reader_ms:.2} ms <= {} ms",
-        READER_FIRST_PAGE_BUDGET.as_millis()
     );
     println!("[bench] [PASS] library_bench thresholds satisfied");
 }

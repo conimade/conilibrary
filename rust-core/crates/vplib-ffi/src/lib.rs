@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "library")]
 pub mod android_jni;
 pub mod dto;
+#[cfg(feature = "reader")]
 pub mod reader_bridge;
 pub use dto::*;
 
@@ -28,6 +30,7 @@ pub fn android_material_cache_dir(context_cache_dir: &str) -> PathBuf {
 /// default, `desktop` for high-resolution devices). Failures are reported as
 /// plain strings so the Kotlin caller can log and continue with fallback
 /// rendering instead of crashing.
+#[cfg(feature = "library")]
 pub fn load_android_library_materials(
     context_cache_dir: &str,
     quality: &str,
@@ -36,6 +39,15 @@ pub fn load_android_library_materials(
     let preset = vplib_renderer::MaterialPreset::parse(quality);
     vplib_renderer::load_or_bake_materials_preset(&cache_dir, preset)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(not(feature = "library"))]
+pub fn load_android_library_materials(
+    context_cache_dir: &str,
+    quality: &str,
+) -> Result<(), String> {
+    let _ = (context_cache_dir, quality);
+    Err("vplib library feature is not enabled".to_string())
 }
 
 /// Active UniFFI runtime object exposed to Kotlin as `VplibRuntime`.
@@ -116,15 +128,31 @@ impl VplibRuntime {
         code_block_wrap: bool,
         show_code_line_numbers: bool,
     ) -> ReaderBookDto {
-        reader_bridge::load_reader_book(
-            &file_path,
-            viewport_width,
-            viewport_height,
-            font_size,
-            line_height,
-            code_block_wrap,
-            show_code_line_numbers,
-        )
+        #[cfg(feature = "reader")]
+        {
+            return reader_bridge::load_reader_book(
+                &file_path,
+                viewport_width,
+                viewport_height,
+                font_size,
+                line_height,
+                code_block_wrap,
+                show_code_line_numbers,
+            );
+        }
+        #[cfg(not(feature = "reader"))]
+        {
+            let _ = (
+                file_path,
+                viewport_width,
+                viewport_height,
+                font_size,
+                line_height,
+                code_block_wrap,
+                show_code_line_numbers,
+            );
+            reader_feature_disabled()
+        }
     }
 
     /// Cached variant of [`Self::load_reader_book`] using the host-provided
@@ -141,16 +169,33 @@ impl VplibRuntime {
         code_block_wrap: bool,
         show_code_line_numbers: bool,
     ) -> ReaderBookDto {
-        reader_bridge::load_reader_book_cached(
-            &file_path,
-            &cache_dir,
-            viewport_width,
-            viewport_height,
-            font_size,
-            line_height,
-            code_block_wrap,
-            show_code_line_numbers,
-        )
+        #[cfg(feature = "reader")]
+        {
+            return reader_bridge::load_reader_book_cached(
+                &file_path,
+                &cache_dir,
+                viewport_width,
+                viewport_height,
+                font_size,
+                line_height,
+                code_block_wrap,
+                show_code_line_numbers,
+            );
+        }
+        #[cfg(not(feature = "reader"))]
+        {
+            let _ = (
+                file_path,
+                cache_dir,
+                viewport_width,
+                viewport_height,
+                font_size,
+                line_height,
+                code_block_wrap,
+                show_code_line_numbers,
+            );
+            reader_feature_disabled()
+        }
     }
 
     pub fn register_event_callback(&self, callback: Box<dyn LibraryEventCallback>) -> u64 {
@@ -242,6 +287,17 @@ impl VplibRuntime {
         let dto = TextSelectionDto::from_reader_selection(book_id, selection);
         self.emit_text_selected(dto.clone());
         dto
+    }
+}
+
+#[cfg(not(feature = "reader"))]
+fn reader_feature_disabled() -> ReaderBookDto {
+    ReaderBookDto {
+        title: String::new(),
+        author: String::new(),
+        format: String::new(),
+        error: "vplib reader feature is not enabled".to_string(),
+        pages: Vec::new(),
     }
 }
 
