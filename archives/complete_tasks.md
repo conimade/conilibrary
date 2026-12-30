@@ -887,3 +887,15 @@
 - [x] **T-V2-16：全链路端到端验证与文档同步更新**
   - **完成**：`README.md` 目录结构与构建目标说明更新为 V2.0（`core-common`/`app-library`/`app-reader`、`vplib-common`、`vplib-desktop-reader`、`installer/`、`docs/V2.0`）；`AGENTS.md` 导航索引将 `docs/V2.0/PRD.md` 与 `docs/V2.0/TECH_SPEC.md` 设为当前唯一真实来源，V1.1 文档标注为历史参考。
   - **验证**：Rust：`cargo test -p vplib-ffi -j 1` 20 项通过（V2.0 前序任务已跑过 `cargo test --workspace -j 1` 全绿）；Android：`:core-common:testDebugUnitTest` 全绿，`:app-library:assembleDebug :app-reader:assembleDebug` 通过；Windows 安装包此前已生成 `dist/ConiLibrary-V2.0-Setup.exe`。**未执行**的实机/带窗验证：NSIS 四种组件组合静默安装/卸载、Windows 双开窗口 500ms 丝带同步与唤起居中点击、Android 双 APK 真机/模拟器独立运行与跨包 Intent/ContentProvider 联动（环境无真机/模拟器且会改动本机安装与数据）。
+
+- [x] **T-V2-17：Windows/Android 内置 `fonts/` 文津宋体并设为默认字体**
+  - **完成**：Windows 构建脚本 `scripts/build-v2.ps1` 将仓库根 `fonts/*` 复制到 `dist/staging/common/assets/fonts/`，由既有 NSIS 递归打包 `common/assets`；`vplib-desktop` 与 `vplib-desktop-reader` 的 egui 字体安装优先加载 `common/assets/fonts/WenJinMinchoP{0,2,3}-Regular.ttf` 并把 P0 设为比例字体首选，缺失时回退系统 CJK 字体；`vplib-reader` 的 cosmic-text 默认 serif/sans 家族首选文津宋体，`vplib-renderer` 书脊栅格化优先查找内置 P0 字体；Android `core-common` 将根 `fonts` 加入共享 assets，Reader 内置字体列表首位新增默认“文津宋体”，Compose 通过 `Font(path, assetManager)` 加载三平面字体，两个 App 的主题与阅读页均默认使用文津宋体，并保留系统/导入字体选项及既有用户字体偏好。
+  - **验证**：`cargo check --workspace`、`cargo test --workspace -j 2`；`./gradlew testDebugUnitTest`；`ReaderFontStoreSettingsTest` 校验三个字体资产随 APK 打包且默认字体 ID 为 `bundled:wenjin`。
+
+- [x] **T-V2-18：修复 Android 打开 EPUB 提示“Rust 排版引擎未初始化”**
+  - **完成**：`app-library` 与 `app-reader` 的 `jniLibs/arm64-v8a/` 均补齐 `libc++_shared.so`，并在 `scripts/build-rust.ps1` / `scripts/build-rust.sh` 构建后自动从 Android NDK sysroot 复制 `libc++_shared.so` 到对应 App 的 `jniLibs/<abi>/`，防止后续重新编译 `.so` 后再次遗漏；两个 App 的 `VplibRuntime` 均在真机成功初始化（`api_version=1.1.0`），EPUB 阅读入口正常。
+  - **验证**：`./gradlew testDebugUnitTest`、`:app-library:assembleDebug`、`:app-reader:assembleDebug` 通过；APK 检查确认 `lib/arm64-v8a/libc++_shared.so` 已打包；在 GM1910 真机安装并启动两个 App，logcat 均输出 `VplibRuntime initialized api_version=1.1.0 callback=1`（ConiReader 为 `ConiReader initialized api_version=1.1.0 callback=1`），并验证 ConiReader 可打开 EPUB 样本。
+
+- [x] **T-V2-19：Windows ConiReader 与 ConiLibrary 支持选择字体**
+  - **完成**：ConiReader 阅读设置面板新增“阅读字体”下拉选择器，列出内置“文津宋体（内置）”及本机 Windows 已安装字体族；切换字体时按当前 `chapter_index + char_offset` 锚点重建 `TextMeasurer`/`Paginator` 重新分页，正文使用独立 egui 字体族渲染，工具栏/目录保持默认字体；选择写入 `reader_settings.json` 的可选 `font_family` 字段（`#[serde(default)]`，旧文件无损读取）。ConiLibrary 设置窗口新增“界面字体”选择器，选择写入 `window_state.json` 的可选 `ui_font_family` 字段并立即重装 egui 字体，保留既有窗口几何/全屏字段。两处均支持缺失/损坏字体自动回退内置文津宋体且不崩溃。
+  - **验证**：`cargo check --workspace`、`cargo test --workspace -j 2` 全部通过；新增 `font_family_selection_persists_reflows_and_falls_back_for_missing_font` 与 `window_state` 兼容旧 JSON 测试通过。

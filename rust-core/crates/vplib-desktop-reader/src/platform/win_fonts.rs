@@ -178,6 +178,11 @@ impl SystemFontCatalog {
         select_preferred_cjk_font(&self.database, PREFERRED_CJK_FAMILIES)
     }
 
+    /// Resolves a specific installed family (English or localized name).
+    pub fn select_family(&self, family: &str) -> Option<SystemCjkFont> {
+        select_font_family(&self.database, family)
+    }
+
     /// Lists all installed family names sorted and de-duplicated. Primarily
     /// useful for diagnostics and overlay font pickers.
     pub fn available_families(&self) -> Vec<String> {
@@ -237,6 +242,44 @@ pub fn select_preferred_cjk_font(
         });
     }
     None
+}
+
+/// Resolves one specific installed family to raw font bytes.
+pub fn select_font_family(database: &Database, family: &str) -> Option<SystemCjkFont> {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let families = [Family::Name(trimmed)];
+    let query = Query {
+        families: &families,
+        weight: fontdb::Weight::NORMAL,
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    };
+    let face_id = database.query(&query)?;
+    let face = database.face(face_id)?;
+    let resolved_family = face
+        .families
+        .first()
+        .map(|(family, _)| family.clone())
+        .unwrap_or_else(|| trimmed.to_owned());
+    let source_path = match &face.source {
+        Source::File(path) => Some(path.clone()),
+        _ => None,
+    };
+    let (data, face_index) =
+        database.with_face_data(face_id, |bytes, index| (bytes.to_vec(), index))?;
+    if data.is_empty() {
+        return None;
+    }
+    Some(SystemCjkFont {
+        family: resolved_family,
+        preferred_family: trimmed.to_owned(),
+        data,
+        face_index,
+        source_path,
+    })
 }
 
 /// Convenience helper: scans system fonts and returns the best CJK face.

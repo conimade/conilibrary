@@ -168,6 +168,7 @@ impl DesktopApp {
         let mut overlay_state = OverlayState::default();
         overlay_state.material_preset = material_preset;
         overlay_state.material_bake_pending = true;
+        overlay_state.ui_font_family = state.ui_font_family.clone();
         Ok(Self {
             window: None,
             state,
@@ -349,6 +350,7 @@ impl DesktopApp {
             OverlayAction::OpenSyncDialog => self.open_sync_dialog(&window),
             OverlayAction::OpenSettings => {
                 self.overlay_state.open_settings();
+                self.overlay_state.ensure_available_ui_fonts();
                 window.request_redraw();
             }
             OverlayAction::RequestImport => {
@@ -363,7 +365,25 @@ impl DesktopApp {
             OverlayAction::SetMaterialPreset(preset) => {
                 self.set_material_preset(preset, &window);
             }
+            OverlayAction::SetUiFontFamily(family) => {
+                self.set_ui_font_family(family, &window);
+            }
         }
+    }
+
+    fn set_ui_font_family(&mut self, family: Option<String>, window: &Window) {
+        let normalized = family
+            .map(|family| family.trim().to_owned())
+            .filter(|family| !family.is_empty());
+        if self.state.ui_font_family == normalized
+            && self.overlay_state.ui_font_family == normalized
+        {
+            return;
+        }
+        self.state.ui_font_family = normalized.clone();
+        self.overlay_state.ui_font_family = normalized;
+        self.capture_and_save();
+        window.request_redraw();
     }
 
     fn submit_sync_command(&mut self, command: SyncCommand) -> Result<(), String> {

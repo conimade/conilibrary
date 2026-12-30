@@ -45,6 +45,11 @@ pub struct WindowState {
     /// Whether the window was in borderless fullscreen mode.
     #[serde(default)]
     pub fullscreen: bool,
+    /// Optional installed Windows font family selected for ConiLibrary UI
+    /// chrome; `None` keeps the bundled WenJin Mincho default. Older JSON
+    /// files without this field load losslessly with `None`.
+    #[serde(default)]
+    pub ui_font_family: Option<String>,
 }
 
 impl Default for WindowState {
@@ -55,6 +60,7 @@ impl Default for WindowState {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             fullscreen: false,
+            ui_font_family: None,
         }
     }
 }
@@ -86,6 +92,10 @@ impl WindowState {
                 DEFAULT_HEIGHT
             };
         }
+        self.ui_font_family = self
+            .ui_font_family
+            .map(|family| family.trim().to_owned())
+            .filter(|family| !family.is_empty());
         self
     }
 
@@ -332,6 +342,7 @@ mod tests {
             width: 1360.0,
             height: 910.0,
             fullscreen: false,
+            ui_font_family: None,
         }
         .sanitized();
         assert_eq!(minimized.x, None);
@@ -343,6 +354,7 @@ mod tests {
             width: 1360.0,
             height: 910.0,
             fullscreen: false,
+            ui_font_family: None,
         };
         state.capture_windowed_geometry(
             Some(PhysicalPosition::new(-32000, -32000)),
@@ -366,6 +378,7 @@ mod tests {
             width: 1600.0,
             height: 1000.0,
             fullscreen: true,
+            ui_font_family: Some("Microsoft YaHei".to_owned()),
         };
         store.save(&first).unwrap();
         assert_eq!(store.load(), first);
@@ -377,6 +390,7 @@ mod tests {
             width: 1360.0,
             height: 910.0,
             fullscreen: false,
+            ui_font_family: None,
         };
         store.save(&second).unwrap();
         assert_eq!(store.load(), second);
@@ -391,6 +405,14 @@ mod tests {
 
         std::fs::write(&path, b"{ not valid json").unwrap();
         assert_eq!(store.load(), WindowState::default());
+
+        // Legacy files without `ui_font_family` still load losslessly.
+        let legacy = r#"{"width":1360.0,"height":910.0,"fullscreen":false}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.ui_font_family, None);
+        assert_eq!(loaded.width, 1360.0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
     }
 
     #[test]

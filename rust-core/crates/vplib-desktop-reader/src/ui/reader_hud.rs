@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Pos2, Stroke, Vec2};
+use egui::{
+    Align2, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Id, Pos2, Stroke, Vec2,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -33,7 +35,8 @@ use vplib_reader::{
     PageContent, PageLayout, PageRenderPlan, PageSpreadMode, Paginator, PaginatorBook,
     ReaderChrome, ReaderTextSelection, ReaderTheme, ReadingAnchor, Rect, RgbaColor,
     SelectionController, SelectionHandle, SelectionRange, SelectionState, SelectionVisual,
-    SpreadSide, SpreadViewport, TextAlign, TextRole, WavyUnderlineRange, spread_pair_for_page,
+    SpreadSide, SpreadViewport, TextAlign, TextMeasurer, TextRole, WavyUnderlineRange,
+    spread_pair_for_page,
 };
 
 use crate::db::{BookmarkEntity, Database, DbError, NoteEntity};
@@ -84,17 +87,27 @@ pub fn default_reader_cache_dir() -> PathBuf {
 }
 pub const DEFAULT_CODE_BLOCK_WRAP: bool = true;
 pub const DEFAULT_SHOW_CODE_LINE_NUMBERS: bool = false;
+/// UI label for the bundled WenJin Mincho reading font (the default choice).
+pub const BUNDLED_READER_FONT_LABEL: &str = "文津宋体（内置）";
+/// egui family name used exclusively for reader page prose so the HUD chrome
+/// keeps its default font while the user-selected reading font applies only
+/// to book text.
+pub const READER_PAGE_FONT_FAMILY: &str = "conireader-page-font";
 
 /// Reader typography/interaction toggles persisted across sessions.
 ///
 /// Missing fields in older JSON files fall back to the struct defaults
-/// (`code_block_wrap = true`, `show_code_line_numbers = false`) without
-/// rewriting or discarding the existing fields, so migration is lossless.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// (`code_block_wrap = true`, `show_code_line_numbers = false`,
+/// `font_family = None` / bundled WenJin) without rewriting or discarding the
+/// existing fields, so migration is lossless.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReaderSettings {
     pub code_block_wrap: bool,
     pub show_code_line_numbers: bool,
+    /// Installed system font family selected for book body text; `None`
+    /// selects the bundled WenJin Mincho default.
+    pub font_family: Option<String>,
 }
 
 impl Default for ReaderSettings {
@@ -102,14 +115,109 @@ impl Default for ReaderSettings {
         Self {
             code_block_wrap: DEFAULT_CODE_BLOCK_WRAP,
             show_code_line_numbers: DEFAULT_SHOW_CODE_LINE_NUMBERS,
+            font_family: None,
         }
     }
 }
 
 impl ReaderSettings {
-    pub fn sanitized(self) -> Self {
+    pub fn sanitized(mut self) -> Self {
+        self.font_family = self
+            .font_family
+            .map(|family| family.trim().to_owned())
+            .filter(|family| !family.is_empty());
         self
     }
+}
+
+fn resolve_reader_font(family: &str) -> Option<crate::platform::win_fonts::SystemCjkFont> {
+    let family = family.trim();
+    if family.is_empty() {
+        return None;
+    }
+    crate::platform::win_fonts::SystemFontCatalog::load().select_family(family)
+}
+
+/// Installs bundled WenJin Mincho for egui chrome plus an optional installed
+/// system family as the dominant face of the dedicated reader page font
+/// family. Missing/corrupt selections fall back to bundled WenJin.
+pub fn install_reader_fonts(ctx: &Context, selected_reader_font: Option<&str>) {
+    let bundled = vplib_reader::load_bundled_cjk_fonts(vplib_reader::default_asset_locator());
+    let mut definitions = FontDefinitions::default();
+    let mut bundled_names = Vec::new();
+    if !bundled.is_empty() {
+        let names = [
+            "conireader-wenjin-p0",
+            "conireader-wenjin-p2",
+            "conireader-wenjin-p3",
+        ];
+        for (index, data) in bundled.into_iter().enumerate().take(names.len()) {
+            let name = names[index];
+            definitions
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_owned(data)));
+            bundled_names.push(name.to_owned());
+        }
+        let proportional = definitions
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default();
+        for name in bundled_names.iter().rev() {
+            proportional.insert(0, name.clone());
+        }
+        definitions
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .extend(bundled_names.iter().cloned());
+    } else if let Some(font) = crate::load_fast_system_cjk_font(Instant::now())
+        .or_else(crate::platform::win_fonts::load_system_cjk_font)
+    {
+        let mut data = FontData::from_owned(font.data);
+        data.index = font.face_index;
+        definitions
+            .font_data
+            .insert("conireader-cjk".to_owned(), Arc::new(data));
+        for font_family in [FontFamily::Proportional, FontFamily::Monospace] {
+            definitions
+                .families
+                .entry(font_family)
+                .or_default()
+                .push("conireader-cjk".to_owned());
+        }
+        bundled_names.push("conireader-cjk".to_owned());
+    }
+
+    let mut selected_name = None;
+    if let Some(font) = selected_reader_font.and_then(resolve_reader_font) {
+        let mut data = FontData::from_owned(font.data);
+        data.index = font.face_index;
+        let name = "conireader-selected-reading-font".to_owned();
+        definitions
+            .font_data
+            .insert(name.clone(), Arc::new(data));
+        selected_name = Some(name);
+    }
+
+    let mut page_fonts = Vec::new();
+    if let Some(name) = selected_name {
+        page_fonts.push(name);
+    }
+    page_fonts.extend(bundled_names);
+    if page_fonts.is_empty() {
+        if let Some(proportional) = definitions
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+        {
+            page_fonts = proportional;
+        }
+    }
+    definitions.families.insert(
+        FontFamily::Name(READER_PAGE_FONT_FAMILY.into()),
+        page_fonts,
+    );
+    ctx.set_fonts(definitions);
 }
 
 /// Errors produced while persisting reader settings.
@@ -452,6 +560,11 @@ pub struct ReaderHud {
     settings: ReaderSettings,
     /// Optional atomic JSON store; when attached every toggle persists there.
     settings_store: Option<ReaderSettingsStore>,
+    /// Last reading font family registered into egui; `None` forces one
+    /// registration on the first frame.
+    reader_ui_font_installed: Option<Option<String>>,
+    /// Lazily scanned Windows font families shown by the settings picker.
+    available_fonts: Option<Vec<String>>,
     /// Explicit derived-cache directory for EPUB/TXT parse results.
     reader_cache_dir: PathBuf,
     /// GPU textures for decoded EPUB images keyed like `ReaderSession::image_sources`.
@@ -494,6 +607,8 @@ impl ReaderHud {
             pending_clipboard: None,
             settings: ReaderSettings::default(),
             settings_store: None,
+            reader_ui_font_installed: None,
+            available_fonts: None,
             reader_cache_dir: default_reader_cache_dir(),
             image_textures: std::collections::HashMap::new(),
             press_origin: None,
@@ -540,7 +655,78 @@ impl ReaderHud {
 
     /// Current persisted reader display settings.
     pub fn settings(&self) -> ReaderSettings {
-        self.settings
+        self.settings.clone()
+    }
+
+    /// Current selected reading font family (`None` = bundled WenJin).
+    pub fn font_family(&self) -> Option<&str> {
+        self.settings.font_family.as_deref()
+    }
+
+    /// Records that the host already installed `family` into the egui context
+    /// so the first draw does not register the same fonts twice.
+    pub fn mark_reader_fonts_installed(&mut self, family: Option<&str>) {
+        self.reader_ui_font_installed = Some(family.map(str::to_owned));
+    }
+
+    /// Selects a reading font family (empty/`None` restores bundled WenJin),
+    /// reloading the paginator at the exact current anchor when a book is
+    /// open, then persists the choice in `reader_settings.json`.
+    pub fn set_font_family(&mut self, family: Option<&str>) {
+        let requested = family
+            .map(str::trim)
+            .filter(|family| !family.is_empty())
+            .map(str::to_owned);
+        let resolved = requested.as_deref().and_then(resolve_reader_font);
+        let effective = match (&requested, &resolved) {
+            (Some(_), Some(font)) => Some(font.family.clone()),
+            (Some(missing), None) => {
+                self.status = Some(format!(
+                    "未找到字体“{missing}”，已回退为{BUNDLED_READER_FONT_LABEL}"
+                ));
+                None
+            }
+            (None, _) => None,
+        };
+        let changed = self.settings.font_family != effective;
+        self.settings.font_family = effective.clone();
+        if !changed {
+            return;
+        }
+        self.reader_ui_font_installed = None;
+        self.reset_zoom_view();
+        if let Some(session) = self.session.as_mut() {
+            let measurer = resolved
+                .map(|font| TextMeasurer::with_custom_font(font.family, font.data))
+                .unwrap_or_else(TextMeasurer::shared);
+            let anchor = session.paginator.current_anchor();
+            let config = session.layout.layout_config().clone();
+            let paginator = Paginator::open_with_measurer(
+                session.book.clone(),
+                config,
+                anchor,
+                measurer,
+            );
+            session.paginator = paginator;
+            session.selection = None;
+            session.code_pan_x = 0.0;
+            session.code_pan_drag = None;
+            let label = effective
+                .as_deref()
+                .unwrap_or(BUNDLED_READER_FONT_LABEL);
+            session.notice = Some(format!("阅读字体：{label}"));
+        }
+        if changed {
+            self.persist_reader_settings();
+        }
+    }
+
+    fn ensure_available_fonts(&mut self) {
+        if self.available_fonts.is_none() {
+            let families = crate::platform::win_fonts::SystemFontCatalog::load()
+                .available_families();
+            self.available_fonts = Some(families);
+        }
     }
 
     /// Toggles character-level code wrapping vs single-line horizontal pan.
@@ -838,10 +1024,18 @@ impl ReaderHud {
             DEFAULT_READER_FONT_SIZE,
         );
         let book_arc = Arc::new(paginator_book);
-        let paginator = Paginator::open(
+        let measurer = self
+            .settings
+            .font_family
+            .as_deref()
+            .and_then(resolve_reader_font)
+            .map(|font| TextMeasurer::with_custom_font(font.family, font.data))
+            .unwrap_or_else(TextMeasurer::shared);
+        let paginator = Paginator::open_with_measurer(
             book_arc.clone(),
             layout.layout_config().clone(),
             ReadingAnchor::new(chapter_index, char_offset),
+            measurer,
         );
         let notes: Vec<NoteEntity> = database
             .load_notes()?
@@ -1132,6 +1326,7 @@ impl ReaderHud {
     /// Opens the reading-settings page inside the TOC panel.
     pub fn open_reader_settings(&mut self) {
         if self.session.is_some() {
+            self.ensure_available_fonts();
             self.menu_visible = true;
             self.settings_visible = true;
         }
@@ -2135,6 +2330,7 @@ enum ReaderPanelAction {
     CloseSettings,
     CloseMenu,
     JumpToChapter(usize),
+    SelectFont(Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -2165,6 +2361,8 @@ struct ReaderFrameSnapshot {
     font_size: f32,
     code_block_wrap: bool,
     show_code_line_numbers: bool,
+    font_family: Option<String>,
+    available_fonts: Vec<String>,
     bookmarked: bool,
     has_session: bool,
     menu_visible: bool,
@@ -2190,6 +2388,12 @@ impl ReaderHud {
             font_size: DEFAULT_READER_FONT_SIZE,
             code_block_wrap: self.settings.code_block_wrap,
             show_code_line_numbers: self.settings.show_code_line_numbers,
+            font_family: self.settings.font_family.clone(),
+            available_fonts: if self.settings_visible {
+                self.available_fonts.clone().unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             bookmarked: false,
             has_session: false,
             menu_visible: self.menu_visible,
@@ -2323,6 +2527,11 @@ impl ReaderHud {
     /// UI clicks are applied immediately against `database`.
     pub fn draw(&mut self, ctx: &Context, database: &mut Database, device_id: &str) {
         self.ui_regions.clear();
+        let font_key = self.settings.font_family.clone();
+        if self.reader_ui_font_installed.as_ref() != Some(&font_key) {
+            install_reader_fonts(ctx, font_key.as_deref());
+            self.reader_ui_font_installed = Some(font_key);
+        }
         if let Some(text) = self.pending_clipboard.take() {
             ctx.copy_text(text);
         }
@@ -2677,6 +2886,51 @@ impl ReaderHud {
                             });
                             ui.add_space(10.0);
                             ui.label(
+                                egui::RichText::new("阅读字体")
+                                    .strong()
+                                    .color(Color32::from_rgb(236, 222, 194)),
+                            );
+                            ui.add_space(4.0);
+                            let current_font_label = snapshot
+                                .font_family
+                                .as_deref()
+                                .unwrap_or(BUNDLED_READER_FONT_LABEL);
+                            egui::ComboBox::from_id_salt("conireader_reader_font")
+                                .width(panel_width)
+                                .selected_text(current_font_label)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            snapshot.font_family.is_none(),
+                                            BUNDLED_READER_FONT_LABEL,
+                                        )
+                                        .clicked()
+                                    {
+                                        panel_actions.push(ReaderPanelAction::SelectFont(None));
+                                    }
+                                    egui::ScrollArea::vertical()
+                                        .max_height(220.0)
+                                        .show(ui, |ui| {
+                                            for family in &snapshot.available_fonts {
+                                                let selected = snapshot
+                                                    .font_family
+                                                    .as_deref()
+                                                    == Some(family.as_str());
+                                                if ui
+                                                    .selectable_label(selected, family)
+                                                    .clicked()
+                                                {
+                                                    panel_actions.push(
+                                                        ReaderPanelAction::SelectFont(Some(
+                                                            family.clone(),
+                                                        )),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                            ui.add_space(10.0);
+                            ui.label(
                                 egui::RichText::new("代码显示")
                                     .strong()
                                     .color(Color32::from_rgb(236, 222, 194)),
@@ -2860,6 +3114,7 @@ impl ReaderHud {
             match action {
                 ReaderPanelAction::OpenSettings => {
                     if self.session.is_some() {
+                        self.ensure_available_fonts();
                         self.menu_visible = true;
                         self.settings_visible = true;
                     }
@@ -2870,6 +3125,10 @@ impl ReaderHud {
                 }
                 ReaderPanelAction::JumpToChapter(chapter_index) => {
                     self.jump_to_chapter(chapter_index);
+                }
+                ReaderPanelAction::SelectFont(family) => {
+                    self.set_font_family(family.as_deref());
+                    self.settings_visible = true;
                 }
             }
         }
@@ -3087,7 +3346,7 @@ fn paint_page_plan(
         let family = if monospace {
             FontFamily::Monospace
         } else {
-            FontFamily::Proportional
+            FontFamily::Name(READER_PAGE_FONT_FAMILY.into())
         };
         if line.role == TextRole::CodeLineNumber {
             // Right-align line numbers against the gutter edge (`max_width`
@@ -4097,12 +4356,14 @@ func main() {
         let first = ReaderSettings {
             code_block_wrap: false,
             show_code_line_numbers: true,
+            font_family: Some("Microsoft YaHei".to_owned()),
         };
         store.save(&first).unwrap();
         assert_eq!(store.load(), first);
         let second = ReaderSettings {
             code_block_wrap: true,
             show_code_line_numbers: false,
+            font_family: None,
         };
         store.save(&second).unwrap();
         assert_eq!(store.load(), second);
@@ -4117,7 +4378,63 @@ func main() {
         let loaded = store.load();
         assert!(!loaded.code_block_wrap);
         assert!(!loaded.show_code_line_numbers);
+        assert_eq!(loaded.font_family, None);
         assert_eq!(fs::read_to_string(store.path()).unwrap(), partial);
+    }
+
+    #[test]
+    fn font_family_selection_persists_reflows_and_falls_back_for_missing_font() {
+        let mut fixture = setup_code_reader(
+            "第一段中文正文，用于验证字体切换后阅读锚点保持不变。\n第二段中文正文。",
+            None,
+            [800.0, 900.0],
+        );
+        let store = fixture.store.clone();
+        let hud = &mut fixture.hud;
+        assert_eq!(hud.font_family(), None);
+        let anchor_before = hud.session_summary().unwrap();
+
+        // Invalid/missing family falls back to bundled WenJin and clears the
+        // stored selection instead of panicking during pagination.
+        hud.set_font_family(Some("__ConiLibraryMissingFont__"));
+        assert_eq!(hud.font_family(), None);
+        assert_eq!(store.load().font_family, None);
+        let anchor_after = hud.session_summary().unwrap();
+        assert_eq!(anchor_after.chapter_index, anchor_before.chapter_index);
+        assert_eq!(anchor_after.char_offset, anchor_before.char_offset);
+
+        // On Windows, pick an installed family and verify anchor preservation
+        // plus persistence; on other hosts only the fallback path is checked.
+        #[cfg(target_os = "windows")]
+        {
+            let families = crate::platform::win_fonts::SystemFontCatalog::load()
+                .available_families();
+            if let Some(family) = families
+                .iter()
+                .find(|family| family.contains("SimSun") || family.contains("宋体"))
+                .cloned()
+                .or_else(|| families.into_iter().next())
+            {
+                hud.set_font_family(Some(&family));
+                let selected = hud.font_family().unwrap_or_default();
+                assert!(!selected.is_empty());
+                assert_eq!(store.load().font_family.as_deref(), Some(selected));
+                let anchor_selected = hud.session_summary().unwrap();
+                assert_eq!(anchor_selected.chapter_index, anchor_before.chapter_index);
+                assert_eq!(anchor_selected.char_offset, anchor_before.char_offset);
+                assert!(hud
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .paginator
+                    .wait_for_chapter(anchor_selected.chapter_index)
+                    .is_some());
+            }
+        }
+
+        hud.set_font_family(None);
+        assert_eq!(hud.font_family(), None);
+        assert_eq!(store.load().font_family, None);
     }
 
     #[test]

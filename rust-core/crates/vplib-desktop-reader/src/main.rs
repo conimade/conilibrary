@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, Context, FontData, FontDefinitions, FontFamily, Frame, RichText};
+use egui::{Align2, Color32, Context, Frame, RichText};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
@@ -118,29 +118,6 @@ fn load_fast_system_cjk_font(started: Instant) -> Option<platform::win_fonts::Sy
     None
 }
 
-/// Loads a system CJK font into egui without bundling font files.
-fn install_system_cjk_font(ctx: &Context, started: Instant) {
-    let Some(font) = load_fast_system_cjk_font(started)
-        .or_else(platform::win_fonts::load_system_cjk_font)
-    else {
-        return;
-    };
-    let mut definitions = FontDefinitions::default();
-    let mut data = FontData::from_owned(font.data);
-    data.index = font.face_index;
-    definitions
-        .font_data
-        .insert("conireader-cjk".to_owned(), Arc::new(data));
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        definitions
-            .families
-            .entry(family)
-            .or_default()
-            .push("conireader-cjk".to_owned());
-    }
-    ctx.set_fonts(definitions);
-}
-
 /// Streams a file through BLAKE3 without loading it fully into memory.
 fn hash_file(path: &Path) -> Result<String, String> {
     use std::io::Read;
@@ -225,7 +202,13 @@ impl ConiReaderApp {
         ));
         let context = Context::default();
         context.set_visuals(egui::Visuals::light());
-        install_system_cjk_font(&context, started);
+        let initial_font_family = hud.font_family().map(str::to_owned);
+        ui::reader_hud::install_reader_fonts(&context, initial_font_family.as_deref());
+        hud.mark_reader_fonts_installed(initial_font_family.as_deref());
+        eprintln!(
+            "[ConiReader] CJK fonts ready in {} ms",
+            started.elapsed().as_millis()
+        );
         let mut app = Self {
             started,
             window: None,

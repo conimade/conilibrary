@@ -34,6 +34,7 @@ pub enum OverlayAction {
     Sync(SyncDialogAction),
     /// Switches the PBR material tier at runtime (T49).
     SetMaterialPreset(vplib_renderer::MaterialPreset),
+    SetUiFontFamily(Option<String>),
 }
 
 /// Snapshot of host state rendered by the overlay.
@@ -50,6 +51,10 @@ pub struct OverlayState {
     pub material_preset: vplib_renderer::MaterialPreset,
     /// True while a material preset bake/cache load is running off-thread.
     pub material_bake_pending: bool,
+    /// Selected ConiLibrary UI font family (`None` = bundled WenJin).
+    pub ui_font_family: Option<String>,
+    /// Lazily scanned installed Windows font families for the picker.
+    pub available_ui_fonts: Vec<String>,
     pub status_message: Option<String>,
     /// Service-desk search field state (query, search scope, focus request).
     pub search: ServiceDeskState,
@@ -103,6 +108,14 @@ impl OverlayState {
         self.status_message = None;
     }
 
+    /// Scans the Windows font catalog once for the settings font picker.
+    pub fn ensure_available_ui_fonts(&mut self) {
+        if self.available_ui_fonts.is_empty() {
+            self.available_ui_fonts = crate::platform::win_fonts::SystemFontCatalog::load()
+                .available_families();
+        }
+    }
+
     /// Closes the sync panel (the background worker keeps syncing).
     pub fn close_sync(&mut self) {
         self.sync_open = false;
@@ -142,6 +155,8 @@ impl Default for OverlayState {
             storage: StorageLocations::default(),
             material_preset: vplib_renderer::MaterialPreset::HighPbr,
             material_bake_pending: false,
+            ui_font_family: None,
+            available_ui_fonts: Vec::new(),
             status_message: None,
             search: ServiceDeskState::default(),
             category_panel: CategoryPanelState::default(),
@@ -165,25 +180,87 @@ pub enum OverlayRenderError {
     Surface(wgpu::SurfaceError),
 }
 
-/// Loads an available system CJK font as an egui fallback so Chinese labels
-/// render crisply without bundling a multi-megabyte font in the executable.
-pub fn install_system_cjk_font(ctx: &Context) {
-    let Some(font) = crate::platform::win_fonts::load_system_cjk_font() else {
-        return;
-    };
-
+/// Loads the bundled common/assets WenJin Mincho fonts as the default egui
+/// font, optionally placing a selected installed Windows family first for UI
+/// chrome, and falling back to an available system CJK face when the common
+/// component is missing.
+pub fn install_system_cjk_font(ctx: &Context, selected_family: Option<&str>) {
+    let bundled = vplib_reader::load_bundled_cjk_fonts(vplib_reader::default_asset_locator());
     let mut definitions = FontDefinitions::default();
-    let mut data = FontData::from_owned(font.data);
-    data.index = font.face_index;
-    definitions
-        .font_data
-        .insert("conilibrary-cjk".to_owned(), Arc::new(data));
-    for font_family in [FontFamily::Proportional, FontFamily::Monospace] {
+    let mut installed = Vec::new();
+    if !bundled.is_empty() {
+        let names = [
+            "conilibrary-wenjin-p0",
+            "conilibrary-wenjin-p2",
+            "conilibrary-wenjin-p3",
+        ];
+        for (index, data) in bundled.into_iter().enumerate().take(names.len()) {
+            let name = names[index];
+            definitions
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_owned(data)));
+            installed.push(name.to_owned());
+        }
+        let proportional = definitions
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default();
+        for name in installed.iter().rev() {
+            proportional.insert(0, name.clone());
+        }
         definitions
             .families
-            .entry(font_family)
+            .entry(FontFamily::Monospace)
             .or_default()
-            .push("conilibrary-cjk".to_owned());
+            .extend(installed.iter().cloned());
+    }
+
+    let selected = selected_family.and_then(|family| {
+        let family = family.trim();
+        if family.is_empty() {
+            return None;
+        }
+        crate::platform::win_fonts::SystemFontCatalog::load().select_family(family)
+    });
+    if let Some(font) = selected {
+        let mut data = FontData::from_owned(font.data);
+        data.index = font.face_index;
+        let name = "conilibrary-selected-ui-font".to_owned();
+        definitions
+            .font_data
+            .insert(name.clone(), Arc::new(data));
+        definitions
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, name.clone());
+        if installed.is_empty() {
+            definitions
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push(name);
+        }
+        ctx.set_fonts(definitions);
+        return;
+    }
+
+    if installed.is_empty() {
+        let Some(font) = crate::platform::win_fonts::load_system_cjk_font() else {
+            return;
+        };
+        let mut data = FontData::from_owned(font.data);
+        data.index = font.face_index;
+        definitions
+            .font_data
+            .insert("conilibrary-cjk".to_owned(), Arc::new(data));
+        for font_family in [FontFamily::Proportional, FontFamily::Monospace] {
+            definitions
+                .families
+                .entry(font_family)
+                .or_default()
+                .push("conilibrary-cjk".to_owned());
+        }
     }
     ctx.set_fonts(definitions);
 }
@@ -195,6 +272,8 @@ pub struct UiOverlay {
     renderer: egui_wgpu::Renderer,
     scene: ScenePass,
     l2_spine_cache: L2SpineTextCache,
+    /// Last UI font family installed into the egui context.
+    installed_ui_font: Option<Option<String>>,
 }
 
 impl UiOverlay {
@@ -210,7 +289,7 @@ impl UiOverlay {
     ) -> Self {
         let context = Context::default();
         context.set_visuals(egui::Visuals::dark());
-        install_system_cjk_font(&context);
+        install_system_cjk_font(&context, None);
         let winit_state = egui_winit::State::new(
             context.clone(),
             egui::ViewportId::ROOT,
@@ -234,6 +313,7 @@ impl UiOverlay {
             renderer,
             scene,
             l2_spine_cache: L2SpineTextCache::default(),
+            installed_ui_font: Some(None),
         }
     }
 
@@ -262,6 +342,11 @@ impl UiOverlay {
         controller: &WorkspaceController,
         state: &mut OverlayState,
     ) -> Result<OverlayOutcome, OverlayRenderError> {
+        let desired_font = state.ui_font_family.clone();
+        if self.installed_ui_font.as_ref() != Some(&desired_font) {
+            install_system_cjk_font(&self.context, desired_font.as_deref());
+            self.installed_ui_font = Some(desired_font);
+        }
         let raw_input = self.winit_state.take_egui_input(window);
         let mut actions = Vec::new();
         let mut workspace_actions = Vec::new();
@@ -521,14 +606,20 @@ fn draw_overlay_static(
     crate::ui::sync_dialog::draw(ctx, state.sync_open, &mut state.sync, &mut sync_actions);
     actions.extend(sync_actions.into_iter().map(OverlayAction::Sync));
 
-    if let Some(preset) = crate::ui::settings_dialog::draw(
+    let settings_outcome = crate::ui::settings_dialog::draw(
         ctx,
         &mut state.settings_open,
         &state.storage,
         state.material_preset,
         state.material_bake_pending,
-    ) {
+        state.ui_font_family.as_deref(),
+        &state.available_ui_fonts,
+    );
+    if let Some(preset) = settings_outcome.material_preset {
         actions.push(OverlayAction::SetMaterialPreset(preset));
+    }
+    if let Some(font_family) = settings_outcome.ui_font_family {
+        actions.push(OverlayAction::SetUiFontFamily(font_family));
     }
 
     if let Some(dialog) = state.reader_missing.clone() {

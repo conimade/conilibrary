@@ -515,8 +515,20 @@ pub struct TextMeasurer {
 
 impl TextMeasurer {
     pub fn new() -> Self {
+        Self::new_with_user_font(None)
+    }
+
+    /// Builds a measurer that prefers `family` from the supplied font bytes
+    /// while keeping bundled and system fonts as glyph fallbacks. If the font
+    /// file does not actually contain `family`, the default bundled CJK font
+    /// remains the active family so pagination never panics.
+    pub fn with_custom_font(family: impl Into<String>, data: Vec<u8>) -> Self {
+        Self::new_with_user_font(Some((family.into(), data)))
+    }
+
+    fn new_with_user_font(user_font: Option<(String, Vec<u8>)>) -> Self {
         let mut font_system = FontSystem::new();
-        configure_system_fonts(&mut font_system);
+        configure_system_fonts_with_user_font(&mut font_system, user_font);
         Self {
             inner: Arc::new(Mutex::new(MeasurerInner {
                 font_system,
@@ -568,6 +580,13 @@ impl Default for TextMeasurer {
 }
 
 pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
+    configure_system_fonts_with_user_font(font_system, None);
+}
+
+fn configure_system_fonts_with_user_font(
+    font_system: &mut FontSystem,
+    user_font: Option<(String, Vec<u8>)>,
+) {
     // Bundled monospace font first so code blocks are identical on every host.
     font_system
         .db_mut()
@@ -575,6 +594,14 @@ pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
     font_system
         .db_mut()
         .set_monospace_family(BUNDLED_MONOSPACE_FAMILY.to_string());
+
+    // Bundle-carried WenJin Mincho is the default CJK family; system fonts stay
+    // loaded as a fallback for glyphs outside the bundled planes.
+    let bundled_cjk =
+        crate::assets::load_bundled_cjk_fonts(crate::assets::default_asset_locator());
+    for data in bundled_cjk {
+        font_system.db_mut().load_font_data(data);
+    }
 
     // Prioritise Android system fonts (especially CJK families) explicitly.
     let mut loaded_any = false;
@@ -648,20 +675,58 @@ pub(crate) fn configure_system_fonts(font_system: &mut FontSystem) {
     ];
     let mut chosen: Option<String> = None;
     {
-        let db = font_system.db();
-        for face in db.faces() {
-            if face.post_script_name.contains("Emoji") {
-                continue;
+        // User-selected font gets priority only when the loaded bytes actually
+        // register the requested family; otherwise fall back to bundled WenJin.
+        if let Some((family, data)) = user_font {
+            font_system.db_mut().load_font_data(data);
+            let db = font_system.db();
+            let matched = db
+                .faces()
+                .filter(|face| !face.post_script_name.contains("Emoji"))
+                .flat_map(|face| face.families.iter().map(|(family, _)| family.clone()))
+                .find(|installed| {
+                    installed == &family || installed.eq_ignore_ascii_case(&family)
+                });
+            if let Some(installed) = matched {
+                chosen = Some(installed);
             }
-            for (family, _) in &face.families {
-                let lower = family.to_ascii_lowercase();
-                if preferred.iter().any(|needle| lower.contains(needle)) {
-                    chosen = Some(family.clone());
+        }
+        let db = font_system.db();
+        // Prefer bundled WenJin Mincho faces when present regardless of where
+        // the system font database places them; otherwise preserve the
+        // existing system-face selection order as fallback.
+        if chosen.is_none() {
+            for face in db.faces() {
+                if face.post_script_name.contains("Emoji") {
+                    continue;
+                }
+                for (family, _) in &face.families {
+                    let lower = family.to_ascii_lowercase();
+                    if lower.contains("wenjin mincho") || family.contains("文津") {
+                        chosen = Some(family.clone());
+                        break;
+                    }
+                }
+                if chosen.is_some() {
                     break;
                 }
             }
-            if chosen.is_some() {
-                break;
+        }
+        if chosen.is_none() {
+            for face in db.faces() {
+                if face.post_script_name.contains("Emoji") {
+                    continue;
+                }
+                for (family, _) in &face.families {
+                    let lower = family.to_ascii_lowercase();
+                    if preferred.iter().any(|needle| lower.contains(needle)) {
+                        chosen = Some(family.clone());
+                        break;
+                    }
+                }
+                if chosen.is_some() {
+                    break;
+                }
             }
         }
         // Never leave sans/serif pointing at a family that is absent from the
@@ -1843,9 +1908,50 @@ fn wrap_text_run(
         } else {
             // Chinese kinsoku / line-start & line-end prohibition rules apply
             // only to prose. Code blocks use plain character boundary breaks.
-            cjk_rules::adjust_break_index(&char_values, line_start, candidate)
+            let adjusted = cjk_rules::adjust_break_index(&char_values, line_start, candidate)
                 .max(line_start + 1)
-                .min(count)
+                .min(count);
+            if adjusted > candidate {
+                // Pulling line-start-prohibited punctuation onto this line
+                // (e.g. a closing full stop) can push the row past the
+                // measure. In that case prefer pushing the preceding glyph
+                // down with the punctuation instead of overflowing the page.
+                let mut pulled_width = 0.0f32;
+                let mut pull_prev: Option<char> = None;
+                let mut pull_prev_style: Option<TextStyle> = None;
+                for item in chars.iter().take(adjusted).skip(line_start) {
+                    let (glyph_width, spacing) =
+                        glyph_metrics(pull_prev, item.ch, item.width, item.font_size, code_mode);
+                    let spacing = spacing
+                        + inline_code_spacing(pull_prev_style, item.style, item.font_size, code_mode);
+                    pulled_width += glyph_width + spacing;
+                    pull_prev = Some(item.ch);
+                    pull_prev_style = Some(item.style);
+                }
+                if pulled_width > avail + 0.001 {
+                    let mut fallback = None;
+                    for pos in (line_start + 1..candidate).rev() {
+                        if cjk_rules::is_line_end_prohibited(chars[pos - 1].ch)
+                            || cjk_rules::is_line_start_prohibited(chars[pos].ch)
+                        {
+                            continue;
+                        }
+                        if !cjk_rules::is_break_opportunity_between(
+                            chars[pos - 1].ch,
+                            chars[pos].ch,
+                        ) {
+                            continue;
+                        }
+                        fallback = Some(pos);
+                        break;
+                    }
+                    fallback.unwrap_or(adjusted)
+                } else {
+                    adjusted
+                }
+            } else {
+                adjusted
+            }
         };
 
         let mut glyph_end = break_end;

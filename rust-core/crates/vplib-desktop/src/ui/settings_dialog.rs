@@ -53,23 +53,38 @@ impl Default for StorageLocations {
     }
 }
 
+/// Labels the bundled default font in the ConiLibrary UI font picker.
+pub const BUNDLED_UI_FONT_LABEL: &str = "文津宋体（内置）";
+
+/// Actions emitted by the settings dialog for the host to apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsDialogOutcome {
+    pub material_preset: Option<MaterialPreset>,
+    /// `Some(None)` selects the bundled default font, `Some(Some(family))`
+    /// selects an installed system family, `None` means no change.
+    pub ui_font_family: Option<Option<String>>,
+}
+
 /// Draws the user-data location settings window while `open` is true.
 ///
-/// Returns the newly selected [`MaterialPreset`] when the user switches the
-/// material tier; the host applies the switch asynchronously in the background.
+/// Returns newly selected material/font choices; the host applies the
+/// material switch asynchronously and persists the UI font preference.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     ctx: &Context,
     open: &mut bool,
     locations: &StorageLocations,
     material_preset: MaterialPreset,
     material_bake_pending: bool,
-) -> Option<MaterialPreset> {
+    ui_font_family: Option<&str>,
+    available_fonts: &[String],
+) -> SettingsDialogOutcome {
     if !*open {
-        return None;
+        return SettingsDialogOutcome::default();
     }
     let mut is_open = true;
     let mut close_clicked = false;
-    let mut selected_preset = None;
+    let mut outcome = SettingsDialogOutcome::default();
     egui::Window::new("设置 · 用户数据位置")
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
@@ -87,10 +102,39 @@ pub fn draw(
                         .clicked()
                         && material_preset != preset
                     {
-                        selected_preset = Some(preset);
+                        outcome.material_preset = Some(preset);
                     }
                 }
             });
+            ui.add_space(8.0);
+            ui.label(RichText::new("界面字体").strong());
+            let current_label = ui_font_family.unwrap_or(BUNDLED_UI_FONT_LABEL);
+            egui::ComboBox::from_id_salt("conilibrary_ui_font")
+                .width(280.0)
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(ui_font_family.is_none(), BUNDLED_UI_FONT_LABEL)
+                        .clicked()
+                    {
+                        outcome.ui_font_family = Some(None);
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for family in available_fonts {
+                                let selected = ui_font_family == Some(family.as_str());
+                                if ui.selectable_label(selected, family).clicked() {
+                                    outcome.ui_font_family = Some(Some(family.clone()));
+                                }
+                            }
+                        });
+                });
+            ui.label(
+                RichText::new("选择已安装的 Windows 字体作为界面字体；不可用时自动回退内置文津宋体。")
+                    .small(),
+            );
+            ui.add_space(8.0);
             if material_bake_pending {
                 ui.label(
                     RichText::new("正在后台准备材质纹理，画面继续使用当前档位，完成后无缝替换。")
@@ -133,5 +177,5 @@ pub fn draw(
         is_open = false;
     }
     *open = is_open;
-    selected_preset
+    outcome
 }
