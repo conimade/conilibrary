@@ -57,6 +57,21 @@ class ReaderFontStore(context: Context) {
         prefs.edit().putBoolean(KEY_SHOW_CODE_LINE_NUMBERS, show).apply()
     }
 
+    /** Blank lines kept clear at the top/bottom of each page (default 1). */
+    fun loadTopBlankLines(): Int =
+        prefs.getInt(KEY_TOP_BLANK_LINES, DEFAULT_BLANK_LINES).coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES)
+
+    fun saveTopBlankLines(lines: Int) {
+        prefs.edit().putInt(KEY_TOP_BLANK_LINES, lines.coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES)).apply()
+    }
+
+    fun loadBottomBlankLines(): Int =
+        prefs.getInt(KEY_BOTTOM_BLANK_LINES, DEFAULT_BLANK_LINES).coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES)
+
+    fun saveBottomBlankLines(lines: Int) {
+        prefs.edit().putInt(KEY_BOTTOM_BLANK_LINES, lines.coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES)).apply()
+    }
+
     /** Built-in fonts first, then imported fonts sorted by display label. */
     fun listFonts(): List<ReaderFontOption> {
         val imported = fontDir.listFiles()
@@ -164,6 +179,11 @@ class ReaderFontStore(context: Context) {
         const val KEY_FONT_ID = "font_id"
         const val KEY_CODE_BLOCK_WRAP = "code_block_wrap"
         const val KEY_SHOW_CODE_LINE_NUMBERS = "show_code_line_numbers"
+        const val KEY_TOP_BLANK_LINES = "top_blank_lines"
+        const val KEY_BOTTOM_BLANK_LINES = "bottom_blank_lines"
+        const val DEFAULT_BLANK_LINES = 1
+        const val MIN_BLANK_LINES = 0
+        const val MAX_BLANK_LINES = 8
         const val DEFAULT_FONT_SIZE_SP = 17
         const val DEFAULT_CODE_BLOCK_WRAP = true
         const val DEFAULT_SHOW_CODE_LINE_NUMBERS = false

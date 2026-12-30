@@ -53,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -207,6 +208,8 @@ fun ReaderContentScreen(
     var selectedFontId by remember { mutableStateOf(fontStore.loadFontId()) }
     var codeBlockWrap by remember { mutableStateOf(fontStore.loadCodeBlockWrap()) }
     var showCodeLineNumbers by remember { mutableStateOf(fontStore.loadShowCodeLineNumbers()) }
+    var topBlankLines by remember { mutableIntStateOf(fontStore.loadTopBlankLines()) }
+    var bottomBlankLines by remember { mutableIntStateOf(fontStore.loadBottomBlankLines()) }
     var fonts by remember { mutableStateOf(fontStore.listFonts()) }
     var showMenu by remember { mutableStateOf(false) }
     val view = LocalView.current
@@ -249,7 +252,15 @@ fun ReaderContentScreen(
     var pan by remember { mutableStateOf(Offset.Zero) }
     var pageAreaOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var pageAreaSize by remember { mutableStateOf(IntSize.Zero) }
-    LaunchedEffect(safeIndex, fontSizeSp, selectedFontId, codeBlockWrap, showCodeLineNumbers) {
+    LaunchedEffect(
+        safeIndex,
+        fontSizeSp,
+        selectedFontId,
+        codeBlockWrap,
+        showCodeLineNumbers,
+        topBlankLines,
+        bottomBlankLines,
+    ) {
         zoom = MIN_READER_ZOOM
         pan = Offset.Zero
     }
@@ -606,7 +617,11 @@ fun ReaderContentScreen(
                 // Each scrollable page column has 2dp vertical padding on both
                 // sides; subtract it from the measured content viewport so Rust
                 // paginates against the exact box Compose actually renders into.
-                val contentVerticalPaddingPx = with(density) { 4.dp.toPx() }
+                val lineHeightPx = with(density) {
+                    fontSizeSp.sp.toPx() * READER_LINE_HEIGHT_MULTIPLIER
+                }
+                val contentVerticalPaddingPx = with(density) { 4.dp.toPx() } +
+                    (topBlankLines + bottomBlankLines) * lineHeightPx
                 val layoutHeightPx = (constraints.maxHeight.toFloat() - contentVerticalPaddingPx)
                     .coerceAtLeast(1f)
                 LaunchedEffect(
@@ -615,6 +630,8 @@ fun ReaderContentScreen(
                     fontSizeSp,
                     codeBlockWrap,
                     showCodeLineNumbers,
+                    topBlankLines,
+                    bottomBlankLines,
                 ) {
                     requestLayout?.invoke(
                         availableWidthPx,
@@ -673,6 +690,8 @@ fun ReaderContentScreen(
                                         fontSizeSp = fontSizeSp,
                                         codeBlockWrap = codeBlockWrap,
                                         showCodeLineNumbers = showCodeLineNumbers,
+                                        topBlankLines = topBlankLines,
+                                        bottomBlankLines = bottomBlankLines,
                                         availableWidthPx = availableWidthPx,
                                     )
                                 }
@@ -704,6 +723,8 @@ fun ReaderContentScreen(
                                         fontSizeSp = fontSizeSp,
                                         codeBlockWrap = codeBlockWrap,
                                         showCodeLineNumbers = showCodeLineNumbers,
+                                        topBlankLines = topBlankLines,
+                                        bottomBlankLines = bottomBlankLines,
                                         availableWidthPx = availableWidthPx,
                                     )
                                 }
@@ -716,13 +737,16 @@ fun ReaderContentScreen(
                                 fontSizeSp = fontSizeSp,
                                 codeBlockWrap = codeBlockWrap,
                                 showCodeLineNumbers = showCodeLineNumbers,
+                                topBlankLines = topBlankLines,
+                                bottomBlankLines = bottomBlankLines,
                                 availableWidthPx = availableWidthPx,
                             )
                         }
                     }
                 }
             }
-            val chapterPageIndices = remember(pages, safeIndex) {
+        }
+        val chapterPageIndices = remember(pages, safeIndex) {
                 val chapter = pages.getOrNull(safeIndex)?.chapterIndex
                 pages.indices.filter { pages[it].chapterIndex == chapter }
             }
@@ -740,45 +764,45 @@ fun ReaderContentScreen(
             }
             val canGoPrev = if (dualPage) spreadStart > 0 else safeIndex > 0
             val canGoNext = if (dualPage) spreadStart + 2 < pages.size else safeIndex < pages.size - 1
-            // Keep the footer row in the layout (so the page canvas keeps its
-            // paginated size) but hide it during normal reading and zoom. It
-            // is only revealed together with the table-of-contents/settings
-            // panel so the reading view stays full-screen and distraction-free.
+            // Footer row is an overlay outside the paginated Column so hiding
+            // it keeps the full-screen page area identical to the Rust
+            // pagination viewport (no reserved blank strip, no re-pagination).
             val footerVisible = leftPage != null && !zoomed && showMenu
             val navigationBarBottom = WindowInsets.navigationBars
                 .asPaddingValues()
                 .calculateBottomPadding()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // Lift the footer above the transient navigation bar without
-                    // changing the measured page area (avoids re-pagination).
-                    .offset(y = -navigationBarBottom)
-                    .alpha(if (footerVisible) 1f else 0f),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ReaderFooterAction(
-                    label = "上一页",
-                    enabled = footerVisible && canGoPrev,
-                    onClick = { changePage(-pageStep) },
-                    modifier = Modifier.testTag("reader_prev_page"),
-                )
-                Text(
-                    text = pageIndicatorText,
-                    color = Color(0xFF7A5230),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Light,
-                    modifier = Modifier.testTag("reader_page_indicator"),
-                )
-                ReaderFooterAction(
-                    label = "下一页",
-                    enabled = footerVisible && canGoNext,
-                    onClick = { changePage(pageStep) },
-                    modifier = Modifier.testTag("reader_next_page"),
-                )
+            if (footerVisible) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(start = 24.dp, end = 24.dp, bottom = 4.dp)
+                        // Lift the footer above the transient navigation bar.
+                        .offset(y = -navigationBarBottom),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ReaderFooterAction(
+                        label = "上一页",
+                        enabled = canGoPrev,
+                        onClick = { changePage(-pageStep) },
+                        modifier = Modifier.testTag("reader_prev_page"),
+                    )
+                    Text(
+                        text = pageIndicatorText,
+                        color = Color(0xFF7A5230),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Light,
+                        modifier = Modifier.testTag("reader_page_indicator"),
+                    )
+                    ReaderFooterAction(
+                        label = "下一页",
+                        enabled = canGoNext,
+                        onClick = { changePage(pageStep) },
+                        modifier = Modifier.testTag("reader_next_page"),
+                    )
+                }
             }
-        }
 
         if (zoom > MIN_READER_ZOOM + READER_ZOOM_EPSILON && page != null && !showMenu) {
             Box(
@@ -1134,6 +1158,99 @@ fun ReaderContentScreen(
                         modifier = Modifier.testTag("reader_code_line_numbers_switch"),
                     )
                 }
+                Spacer(Modifier.height(6.dp))
+                // Configurable blank lines above/below page content.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "顶部留白",
+                        color = READER_INK,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(end = 12.dp),
+                    )
+                    TextButton(
+                        onClick = {
+                            val next = (topBlankLines - 1).coerceAtLeast(ReaderFontStore.MIN_BLANK_LINES)
+                            if (next != topBlankLines) {
+                                topBlankLines = next
+                                fontStore.saveTopBlankLines(next)
+                            }
+                        },
+                        enabled = topBlankLines > ReaderFontStore.MIN_BLANK_LINES,
+                        modifier = Modifier.testTag("reader_top_blank_down"),
+                    ) {
+                        Text("−", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Text(
+                        text = "${topBlankLines} 行",
+                        color = READER_INK,
+                        fontSize = 16.sp,
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp)
+                            .testTag("reader_top_blank_value"),
+                    )
+                    TextButton(
+                        onClick = {
+                            val next = (topBlankLines + 1).coerceAtMost(ReaderFontStore.MAX_BLANK_LINES)
+                            if (next != topBlankLines) {
+                                topBlankLines = next
+                                fontStore.saveTopBlankLines(next)
+                            }
+                        },
+                        enabled = topBlankLines < ReaderFontStore.MAX_BLANK_LINES,
+                        modifier = Modifier.testTag("reader_top_blank_up"),
+                    ) {
+                        Text("+", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "底部留白",
+                        color = READER_INK,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(end = 12.dp),
+                    )
+                    TextButton(
+                        onClick = {
+                            val next = (bottomBlankLines - 1)
+                                .coerceAtLeast(ReaderFontStore.MIN_BLANK_LINES)
+                            if (next != bottomBlankLines) {
+                                bottomBlankLines = next
+                                fontStore.saveBottomBlankLines(next)
+                            }
+                        },
+                        enabled = bottomBlankLines > ReaderFontStore.MIN_BLANK_LINES,
+                        modifier = Modifier.testTag("reader_bottom_blank_down"),
+                    ) {
+                        Text("−", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Text(
+                        text = "${bottomBlankLines} 行",
+                        color = READER_INK,
+                        fontSize = 16.sp,
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp)
+                            .testTag("reader_bottom_blank_value"),
+                    )
+                    TextButton(
+                        onClick = {
+                            val next = (bottomBlankLines + 1).coerceAtMost(ReaderFontStore.MAX_BLANK_LINES)
+                            if (next != bottomBlankLines) {
+                                bottomBlankLines = next
+                                fontStore.saveBottomBlankLines(next)
+                            }
+                        },
+                        enabled = bottomBlankLines < ReaderFontStore.MAX_BLANK_LINES,
+                        modifier = Modifier.testTag("reader_bottom_blank_up"),
+                    ) {
+                        Text("+", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
     }
@@ -1168,17 +1285,23 @@ private fun ReaderPageBlocks(
     fontSizeSp: Int,
     codeBlockWrap: Boolean,
     showCodeLineNumbers: Boolean,
+    topBlankLines: Int,
+    bottomBlankLines: Int,
     availableWidthPx: Float,
 ) {
     val density = LocalDensity.current
     val pageSegments = remember(page, codeBlockWrap, showCodeLineNumbers) {
         segmentReaderPage(page.text, ReaderCodeBlockApi.findCodeBlocks(page))
     }
+    val lineHeightPx = with(density) { fontSizeSp.sp.toPx() * READER_LINE_HEIGHT_MULTIPLIER }
+    val basePaddingPx = with(density) { 2.dp.toPx() }
+    val topPaddingDp = with(density) { (basePaddingPx + topBlankLines * lineHeightPx).toDp() }
+    val bottomPaddingDp = with(density) { (basePaddingPx + bottomBlankLines * lineHeightPx).toDp() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = 2.dp),
+            .padding(top = topPaddingDp, bottom = bottomPaddingDp),
     ) {
         if (page.blocks.isNotEmpty()) {
             ReaderBlocksContent(
@@ -1199,7 +1322,7 @@ private fun ReaderPageBlocks(
                             color = READER_INK,
                             fontFamily = fontFamily,
                             fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * 1.65f).sp,
+                            lineHeight = (fontSizeSp * READER_LINE_HEIGHT_MULTIPLIER).sp,
                             onTextLayout = { placements.registerLayout(key, it) },
                             modifier = Modifier
                                 .fillMaxWidth()

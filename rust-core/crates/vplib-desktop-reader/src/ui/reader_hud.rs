@@ -87,6 +87,9 @@ pub fn default_reader_cache_dir() -> PathBuf {
 }
 pub const DEFAULT_CODE_BLOCK_WRAP: bool = true;
 pub const DEFAULT_SHOW_CODE_LINE_NUMBERS: bool = false;
+/// Default top/bottom blank lines kept clear of page text.
+pub const DEFAULT_READER_BLANK_LINES: u32 = 1;
+const MAX_READER_BLANK_LINES: u32 = vplib_reader::MAX_BLANK_LINES;
 /// UI label for the bundled WenJin Mincho reading font (the default choice).
 pub const BUNDLED_READER_FONT_LABEL: &str = "文津宋体（内置）";
 /// egui family name used exclusively for reader page prose so the HUD chrome
@@ -108,6 +111,9 @@ pub struct ReaderSettings {
     /// Installed system font family selected for book body text; `None`
     /// selects the bundled WenJin Mincho default.
     pub font_family: Option<String>,
+    /// Blank lines reserved at the top/bottom of each page content box.
+    pub top_blank_lines: u32,
+    pub bottom_blank_lines: u32,
 }
 
 impl Default for ReaderSettings {
@@ -116,6 +122,8 @@ impl Default for ReaderSettings {
             code_block_wrap: DEFAULT_CODE_BLOCK_WRAP,
             show_code_line_numbers: DEFAULT_SHOW_CODE_LINE_NUMBERS,
             font_family: None,
+            top_blank_lines: DEFAULT_READER_BLANK_LINES,
+            bottom_blank_lines: DEFAULT_READER_BLANK_LINES,
         }
     }
 }
@@ -126,6 +134,8 @@ impl ReaderSettings {
             .font_family
             .map(|family| family.trim().to_owned())
             .filter(|family| !family.is_empty());
+        self.top_blank_lines = self.top_blank_lines.min(MAX_READER_BLANK_LINES);
+        self.bottom_blank_lines = self.bottom_blank_lines.min(MAX_READER_BLANK_LINES);
         self
     }
 }
@@ -760,6 +770,24 @@ impl ReaderHud {
         self.set_code_line_numbers(next);
     }
 
+    /// Updates the user-configurable top/bottom blank lines and reflows an
+    /// active session at the current reading anchor.
+    pub fn set_blank_lines(&mut self, top: u32, bottom: u32) {
+        let top = top.min(MAX_READER_BLANK_LINES);
+        let bottom = bottom.min(MAX_READER_BLANK_LINES);
+        if self.settings.top_blank_lines == top && self.settings.bottom_blank_lines == bottom {
+            return;
+        }
+        self.settings.top_blank_lines = top;
+        self.settings.bottom_blank_lines = bottom;
+        self.apply_reader_settings();
+        self.persist_reader_settings();
+    }
+
+    fn current_blank_lines(&self) -> (u32, u32) {
+        (self.settings.top_blank_lines, self.settings.bottom_blank_lines)
+    }
+
     fn persist_reader_settings(&mut self) {
         if let Some(store) = self.settings_store.as_ref() {
             let _ = store.save(&self.settings);
@@ -769,16 +797,24 @@ impl ReaderHud {
     fn apply_reader_settings(&mut self) {
         let wrap = self.settings.code_block_wrap;
         let show_numbers = self.settings.show_code_line_numbers;
+        let top_blank = self.settings.top_blank_lines;
+        let bottom_blank = self.settings.bottom_blank_lines;
         self.reset_code_pan();
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if session
+        let code_changed = session
             .layout
             .set_code_layout(&session.paginator, wrap, show_numbers)
-            .is_some()
-        {
+            .is_some();
+        let blank_changed = session
+            .layout
+            .set_blank_lines(&session.paginator, top_blank, bottom_blank)
+            .is_some();
+        if code_changed || blank_changed {
             session.selection = None;
+        }
+        if code_changed {
             session.notice = Some(format!(
                 "代码显示：{}，行号{}",
                 if wrap { "折行" } else { "横向滚动" },
@@ -1022,6 +1058,10 @@ impl ReaderHud {
             self.viewport[0],
             self.viewport[1],
             DEFAULT_READER_FONT_SIZE,
+        )
+        .with_blank_lines(
+            self.settings.top_blank_lines,
+            self.settings.bottom_blank_lines,
         );
         let book_arc = Arc::new(paginator_book);
         let measurer = self
@@ -2320,6 +2360,10 @@ enum ReaderToolbarAction {
     FontUp,
     ToggleCodeWrap,
     ToggleCodeLineNumbers,
+    TopBlankDown,
+    TopBlankUp,
+    BottomBlankDown,
+    BottomBlankUp,
     ToggleBookmark,
     Exit,
 }
@@ -2361,6 +2405,8 @@ struct ReaderFrameSnapshot {
     font_size: f32,
     code_block_wrap: bool,
     show_code_line_numbers: bool,
+    top_blank_lines: u32,
+    bottom_blank_lines: u32,
     font_family: Option<String>,
     available_fonts: Vec<String>,
     bookmarked: bool,
@@ -2388,6 +2434,8 @@ impl ReaderHud {
             font_size: DEFAULT_READER_FONT_SIZE,
             code_block_wrap: self.settings.code_block_wrap,
             show_code_line_numbers: self.settings.show_code_line_numbers,
+            top_blank_lines: self.settings.top_blank_lines,
+            bottom_blank_lines: self.settings.bottom_blank_lines,
             font_family: self.settings.font_family.clone(),
             available_fonts: if self.settings_visible {
                 self.available_fonts.clone().unwrap_or_default()
@@ -2931,6 +2979,60 @@ impl ReaderHud {
                                 });
                             ui.add_space(10.0);
                             ui.label(
+                                egui::RichText::new("页面上下留白（行）")
+                                    .strong()
+                                    .color(Color32::from_rgb(236, 222, 194)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("顶部 {}", snapshot.top_blank_lines))
+                                        .color(Color32::from_rgb(236, 222, 194)),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        snapshot.top_blank_lines > 0,
+                                        egui::Button::new("-").fill(button_fill),
+                                    )
+                                    .clicked()
+                                {
+                                    toolbar_actions.push(ReaderToolbarAction::TopBlankDown);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        snapshot.top_blank_lines < MAX_READER_BLANK_LINES,
+                                        egui::Button::new("+").fill(button_fill),
+                                    )
+                                    .clicked()
+                                {
+                                    toolbar_actions.push(ReaderToolbarAction::TopBlankUp);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("底部 {}", snapshot.bottom_blank_lines))
+                                        .color(Color32::from_rgb(236, 222, 194)),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        snapshot.bottom_blank_lines > 0,
+                                        egui::Button::new("-").fill(button_fill),
+                                    )
+                                    .clicked()
+                                {
+                                    toolbar_actions.push(ReaderToolbarAction::BottomBlankDown);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        snapshot.bottom_blank_lines < MAX_READER_BLANK_LINES,
+                                        egui::Button::new("+").fill(button_fill),
+                                    )
+                                    .clicked()
+                                {
+                                    toolbar_actions.push(ReaderToolbarAction::BottomBlankUp);
+                                }
+                            });
+                            ui.add_space(10.0);
+                            ui.label(
                                 egui::RichText::new("代码显示")
                                     .strong()
                                     .color(Color32::from_rgb(236, 222, 194)),
@@ -3100,6 +3202,22 @@ impl ReaderHud {
                 ReaderToolbarAction::FontUp => self.adjust_font_size(2.0),
                 ReaderToolbarAction::ToggleCodeWrap => self.toggle_code_block_wrap(),
                 ReaderToolbarAction::ToggleCodeLineNumbers => self.toggle_code_line_numbers(),
+                ReaderToolbarAction::TopBlankDown => {
+                    let (top, bottom) = self.current_blank_lines();
+                    self.set_blank_lines(top.saturating_sub(1), bottom);
+                }
+                ReaderToolbarAction::TopBlankUp => {
+                    let (top, bottom) = self.current_blank_lines();
+                    self.set_blank_lines(top + 1, bottom);
+                }
+                ReaderToolbarAction::BottomBlankDown => {
+                    let (top, bottom) = self.current_blank_lines();
+                    self.set_blank_lines(top, bottom.saturating_sub(1));
+                }
+                ReaderToolbarAction::BottomBlankUp => {
+                    let (top, bottom) = self.current_blank_lines();
+                    self.set_blank_lines(top, bottom + 1);
+                }
                 ReaderToolbarAction::ToggleBookmark => {
                     if let Err(error) = self.toggle_bookmark(database, device_id, now_ms) {
                         self.set_status_error(format!("切换书签失败：{error}"));
@@ -4351,12 +4469,16 @@ func main() {
         let defaults = store.load();
         assert!(defaults.code_block_wrap);
         assert!(!defaults.show_code_line_numbers);
+        assert_eq!(defaults.top_blank_lines, DEFAULT_READER_BLANK_LINES);
+        assert_eq!(defaults.bottom_blank_lines, DEFAULT_READER_BLANK_LINES);
         assert_eq!(defaults, ReaderSettings::default());
 
         let first = ReaderSettings {
             code_block_wrap: false,
             show_code_line_numbers: true,
             font_family: Some("Microsoft YaHei".to_owned()),
+            top_blank_lines: 2,
+            bottom_blank_lines: 3,
         };
         store.save(&first).unwrap();
         assert_eq!(store.load(), first);
@@ -4364,6 +4486,8 @@ func main() {
             code_block_wrap: true,
             show_code_line_numbers: false,
             font_family: None,
+            top_blank_lines: 1,
+            bottom_blank_lines: 1,
         };
         store.save(&second).unwrap();
         assert_eq!(store.load(), second);
@@ -4379,6 +4503,8 @@ func main() {
         assert!(!loaded.code_block_wrap);
         assert!(!loaded.show_code_line_numbers);
         assert_eq!(loaded.font_family, None);
+        assert_eq!(loaded.top_blank_lines, DEFAULT_READER_BLANK_LINES);
+        assert_eq!(loaded.bottom_blank_lines, DEFAULT_READER_BLANK_LINES);
         assert_eq!(fs::read_to_string(store.path()).unwrap(), partial);
     }
 

@@ -66,7 +66,10 @@ class ReaderContentScreenTest {
         }
         val bodyTop = composeRule.onNodeWithTag("reader_page_prose")
             .fetchSemanticsNode().boundsInRoot.top
-        assertEquals("body must start at the top without reserved header space", 0f, bodyTop, 4f)
+        assertTrue(
+            "body must start below the default one-line top blank space (got $bodyTop)",
+            bodyTop >= 20f,
+        )
     }
 
     @Test
@@ -94,8 +97,10 @@ class ReaderContentScreenTest {
         composeRule.onAllNodesWithTag("reader_page_prose").fetchSemanticsNodes().let {
             assertEquals("dual-page spread renders two page columns", 2, it.size)
         }
-        composeRule.onNodeWithTag("reader_page_indicator")
-            .assertTextContains("第 1-2 / 3 页", substring = true)
+        assertTrue(
+            "footer row must stay hidden by default for immersive reading",
+            composeRule.onAllNodesWithTag("reader_page_indicator").fetchSemanticsNodes().isEmpty(),
+        )
 
         composeRule.onNodeWithTag("reader_content_page").performTouchInput {
             swipeLeft(startX = width * 0.6f, endX = width * 0.2f, durationMillis = 200)
@@ -103,6 +108,13 @@ class ReaderContentScreenTest {
         composeRule.waitForIdle()
         assertEquals(2, lastDelta)
         assertEquals(2, pageIndex)
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            click(Offset(width * 0.5f, height * 0.5f))
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag("reader_settings_menu").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("reader_prev_page").assertIsDisplayed()
         composeRule.onNodeWithTag("reader_page_indicator")
             .assertTextContains("第 3 / 3 页", substring = true)
     }
@@ -125,14 +137,18 @@ class ReaderContentScreenTest {
             }
         }
 
-        composeRule.onNodeWithTag("reader_page_indicator")
-            .assertTextContains("第 1 / 3 页 · 本章 1 / 1 页")
+        assertTrue(
+            "footer row must stay hidden until the index panel opens",
+            composeRule.onAllNodesWithTag("reader_page_indicator").fetchSemanticsNodes().isEmpty(),
+        )
         composeRule.onNodeWithTag("reader_content_page").performTouchInput {
             click(Offset(width * 0.5f, height * 0.5f))
         }
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithTag("reader_settings_menu").fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithTag("reader_page_indicator")
+            .assertTextContains("第 1 / 3 页 · 本章 1 / 1 页")
         composeRule.onNodeWithTag("reader_index_title").assertIsDisplayed()
         composeRule.onNodeWithTag("reader_index_list").assertIsDisplayed()
         composeRule.onNodeWithTag("reader_index_entry_0").assertIsDisplayed()
@@ -162,11 +178,13 @@ class ReaderContentScreenTest {
         composeRule.waitForIdle()
 
         assertEquals(1, pageIndex)
-        composeRule.onNodeWithTag("reader_page_indicator")
-            .assertTextContains("第 2 / 3 页 · 本章 1 / 2 页")
         composeRule.onAllNodesWithTag("reader_settings_menu").fetchSemanticsNodes().let {
             assertTrue(it.isEmpty())
         }
+        assertTrue(
+            "footer row hides again after the index panel closes",
+            composeRule.onAllNodesWithTag("reader_page_indicator").fetchSemanticsNodes().isEmpty(),
+        )
     }
 
     @Test
