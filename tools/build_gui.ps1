@@ -1341,11 +1341,11 @@ function Get-BuildJobs {
     param([string]$SelectedChoice)
     $jobs = @()
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $buildV2 = Join-Path $script:Root 'scripts\build-v2.ps1'
     if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '2' -or $SelectedChoice -eq '4') {
-        $buildWindows = Join-Path $script:Root 'scripts\build-windows.ps1'
         $skipInstaller = $SelectedChoice -eq '4'
-        $buildArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildWindows)
-        if ($skipInstaller) { $buildArgs += '-SkipInstaller' }
+        $v2Choice = if ($skipInstaller) { '4' } else { '2' }
+        $buildArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildV2, '-Choice', $v2Choice)
         $jobs += @{
             Id = 'windows'
             Title = $(if ($skipInstaller) { 'Windows（仅 Release 构建，不含 NSIS 安装包）' } else { 'Windows（Release 构建 + NSIS 安装包）' })
@@ -1355,29 +1355,22 @@ function Get-BuildJobs {
                     FilePath = $ps
                     Arguments = (Join-ProcessArguments $buildArgs)
                     WorkingDirectory = $script:Root
-                    Status = '正在构建 Windows 桌面端 ConiLibrary.exe...'
+                    Status = '正在构建 Windows 桌面端 ConiLibrary.exe / ConiReader.exe...'
                 }
             )
         }
     }
     if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '3') {
-        $buildRust = Join-Path $script:Root 'scripts\build-rust.ps1'
-        $gradlew = Join-Path $script:Root 'gradlew.bat'
+        $buildArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildV2, '-Choice', '3')
         $jobs += @{
             Id = 'android'
-            Title = 'Android（Rust 核心 arm64-v8a + assembleDebug）'
+            Title = 'Android（Rust 核心 arm64-v8a + 双 APK assembleDebug）'
             Steps = @(
                 @{
                     FilePath = $ps
-                    Arguments = (Join-ProcessArguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildRust))
+                    Arguments = (Join-ProcessArguments $buildArgs)
                     WorkingDirectory = $script:Root
-                    Status = '正在交叉编译 Android 原生库 librust_core.so...'
-                },
-                @{
-                    FilePath = (Join-Path $env:SystemRoot 'System32\cmd.exe')
-                    Arguments = '/d /c ""' + $gradlew + '" assembleDebug"'
-                    WorkingDirectory = $script:Root
-                    Status = '正在执行 Gradle assembleDebug...'
+                    Status = '正在执行 Android Rust 交叉编译与 Gradle 双 APK 构建...'
                 }
             )
         }
@@ -1428,13 +1421,18 @@ function Get-ExpectedArtifacts {
     $artifacts = @()
     foreach ($job in $Jobs) {
         if ($job.Id -eq 'windows') {
-            $artifacts += (Join-Path $script:Root 'rust-core\target\x86_64-pc-windows-msvc\release\ConiLibrary.exe')
+            $artifacts += (Join-Path $script:Root 'rust-core\target\release\ConiLibrary.exe')
+            $artifacts += (Join-Path $script:Root 'dist\staging\library\ConiLibrary.exe')
             if (-not $job.SkipInstaller) {
-                $artifacts += (Join-Path $script:Root ('dist\ConiLibrary-Setup-' + (Get-AppVersion) + '.exe'))
+                $artifacts += (Join-Path $script:Root 'rust-core\target\release\ConiReader.exe')
+                $artifacts += (Join-Path $script:Root 'dist\staging\reader\ConiReader.exe')
+                $artifacts += (Join-Path $script:Root 'dist\ConiLibrary-V2.0-Setup.exe')
             }
         } elseif ($job.Id -eq 'android') {
-            $artifacts += (Join-Path $script:Root 'app\build\outputs\apk\debug\app-debug.apk')
-            $artifacts += (Join-Path $script:Root 'app\src\main\jniLibs\arm64-v8a\librust_core.so')
+            $artifacts += (Join-Path $script:Root 'app-library\build\outputs\apk\debug\app-library-debug.apk')
+            $artifacts += (Join-Path $script:Root 'app-reader\build\outputs\apk\debug\app-reader-debug.apk')
+            $artifacts += (Join-Path $script:Root 'app-library\src\main\jniLibs\arm64-v8a\libvplib_library.so')
+            $artifacts += (Join-Path $script:Root 'app-reader\src\main\jniLibs\arm64-v8a\libvplib_reader.so')
         }
     }
     return @($artifacts | Select-Object -Unique)
@@ -1476,19 +1474,23 @@ function Get-BuildTargetFolders {
     $folders = @()
     foreach ($job in $Jobs) {
         if ($job.Id -eq 'windows') {
-            $dir = Join-Path $script:Root 'rust-core\target\x86_64-pc-windows-msvc\release'
+            $dir = Join-Path $script:Root 'rust-core\target\release'
             if (Test-Path -LiteralPath $dir) { $folders += $dir }
+            $staging = Join-Path $script:Root 'dist\staging'
+            if (Test-Path -LiteralPath $staging) { $folders += $staging }
             if (-not $job.SkipInstaller) {
                 $dist = Join-Path $script:Root 'dist'
                 if (Test-Path -LiteralPath $dist) { $folders += $dist }
             }
         } elseif ($job.Id -eq 'android') {
-            $apkDir = Join-Path $script:Root 'app\build\outputs\apk\debug'
-            $apkRoot = Join-Path $script:Root 'app\build\outputs\apk'
-            if (Test-Path -LiteralPath $apkDir) { $folders += $apkDir }
-            elseif (Test-Path -LiteralPath $apkRoot) { $folders += $apkRoot }
-            $jniDir = Join-Path $script:Root 'app\src\main\jniLibs\arm64-v8a'
-            if (Test-Path -LiteralPath $jniDir) { $folders += $jniDir }
+            $apkLibraryDir = Join-Path $script:Root 'app-library\build\outputs\apk\debug'
+            $apkReaderDir = Join-Path $script:Root 'app-reader\build\outputs\apk\debug'
+            if (Test-Path -LiteralPath $apkLibraryDir) { $folders += $apkLibraryDir }
+            if (Test-Path -LiteralPath $apkReaderDir) { $folders += $apkReaderDir }
+            $jniLibraryDir = Join-Path $script:Root 'app-library\src\main\jniLibs\arm64-v8a'
+            $jniReaderDir = Join-Path $script:Root 'app-reader\src\main\jniLibs\arm64-v8a'
+            if (Test-Path -LiteralPath $jniLibraryDir) { $folders += $jniLibraryDir }
+            if (Test-Path -LiteralPath $jniReaderDir) { $folders += $jniReaderDir }
         }
     }
     return @($folders | Select-Object -Unique)

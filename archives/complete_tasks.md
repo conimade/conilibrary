@@ -899,3 +899,7 @@
 - [x] **T-V2-19ï¼šWindows ConiReader ä¸ ConiLibrary æ”¯æŒé€‰æ‹©å­—ä½“**
   - **å®Œæˆ**ï¼šConiReader é˜…è¯»è®¾ç½®é¢æ¿æ–°å¢â€œé˜…è¯»å­—ä½“â€ä¸‹æ‹‰é€‰æ‹©å™¨ï¼Œåˆ—å‡ºå†…ç½®â€œæ–‡æ´¥å®‹ä½“ï¼ˆå†…ç½®ï¼‰â€åŠæœ¬æœº Windows å·²å®‰è£…å­—ä½“æ—ï¼›åˆ‡æ¢å­—ä½“æ—¶æŒ‰å½“å‰ `chapter_index + char_offset` é”šç‚¹é‡å»º `TextMeasurer`/`Paginator` é‡æ–°åˆ†é¡µï¼Œæ­£æ–‡ä½¿ç”¨ç‹¬ç«‹ egui å­—ä½“æ—æ¸²æŸ“ï¼Œå·¥å…·æ /ç›®å½•ä¿æŒé»˜è®¤å­—ä½“ï¼›é€‰æ‹©å†™å…¥ `reader_settings.json` çš„å¯é€‰ `font_family` å­—æ®µï¼ˆ`#[serde(default)]`ï¼Œæ—§æ–‡ä»¶æ— æŸè¯»å–ï¼‰ã€‚ConiLibrary è®¾ç½®çª—å£æ–°å¢â€œç•Œé¢å­—ä½“â€é€‰æ‹©å™¨ï¼Œé€‰æ‹©å†™å…¥ `window_state.json` çš„å¯é€‰ `ui_font_family` å­—æ®µå¹¶ç«‹å³é‡è£… egui å­—ä½“ï¼Œä¿ç•™æ—¢æœ‰çª—å£å‡ ä½•/å…¨å±å­—æ®µã€‚ä¸¤å¤„å‡æ”¯æŒç¼ºå¤±/æŸåå­—ä½“è‡ªåŠ¨å›é€€å†…ç½®æ–‡æ´¥å®‹ä½“ä¸”ä¸å´©æºƒã€‚
   - **éªŒè¯**ï¼š`cargo check --workspace`ã€`cargo test --workspace -j 2` å…¨éƒ¨é€šè¿‡ï¼›æ–°å¢ `font_family_selection_persists_reflows_and_falls_back_for_missing_font` ä¸ `window_state` å…¼å®¹æ—§ JSON æµ‹è¯•é€šè¿‡ã€‚
+
+- [x] **Android ÔÄ¶ÁÒ³È«ÆÁ³Á½ş£ºµ×²¿ÏµÍ³À¸ËæÄ¿Â¼Ãæ°åÁª¶¯**
+  - **Íê³É**£º`ReaderContentScreen.kt` ½«ÔÄ¶ÁÒ³ÏµÍ³À¸¿ØÖÆÓÉ `statusBars()` Í³Ò»Îª `systemBars()`£»½øÈëÔÄ¶ÁÒ³Ä¬ÈÏÒş²Ø¶¥²¿×´Ì¬À¸Óëµ×²¿µ¼º½À¸£¬µã»÷ÖĞ¼äÇøÓò´ò¿ªÄ¿Â¼/ÉèÖÃÃæ°åÊ±Ò»²¢ÏÔÊ¾£¬Ä¿Â¼¹Ø±ÕºóÍ¬²½Òş²Ø£»Ãæ°åµ×²¿Ôö¼Ó `navigationBarsPadding()` ·ÀÖ¹±»µ¼º½À¸ÕÚµ²¡£±¨¸æ£º`problems/20261230-android-reader-immersive-bottom-system-bar.md`¡£
+  - **ÑéÖ¤**£º`./gradlew :app-reader:testDebugUnitTest :core-common:testDebugUnitTest` Í¨¹ı¡£

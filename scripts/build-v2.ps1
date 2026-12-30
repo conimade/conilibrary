@@ -126,8 +126,8 @@ function Build-NsisInstaller {
 }
 
 function Build-Android {
-    $libSo = Join-Path $RepoRoot "app-library\src\main\jniLibsrm64-v8a\libvplib_library.so"
-    $readerSo = Join-Path $RepoRoot "app-reader\src\main\jniLibsrm64-v8a\libvplib_reader.so"
+    $libSo = Join-Path $RepoRoot "app-library\src\main\jniLibs\arm64-v8a\libvplib_library.so"
+    $readerSo = Join-Path $RepoRoot "app-reader\src\main\jniLibs\arm64-v8a\libvplib_reader.so"
     if (-not (Test-Path -LiteralPath $libSo) -or -not (Test-Path -LiteralPath $readerSo)) {
         $rustScript = Join-Path $PSScriptRoot "build-rust.ps1"
         $rustCode = Invoke-Native "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $rustScript, "-Component", "all") $RepoRoot

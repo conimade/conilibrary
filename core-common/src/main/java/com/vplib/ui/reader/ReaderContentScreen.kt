@@ -26,11 +26,16 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -213,12 +218,12 @@ fun ReaderContentScreen(
             val controller = WindowCompat.getInsetsController(window, view)
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.statusBars())
+            controller.hide(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
             if (window != null) {
                 WindowCompat.getInsetsController(window, view)
-                    .show(WindowInsetsCompat.Type.statusBars())
+                    .show(WindowInsetsCompat.Type.systemBars())
                 WindowCompat.setDecorFitsSystemWindows(window, true)
             }
         }
@@ -736,18 +741,26 @@ fun ReaderContentScreen(
             val canGoPrev = if (dualPage) spreadStart > 0 else safeIndex > 0
             val canGoNext = if (dualPage) spreadStart + 2 < pages.size else safeIndex < pages.size - 1
             // Keep the footer row in the layout (so the page canvas keeps its
-            // paginated size) but hide it while zoomed, letting the magnified
-            // page use the full screen width and bottom area.
+            // paginated size) but hide it during normal reading and zoom. It
+            // is only revealed together with the table-of-contents/settings
+            // panel so the reading view stays full-screen and distraction-free.
+            val footerVisible = leftPage != null && !zoomed && showMenu
+            val navigationBarBottom = WindowInsets.navigationBars
+                .asPaddingValues()
+                .calculateBottomPadding()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .alpha(if (leftPage != null && !zoomed) 1f else 0f),
+                    // Lift the footer above the transient navigation bar without
+                    // changing the measured page area (avoids re-pagination).
+                    .offset(y = -navigationBarBottom)
+                    .alpha(if (footerVisible) 1f else 0f),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ReaderFooterAction(
                     label = "上一页",
-                    enabled = !zoomed && leftPage != null && canGoPrev,
+                    enabled = footerVisible && canGoPrev,
                     onClick = { changePage(-pageStep) },
                     modifier = Modifier.testTag("reader_prev_page"),
                 )
@@ -760,7 +773,7 @@ fun ReaderContentScreen(
                 )
                 ReaderFooterAction(
                     label = "下一页",
-                    enabled = !zoomed && leftPage != null && canGoNext,
+                    enabled = footerVisible && canGoNext,
                     onClick = { changePage(pageStep) },
                     modifier = Modifier.testTag("reader_next_page"),
                 )
@@ -803,6 +816,8 @@ fun ReaderContentScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 30.dp)
                     .background(
                         color = Color(0xFFFBF3E4),
                         shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
@@ -1124,13 +1139,17 @@ fun ReaderContentScreen(
     }
 }
 
-/** Shows or hides the system status bar while the L3 reader owns the window. */
+/**
+ * Shows or hides the system bars (top status bar and bottom navigation bar)
+ * while the L3 reader owns the window. Both bars stay hidden for immersive
+ * reading and are revealed together with the table-of-contents panel.
+ */
 internal fun setReaderStatusBarVisible(activity: Activity, view: View, visible: Boolean) {
     val controller = WindowCompat.getInsetsController(activity.window, view)
     if (visible) {
-        controller.show(WindowInsetsCompat.Type.statusBars())
+        controller.show(WindowInsetsCompat.Type.systemBars())
     } else {
-        controller.hide(WindowInsetsCompat.Type.statusBars())
+        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 }
 
