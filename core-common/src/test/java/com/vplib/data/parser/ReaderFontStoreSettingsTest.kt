@@ -1,6 +1,9 @@
 package com.vplib.data.parser
 
 import android.content.Context
+import android.database.MatrixCursor
+import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,7 +11,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -67,6 +72,82 @@ class ReaderFontStoreSettingsTest {
         } finally {
             file.delete()
             collection.delete()
+            prefs.edit().clear().commit()
+        }
+    }
+
+    @Test
+    fun safTreeResolverRecursivelyFindsAndSortsFontFiles() {
+        val treeUri = DocumentsContract.buildTreeDocumentUri("com.vplib.test.docs", "root")
+        val dirMime = DocumentsContract.Document.MIME_TYPE_DIR
+        val children = mapOf(
+            "root" to listOf(
+                Triple("dir1", "字体目录", dirMime),
+                Triple("doc1", "Top.otf", "font/otf"),
+                Triple("skip1", "cover.png", "image/png"),
+            ),
+            "dir1" to listOf(
+                Triple("dir2", "sub", dirMime),
+                Triple("doc2", "nested.ttc", "font/collection"),
+                Triple("doc3", "b.otc", "font/collection"),
+                Triple("doc4", "a.ttf", "font/ttf"),
+                Triple("root", "回环目录", dirMime),
+            ),
+            "dir2" to listOf(
+                Triple("doc5", "z.txt", "text/plain"),
+            ),
+        )
+
+        val uris = resolveTreeFontDocumentUris(treeUri) { uri, projection ->
+            val segments = uri.pathSegments
+            val docIndex = segments.indexOf("document")
+            val parentId = if (docIndex >= 0 && docIndex + 1 < segments.size) {
+                segments[docIndex + 1]
+            } else {
+                "root"
+            }
+            MatrixCursor(projection).apply {
+                children[parentId].orEmpty().forEach { (id, name, mime) ->
+                    addRow(arrayOf(id, name, mime))
+                }
+            }
+        }
+
+        val documentIds = uris.map { DocumentsContract.getDocumentId(it) }
+        assertEquals(listOf("doc4", "doc3", "doc2", "doc1"), documentIds)
+        assertTrue(uris.all { it.authority == "com.vplib.test.docs" })
+    }
+
+    @Test
+    fun batchImportContinuesPastInvalidFontAndImportsAllValidOnes() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val dir = java.io.File(context.filesDir, "fonts")
+        try {
+            val resolver = context.contentResolver
+            val shadowResolver = Shadows.shadowOf(resolver)
+            fun fontBytes(marker: Byte): ByteArray = byteArrayOf(
+                0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, marker,
+            )
+            val valid1 = Uri.parse("content://com.vplib.test.fonts/one.ttf")
+            val valid2 = Uri.parse("content://com.vplib.test.fonts/two.otf")
+            val invalid = Uri.parse("content://com.vplib.test.fonts/bad.ttf")
+            shadowResolver.registerInputStream(valid1, ByteArrayInputStream(fontBytes(1)))
+            shadowResolver.registerInputStream(valid2, ByteArrayInputStream(fontBytes(2)))
+            shadowResolver.registerInputStream(invalid, ByteArrayInputStream(ByteArray(13)))
+
+            val store = ReaderFontStore(context)
+            val report = store.importFonts(listOf(valid1, invalid, valid2))
+            assertEquals(2, report.importedCount)
+            assertEquals(1, report.failedCount)
+            val importedFiles = dir.listFiles()?.filter { it.isFile }.orEmpty()
+            assertEquals(2, importedFiles.size)
+            assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+            val listedIds = store.listFonts().map { it.id }.toSet()
+            assertTrue(report.imported.all { it.id in listedIds })
+        } finally {
+            dir.deleteRecursively()
             prefs.edit().clear().commit()
         }
     }

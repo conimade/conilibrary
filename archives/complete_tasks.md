@@ -975,3 +975,6 @@
 - [x] windows/android 字体支持 TTF、OTF、TTC、OTC
   - **实现**：Windows 导入字体白名单新增 `otc` 并更新文件对话框过滤器与界面提示；`vplib-reader` 系统字体目录扫描新增 `.otc`；Android `ReaderFontStore` 导入扩展名白名单新增 `otc` 并更新错误提示与阅读页说明文案。`ttcf` 集合魔数校验与系统/导入字体解析复用既有逻辑，兼容 TrueType/OpenType 单字体与 TTC/OTC 集合文件。
   - **验证**：`cargo test -p vplib-desktop-reader imported_fonts` 5 项通过（含 TTF/OTF/TTC/OTC 四种魔数导入与列表）；`./gradlew.bat :core-common:testDebugUnitTest --tests "com.vplib.data.parser.ReaderFontStoreSettingsTest"` 通过（含 `.otc` 文件列出与显示名测试）。
+- [x] windows/android 字体导入支持批量导入，支持导入文件夹
+  - **实现**：Windows plib-desktop-reader 新增 collect_font_files_in_folder / import_font_paths 递归扫描文件夹并批量导入 .ttf/.otf/.ttc/.otc，单个失败不中断批次且重复导入保持幂等；阅读设置“导入字体”页新增多选文件与选择文件夹两个入口及批量结果提示。Android ReaderFontStore 新增 importFonts 与 importFontTree（SAF 文档树递归扫描、逐文件容错），ReaderContentScreen 字体导入页改为多选文件与文件夹树两个选择入口并展示批量导入汇总。
+  - **验证**：cargo test -p vplib-desktop-reader imported_fonts 6 项通过（含多文件+嵌套文件夹批量导入、忽略非字体文件、坏文件容错、幂等重复导入）；./gradlew.bat :core-common:testDebugUnitTest --tests "com.vplib.data.parser.ReaderFontStoreSettingsTest" 通过（含 SAF 字体目录树递归过滤排序与批量导入跳过无效字体）。

@@ -44,6 +44,20 @@ pub struct ImportedFont {
     pub path: PathBuf,
 }
 
+/// One source that could not be imported during a batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedFontFailure {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// Result of a multi-file or folder font import.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImportedFontBatch {
+    pub imported: Vec<ImportedFont>,
+    pub failures: Vec<ImportedFontFailure>,
+}
+
 /// Default imported-font directory:
 /// `%LOCALAPPDATA%\ConiLibrary\fonts\`.
 pub fn default_imported_fonts_dir() -> PathBuf {
@@ -228,6 +242,89 @@ pub fn import_font_file(source: &Path) -> Result<ImportedFont, ImportedFontError
     import_font_file_to(source, &default_imported_fonts_dir())
 }
 
+/// Recursively collects supported font files under `dir`, sorted by path so
+/// batch imports are deterministic across filesystems.
+pub fn collect_font_files_in_folder(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                walk(&path, out);
+            } else if file_type.is_file() {
+                let supported = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(is_supported_extension);
+                if supported {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    if dir.is_dir() {
+        walk(dir, &mut files);
+    } else if dir
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(is_supported_extension)
+    {
+        files.push(dir.to_path_buf());
+    }
+    files.sort_by(|left, right| {
+        left.to_string_lossy()
+            .to_lowercase()
+            .cmp(&right.to_string_lossy().to_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    files
+}
+
+/// Expands selected files/folders and imports every supported font,
+/// continuing past individual failures so one bad file never aborts a batch.
+pub fn import_font_paths_to(sources: &[PathBuf], dir: &Path) -> ImportedFontBatch {
+    let mut batch = ImportedFontBatch::default();
+    let mut missing = Vec::new();
+    for source in sources {
+        if source.is_dir() {
+            missing.extend(collect_font_files_in_folder(source));
+        } else if source.is_file() {
+            missing.push(source.clone());
+        } else {
+            batch.failures.push(ImportedFontFailure {
+                path: source.clone(),
+                message: "文件或文件夹不存在".to_owned(),
+            });
+        }
+    }
+    for path in missing {
+        match import_font_file_to(&path, dir) {
+            Ok(font) => {
+                if !batch.imported.iter().any(|existing| existing.id == font.id) {
+                    batch.imported.push(font);
+                }
+            }
+            Err(error) => batch.failures.push(ImportedFontFailure {
+                path,
+                message: error.to_string(),
+            }),
+        }
+    }
+    batch
+}
+
+/// Batch-imports files or folders into the default app data fonts directory.
+pub fn import_font_paths(sources: &[PathBuf]) -> ImportedFontBatch {
+    import_font_paths_to(sources, &default_imported_fonts_dir())
+}
+
 /// Resolves a persisted `file:<filename>` id to raw font bytes.
 pub fn resolve_imported_font(id: &str) -> Option<SystemCjkFont> {
     let file_name = id.strip_prefix(IMPORT_PREFIX)?;
@@ -351,5 +448,55 @@ mod tests {
         assert_eq!(label_from_file_name("font_1a2b3c4d.ttf"), "font");
         assert_eq!(label_from_file_name("My_Font_1a2b3c4d.otf"), "My_Font");
         assert_eq!(label_from_file_name("PlainName.ttf"), "PlainName");
+    }
+
+    #[test]
+    fn batch_import_supports_multiple_files_and_nested_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("imported");
+        let folder = temp.path().join("fonts_collection");
+        let nested = folder.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        let a = temp.path().join("One.ttf");
+        let b = folder.join("Two.otf");
+        let c = nested.join("Three.ttc");
+        let c_otc = nested.join("Four.otc");
+        let ignored = nested.join("readme.txt");
+        let bad = nested.join("broken.ttf");
+        for path in [&a, &b, &c, &c_otc] {
+            fs::write(path, fake_font_bytes()).unwrap();
+        }
+        fs::write(&ignored, b"not a font").unwrap();
+        fs::write(&bad, b"not a font either").unwrap();
+
+        let collected = collect_font_files_in_folder(&folder);
+        assert_eq!(collected.len(), 4);
+        assert!(collected.iter().all(|path| path != &ignored));
+
+        let batch = import_font_paths_to(&[a.clone(), folder.clone()], &dir);
+        assert_eq!(batch.imported.len(), 4);
+        assert_eq!(batch.failures.len(), 1);
+        assert_eq!(batch.failures[0].path, bad);
+        let labels: Vec<_> = batch
+            .imported
+            .iter()
+            .map(|font| font.label.as_str())
+            .collect();
+        assert!(labels.contains(&"One"));
+        assert!(labels.contains(&"Two"));
+        assert!(labels.contains(&"Three"));
+        assert!(labels.contains(&"Four"));
+        assert_eq!(list_imported_fonts_in(&dir).len(), 4);
+
+        // Importing the same folder again stays idempotent.
+        let again = import_font_paths_to(&[folder], &dir);
+        assert_eq!(again.imported.len(), 3);
+        assert_eq!(again.failures.len(), 1);
+        assert_eq!(list_imported_fonts_in(&dir).len(), 4);
+
+        let missing = import_font_paths_to(&[temp.path().join("missing.ttf")], &dir);
+        assert!(missing.imported.is_empty());
+        assert_eq!(missing.failures.len(), 1);
     }
 }

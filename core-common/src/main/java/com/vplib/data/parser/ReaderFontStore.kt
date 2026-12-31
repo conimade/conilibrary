@@ -1,11 +1,15 @@
 package com.vplib.data.parser
 
 import android.content.Context
+import android.content.Intent
+import android.database.Cursor
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 
 /** One selectable reader font: bundled app font, system family or imported file. */
 data class ReaderFontOption(
@@ -15,6 +19,21 @@ data class ReaderFontOption(
     /** APK asset paths for bundled fonts; empty for system/imported fonts. */
     val assetPaths: List<String> = emptyList(),
 )
+
+/** One source that failed during a batch font import. */
+data class ReaderFontImportFailure(
+    val sourceName: String,
+    val message: String,
+)
+
+/** Result of a multi-file or folder font import. */
+data class ReaderFontImportReport(
+    val imported: List<ReaderFontOption>,
+    val failures: List<ReaderFontImportFailure>,
+) {
+    val importedCount: Int get() = imported.size
+    val failedCount: Int get() = failures.size
+}
 
 /**
  * Persists reader typography preferences and imported font files.
@@ -116,7 +135,7 @@ class ReaderFontStore(context: Context) {
         if (!dir.exists() && !dir.mkdirs()) {
             throw IllegalStateException("无法创建字体目录")
         }
-        val temp = File(dir, ".import_${System.currentTimeMillis()}.tmp")
+        val temp = File(dir, ".import_${System.currentTimeMillis()}_${System.nanoTime()}.tmp")
         try {
             var total = 0L
             appContext.contentResolver.openInputStream(uri)?.use { input ->
@@ -159,6 +178,42 @@ class ReaderFontStore(context: Context) {
             temp.delete()
             throw error
         }
+    }
+
+    /** Imports multiple picked font URIs, continuing past individual failures. */
+    fun importFonts(uris: List<Uri>): ReaderFontImportReport {
+        val imported = ArrayList<ReaderFontOption>(uris.size)
+        val failures = ArrayList<ReaderFontImportFailure>()
+        for (uri in uris) {
+            val sourceName = runCatching { queryDisplayName(uri) }.getOrNull() ?: uri.toString()
+            importFont(uri).fold(
+                onSuccess = { imported.add(it) },
+                onFailure = { error ->
+                    failures.add(
+                        ReaderFontImportFailure(
+                            sourceName = sourceName,
+                            message = error.message ?: error.javaClass.simpleName,
+                        ),
+                    )
+                },
+            )
+        }
+        return ReaderFontImportReport(imported = imported, failures = failures)
+    }
+
+    /** Recursively imports every supported font file inside a SAF folder tree. */
+    fun importFontTree(treeUri: Uri): ReaderFontImportReport {
+        try {
+            appContext.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        } catch (_: SecurityException) {
+        }
+        val uris = resolveTreeFontDocumentUris(treeUri) { queryUri, projection ->
+            appContext.contentResolver.query(queryUri, projection, null, null, null)
+        }
+        return importFonts(uris)
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -247,7 +302,54 @@ class ReaderFontStore(context: Context) {
             ReaderFontOption("system:cursive", "楷体"),
         )
 
-        private fun isSupportedExtension(name: String): Boolean =
+        internal fun isSupportedExtension(name: String): Boolean =
             name.substringAfterLast('.', "").lowercase() in SUPPORTED_EXTENSIONS
     }
+}
+
+/**
+ * Recursively walks a SAF document tree, returning supported font document URIs
+ * sorted by display name. [query] is injectable for in-memory tests.
+ */
+internal fun resolveTreeFontDocumentUris(
+    treeUri: Uri,
+    query: (Uri, Array<String>) -> Cursor?,
+): List<Uri> {
+    val rootDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
+    val visited = HashSet<String>()
+    val found = ArrayList<Pair<String, Uri>>()
+    val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+    )
+
+    fun walk(documentId: String) {
+        if (!visited.add(documentId)) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
+        var cursor: Cursor? = null
+        try {
+            cursor = query(childrenUri, projection)
+            if (cursor == null) return
+            while (cursor.moveToNext()) {
+                val childId = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: childId
+                val mime = cursor.getString(2)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    walk(childId)
+                } else if (ReaderFontStore.isSupportedExtension(name)) {
+                    found.add(
+                        name to DocumentsContract.buildDocumentUriUsingTree(treeUri, childId),
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            cursor?.close()
+        }
+    }
+
+    walk(rootDocumentId)
+    found.sortBy { it.first.lowercase(Locale.ROOT) }
+    return found.map { it.second }
 }

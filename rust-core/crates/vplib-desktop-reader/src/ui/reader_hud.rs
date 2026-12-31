@@ -919,24 +919,51 @@ impl ReaderHud {
         }
     }
 
-    fn import_font_from_dialog(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("导入字体")
+    fn import_font_files_from_dialog(&mut self) {
+        let paths = rfd::FileDialog::new()
+            .set_title("选择字体文件（可多选）")
             .add_filter("字体文件", &["ttf", "otf", "ttc", "otc"])
-            .pick_file()
+            .pick_files()
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return;
+        }
+        self.import_font_paths(&paths);
+    }
+
+    fn import_font_folder_from_dialog(&mut self) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("选择字体文件夹（包含子文件夹）")
+            .pick_folder()
         else {
             return;
         };
-        match crate::platform::imported_fonts::import_font_file(&path) {
-            Ok(font) => {
-                self.refresh_available_fonts();
-                self.set_font_family(Some(&font.id));
-                self.status = Some(format!("已导入字体：{}", font.label));
-            }
-            Err(error) => {
-                self.status = Some(format!("导入字体失败：{error}"));
-            }
+        self.import_font_paths(&[folder]);
+    }
+
+    fn import_font_paths(&mut self, paths: &[PathBuf]) {
+        let batch = crate::platform::imported_fonts::import_font_paths(paths);
+        self.refresh_available_fonts();
+        if let Some(first) = batch.imported.first() {
+            self.set_font_family(Some(&first.id));
         }
+        let imported_count = batch.imported.len();
+        let failure_count = batch.failures.len();
+        self.status = Some(match (imported_count, failure_count, batch.failures.first()) {
+            (0, 0, _) => "所选位置未找到支持的字体文件（.ttf / .otf / .ttc / .otc）".to_owned(),
+            (0, _, Some(failure)) => format!("导入字体失败：{}", failure.message),
+            (n, 0, _) => format!("已批量导入 {n} 个字体，当前：{}", batch.imported[0].label),
+            (n, m, Some(failure)) => format!(
+                "已导入 {n} 个字体，{m} 个失败（{}：{}）",
+                failure
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("未知文件"),
+                failure.message
+            ),
+            (n, m, None) => format!("已导入 {n} 个字体，{m} 个失败"),
+        });
     }
 
     fn refresh_available_fonts(&mut self) {
@@ -2531,7 +2558,8 @@ enum ReaderPanelAction {
     CloseMenu,
     JumpToChapter(usize),
     SelectFont(Option<String>),
-    ImportFont,
+    ImportFontFiles,
+    ImportFontFolder,
     SetSettingsPage(ReaderSettingsPage),
 }
 
@@ -3264,7 +3292,7 @@ impl ReaderHud {
                                     ui.add_space(4.0);
                                     ui.label(
                                         egui::RichText::new(
-                                            "从本地选择字体文件导入，导入后自动出现在“字体”页的列表中并切换为当前阅读字体。",
+                                            "从本地选择一个或多个字体文件，或直接导入整个文件夹（含子文件夹），导入后自动出现在“字体”页的列表中并切换为当前阅读字体。",
                                         )
                                         .small()
                                         .color(Color32::from_rgb(196, 178, 150)),
@@ -3273,12 +3301,23 @@ impl ReaderHud {
                                     if ui
                                         .add_sized(
                                             [panel_width, 34.0],
-                                            egui::Button::new("选择字体文件并导入")
+                                            egui::Button::new("选择字体文件并导入（可多选）")
                                                 .fill(button_fill),
                                         )
                                         .clicked()
                                     {
-                                        panel_actions.push(ReaderPanelAction::ImportFont);
+                                        panel_actions.push(ReaderPanelAction::ImportFontFiles);
+                                    }
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .add_sized(
+                                            [panel_width, 34.0],
+                                            egui::Button::new("选择字体文件夹并批量导入")
+                                                .fill(button_fill),
+                                        )
+                                        .clicked()
+                                    {
+                                        panel_actions.push(ReaderPanelAction::ImportFontFolder);
                                     }
                                     ui.add_space(6.0);
                                     ui.label(
@@ -3503,8 +3542,12 @@ impl ReaderHud {
                     self.set_font_family(family.as_deref());
                     self.settings_visible = true;
                 }
-                ReaderPanelAction::ImportFont => {
-                    self.import_font_from_dialog();
+                ReaderPanelAction::ImportFontFiles => {
+                    self.import_font_files_from_dialog();
+                    self.settings_visible = true;
+                }
+                ReaderPanelAction::ImportFontFolder => {
+                    self.import_font_folder_from_dialog();
                     self.settings_visible = true;
                 }
             }

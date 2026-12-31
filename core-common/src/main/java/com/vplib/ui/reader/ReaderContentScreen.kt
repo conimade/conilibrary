@@ -274,32 +274,63 @@ fun ReaderContentScreen(
         pan = Offset.Zero
     }
 
-    val fontPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            importStatus = "正在导入字体…"
-            scope.launch {
-                val result = withContext(Dispatchers.IO) { fontStore.importFont(uri) }
-                result.fold(
-                    onSuccess = { option ->
-                        fonts = fontStore.listFonts()
-                        selectedFontId = option.id
-                        fontStore.saveFontId(option.id)
-                        importStatus = "已导入字体：${option.label}"
-                        Log.i(
-                            READER_LOG_TAG,
-                            "VplibReader: font selected id=${option.id} label=${option.label}",
-                        )
-                        Log.i(READER_LOG_TAG, "VplibReader: font imported id=${option.id} label=${option.label}")
-                    },
-                    onFailure = { failure ->
-                        importStatus = "导入失败：${failure.message ?: "未知错误"}"
-                        Log.w(READER_LOG_TAG, "VplibReader: font import failed: ${failure.message}")
-                    },
+    fun runFontImport(uris: List<Uri>, folder: Uri? = null) {
+        if (uris.isEmpty() && folder == null) return
+        importStatus = "正在导入字体…"
+        scope.launch {
+            val report = withContext(Dispatchers.IO) {
+                if (folder != null) fontStore.importFontTree(folder) else fontStore.importFonts(uris)
+            }
+            fonts = fontStore.listFonts()
+            val first = report.imported.firstOrNull()
+            if (first != null) {
+                selectedFontId = first.id
+                fontStore.saveFontId(first.id)
+                Log.i(
+                    READER_LOG_TAG,
+                    "VplibReader: font selected id=${first.id} label=${first.label}",
+                )
+                Log.i(
+                    READER_LOG_TAG,
+                    "VplibReader: font imported count=${report.importedCount} id=${first.id}",
+                )
+            }
+            importStatus = when {
+                report.importedCount > 0 && report.failedCount == 0 -> {
+                    if (report.importedCount == 1) {
+                        "已导入字体：${first?.label.orEmpty()}"
+                    } else {
+                        "已批量导入 ${report.importedCount} 个字体，当前：${first?.label.orEmpty()}"
+                    }
+                }
+                report.importedCount > 0 -> {
+                    val failure = report.failures.first()
+                    "已导入 ${report.importedCount} 个字体，${report.failedCount} 个失败：${failure.sourceName}（${failure.message}）"
+                }
+                report.failedCount > 0 -> {
+                    val failure = report.failures.first()
+                    "导入失败：${failure.message}"
+                }
+                else -> "未找到支持的字体文件（.ttf / .otf / .ttc / .otc）"
+            }
+            report.failures.firstOrNull()?.let { failure ->
+                Log.w(
+                    READER_LOG_TAG,
+                    "VplibReader: font import failed ${failure.sourceName}: ${failure.message}",
                 )
             }
         }
+    }
+
+    val fontPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris: List<Uri> ->
+        runFontImport(uris)
+    }
+    val fontFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri: Uri? ->
+        if (uri != null) runFontImport(emptyList(), uri)
     }
 
     val assetManager = context.assets
@@ -1213,7 +1244,7 @@ fun ReaderContentScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "从任意目录选择字体文件导入，导入后会自动切换到该字体，并出现在“字体”页的列表中。",
+                            text = "从任意目录选择一个或多个字体文件，或直接导入整个文件夹（包含子文件夹）；导入后会自动切换到首个字体，并出现在“字体”页的列表中。",
                             color = Color(0xFF9A8468),
                             fontSize = 12.sp,
                         )
@@ -1227,13 +1258,19 @@ fun ReaderContentScreen(
                                 onClick = { fontPicker.launch(arrayOf("*/*")) },
                                 modifier = Modifier.testTag("reader_import_font"),
                             ) {
-                                Text("选择并导入字体", color = Color(0xFF7A5230), fontSize = 15.sp)
+                                Text("选择并导入字体（可多选）", color = Color(0xFF7A5230), fontSize = 15.sp)
                             }
                             Text(
                                 text = "支持 .ttf / .otf / .ttc / .otc",
                                 color = Color(0xFF9A8468),
                                 fontSize = 11.sp,
                             )
+                        }
+                        TextButton(
+                            onClick = { fontFolderPicker.launch(null) },
+                            modifier = Modifier.testTag("reader_import_font_folder"),
+                        ) {
+                            Text("选择字体文件夹批量导入", color = Color(0xFF7A5230), fontSize = 15.sp)
                         }
                         importStatus?.let { status ->
                             Spacer(Modifier.height(4.dp))
