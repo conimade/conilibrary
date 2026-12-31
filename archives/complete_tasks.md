@@ -960,3 +960,7 @@
 - [x] windows/android 书架上的书可以随意拖拽摆放到新的书架,就跟现实当中的书架一样我可以把书从书架的。三格第二列拖到第一个第三列。
   - **完成情况**：两端 `books` 表新增可空同步字段 `shelf_slot`（0..29，按层优先 `tier * 5 + column`，NULL 为自动排版）：Android Room v1→v2 无损迁移（`ALTER TABLE books ADD COLUMN shelf_slot INTEGER`，导出 `2.json`）与 `SyncLogCodec` 22 字段编码；Windows `vplib-desktop` / `vplib-desktop-reader` rusqlite v2 同步字段、`vplib-sync::BookRecord.shelf_slot` 合并规则与两端 Field 映射。Android `L2ShelfScreen` 长按书脊拖拽到目标格并高亮，`LibraryViewModel.updateBookShelfSlot` 事务内写入/交换占用者并各自写 `sync_log`；`LibraryShelfLayout` 优先显式槽位。Windows `L2ShelfView` 书脊拖拽（区分单击抽书与 6px 拖拽阈值）、目标格高亮与 ghost 跟随；`WorkspaceController.move_book_to_slot` 校验槽位、占用者交换/回退首个空槽、递增 `sync_version`、写同步日志并刷新书架。
   - **验证**：`cargo check --workspace` 通过；`cargo test --workspace` 全绿（含 `vplib-scene` 显式槽位/越界回退测试与 `vplib-desktop` `move_book_to_slot` 交换、持久化、同步日志及非法槽位测试）；`./gradlew.bat testDebugUnitTest` 全绿（含 v1→v2 真实 SQLite 迁移保留数据、ViewModel 槽位交换写入与同步日志、`LibraryShelfLayout` 显式槽位/交换测试）。
+
+- [x] windows/android 导入字体 , 名称没有正常显示。
+  - **修复**：Android `ReaderFontStore` 持久化原始字体显示名并保留 Unicode/下划线，旧文件从文件名剥离 `_<8位hex>` 哈希后缀；Windows `vplib-desktop-reader` 新增 `platform/imported_fonts.rs` 原子存储导入字体，阅读设置字体列表展示系统字体与原始名称的导入字体并支持导入后自动选中。
+  - **验证**：`./gradlew.bat :core-common:testDebugUnitTest --tests "com.vplib.data.parser.ReaderFontStoreSettingsTest"` 通过；`cargo test -p vplib-desktop-reader imported_fonts` 4 项通过；`cargo test -p vplib-desktop-reader font_family_selection` 通过；`cargo check -p vplib-desktop-reader -p vplib-common` 通过。

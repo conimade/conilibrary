@@ -145,7 +145,25 @@ fn resolve_reader_font(family: &str) -> Option<crate::platform::win_fonts::Syste
     if family.is_empty() {
         return None;
     }
+    if family.starts_with(crate::platform::imported_fonts::IMPORT_PREFIX) {
+        return crate::platform::imported_fonts::resolve_imported_font(family);
+    }
     crate::platform::win_fonts::SystemFontCatalog::load().select_family(family)
+}
+
+/// One selectable entry in the reader settings font picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FontChoice {
+    id: String,
+    label: String,
+}
+
+fn font_display_label(id: &str) -> String {
+    if id.starts_with(crate::platform::imported_fonts::IMPORT_PREFIX) {
+        crate::platform::imported_fonts::display_label_for_id(id)
+    } else {
+        id.to_owned()
+    }
 }
 
 /// Installs a lightweight system CJK font for the startup/recent-reading UI.
@@ -598,8 +616,9 @@ pub struct ReaderHud {
     /// Last reading font family registered into egui; `None` forces one
     /// registration on the first frame.
     reader_ui_font_installed: Option<Option<String>>,
-    /// Lazily scanned Windows font families shown by the settings picker.
-    available_fonts: Option<Vec<String>>,
+    /// Lazily scanned Windows font families plus imported fonts shown by the
+    /// settings picker.
+    available_fonts: Option<Vec<FontChoice>>,
     /// Explicit derived-cache directory for EPUB/TXT parse results.
     reader_cache_dir: PathBuf,
     /// GPU textures for decoded EPUB images keyed like `ReaderSession::image_sources`.
@@ -850,7 +869,8 @@ impl ReaderHud {
             (Some(_), Some(font)) => Some(font.family.clone()),
             (Some(missing), None) => {
                 self.status = Some(format!(
-                    "未找到字体“{missing}”，已回退为{BUNDLED_READER_FONT_LABEL}"
+                    "未找到字体“{}”，已回退为{BUNDLED_READER_FONT_LABEL}",
+                    font_display_label(missing)
                 ));
                 None
             }
@@ -881,7 +901,8 @@ impl ReaderHud {
             session.code_pan_drag = None;
             let label = effective
                 .as_deref()
-                .unwrap_or(BUNDLED_READER_FONT_LABEL);
+                .map(font_display_label)
+                .unwrap_or_else(|| BUNDLED_READER_FONT_LABEL.to_owned());
             session.notice = Some(format!("阅读字体：{label}"));
         }
         if changed {
@@ -891,10 +912,46 @@ impl ReaderHud {
 
     fn ensure_available_fonts(&mut self) {
         if self.available_fonts.is_none() {
-            let families = crate::platform::win_fonts::SystemFontCatalog::load()
-                .available_families();
-            self.available_fonts = Some(families);
+            self.refresh_available_fonts();
         }
+    }
+
+    fn import_font_from_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导入字体")
+            .add_filter("字体文件", &["ttf", "otf", "ttc"])
+            .pick_file()
+        else {
+            return;
+        };
+        match crate::platform::imported_fonts::import_font_file(&path) {
+            Ok(font) => {
+                self.refresh_available_fonts();
+                self.set_font_family(Some(&font.id));
+                self.status = Some(format!("已导入字体：{}", font.label));
+            }
+            Err(error) => {
+                self.status = Some(format!("导入字体失败：{error}"));
+            }
+        }
+    }
+
+    fn refresh_available_fonts(&mut self) {
+        let mut choices: Vec<FontChoice> =
+            crate::platform::win_fonts::SystemFontCatalog::load()
+                .available_families()
+                .into_iter()
+                .map(|family| FontChoice {
+                    label: family.clone(),
+                    id: family,
+                })
+                .collect();
+        let imported = crate::platform::imported_fonts::list_imported_fonts();
+        choices.extend(imported.into_iter().map(|font| FontChoice {
+            id: font.id,
+            label: font.label,
+        }));
+        self.available_fonts = Some(choices);
     }
 
     /// Toggles character-level code wrapping vs single-line horizontal pan.
@@ -2450,6 +2507,7 @@ enum ReaderPanelAction {
     CloseMenu,
     JumpToChapter(usize),
     SelectFont(Option<String>),
+    ImportFont,
 }
 
 #[derive(Debug, Clone)]
@@ -2483,7 +2541,7 @@ struct ReaderFrameSnapshot {
     top_blank_lines: u32,
     bottom_blank_lines: u32,
     font_family: Option<String>,
-    available_fonts: Vec<String>,
+    available_fonts: Vec<FontChoice>,
     bookmarked: bool,
     has_session: bool,
     menu_visible: bool,
@@ -3023,7 +3081,15 @@ impl ReaderHud {
                             let current_font_label = snapshot
                                 .font_family
                                 .as_deref()
-                                .unwrap_or(BUNDLED_READER_FONT_LABEL);
+                                .map(|id| {
+                                    snapshot
+                                        .available_fonts
+                                        .iter()
+                                        .find(|choice| choice.id == id)
+                                        .map(|choice| choice.label.clone())
+                                        .unwrap_or_else(|| font_display_label(id))
+                                })
+                                .unwrap_or_else(|| BUNDLED_READER_FONT_LABEL.to_owned());
                             egui::ComboBox::from_id_salt("conireader_reader_font")
                                 .width(panel_width)
                                 .selected_text(current_font_label)
@@ -3040,24 +3106,37 @@ impl ReaderHud {
                                     egui::ScrollArea::vertical()
                                         .max_height(220.0)
                                         .show(ui, |ui| {
-                                            for family in &snapshot.available_fonts {
+                                            for choice in &snapshot.available_fonts {
                                                 let selected = snapshot
                                                     .font_family
                                                     .as_deref()
-                                                    == Some(family.as_str());
+                                                    == Some(choice.id.as_str());
                                                 if ui
-                                                    .selectable_label(selected, family)
+                                                    .selectable_label(selected, &choice.label)
                                                     .clicked()
                                                 {
                                                     panel_actions.push(
                                                         ReaderPanelAction::SelectFont(Some(
-                                                            family.clone(),
+                                                            choice.id.clone(),
                                                         )),
                                                     );
                                                 }
                                             }
                                         });
                                 });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::Button::new("导入字体").fill(button_fill))
+                                    .clicked()
+                                {
+                                    panel_actions.push(ReaderPanelAction::ImportFont);
+                                }
+                                ui.label(
+                                    egui::RichText::new("支持 .ttf / .otf / .ttc")
+                                        .small()
+                                        .color(Color32::from_rgb(196, 178, 150)),
+                                );
+                            });
                             ui.add_space(10.0);
                             ui.label(
                                 egui::RichText::new("页面上下留白（行）")
@@ -3327,6 +3406,10 @@ impl ReaderHud {
                 }
                 ReaderPanelAction::SelectFont(family) => {
                     self.set_font_family(family.as_deref());
+                    self.settings_visible = true;
+                }
+                ReaderPanelAction::ImportFont => {
+                    self.import_font_from_dialog();
                     self.settings_visible = true;
                 }
             }

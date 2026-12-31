@@ -36,6 +36,36 @@ class ReaderFontStoreSettingsTest {
     }
 
     @Test
+    fun importedFontLabelPreservesChineseAndUnderscores() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val dir = java.io.File(context.filesDir, "fonts")
+        val file = java.io.File(dir, "思源宋体_SourceHan_1a2b3c4d.ttf")
+        try {
+            assertTrue(dir.exists() || dir.mkdirs())
+            file.writeBytes(byteArrayOf(0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            val store = ReaderFontStore(context)
+
+            // Existing imports without metadata still recover the full
+            // human-readable filename (including CJK and inner underscores).
+            val fromName = store.listFonts().first { it.id == ReaderFontStore.IMPORT_PREFIX + file.name }
+            assertEquals("思源宋体_SourceHan", fromName.label)
+
+            // New imports persist the exact original display name.
+            prefs.edit().putString("font_label:" + file.name, "思源宋体 SourceHan").commit()
+            val fromPrefs = store.listFonts().first { it.id == ReaderFontStore.IMPORT_PREFIX + file.name }
+            assertEquals("思源宋体 SourceHan", fromPrefs.label)
+
+            assertEquals("思源宋体_SourceHan", ReaderFontStore.sanitizeImportStem("思源宋体_SourceHan"))
+            assertEquals("A_B", ReaderFontStore.sanitizeImportStem("A/B"))
+        } finally {
+            file.delete()
+            prefs.edit().clear().commit()
+        }
+    }
+
+    @Test
     fun codeTogglesDefaultAndPersistWithoutChangingExistingKeys() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)

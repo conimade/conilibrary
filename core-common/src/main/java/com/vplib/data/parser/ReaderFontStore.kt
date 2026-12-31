@@ -76,17 +76,31 @@ class ReaderFontStore(context: Context) {
     fun listFonts(): List<ReaderFontOption> {
         val imported = fontDir.listFiles()
             ?.filter { it.isFile && isSupportedExtension(it.name) }
-            ?.sortedBy { it.name.lowercase() }
             ?.map { file ->
                 ReaderFontOption(
                     id = IMPORT_PREFIX + file.name,
-                    label = file.nameWithoutExtension.substringBeforeLast('_').ifBlank { file.nameWithoutExtension },
+                    label = importedFontLabel(file),
                     file = file,
                 )
             }
+            ?.sortedWith(compareBy({ it.label.lowercase() }, { it.id }))
             .orEmpty()
         return BUILTIN_FONTS + imported
     }
+
+    private fun importedFontLabel(file: File): String {
+        val stored = prefs.getString(labelPrefKey(file.name), null)
+        if (!stored.isNullOrBlank()) return stored
+        return displayLabelFromFileName(file.name)
+    }
+
+    private fun displayLabelFromFileName(fileName: String): String {
+        val stem = fileName.substringBeforeLast('.')
+        val match = HASH_SUFFIX_REGEX.matchEntire(stem)
+        return (match?.groupValues?.getOrNull(1) ?: stem).ifBlank { "导入字体" }
+    }
+
+    private fun labelPrefKey(fileName: String): String = KEY_FONT_LABEL_PREFIX + fileName
 
     /**
      * Copies a user-picked font URI into the private font directory.
@@ -125,11 +139,9 @@ class ReaderFontStore(context: Context) {
                 throw IllegalArgumentException("字体文件无效或为空")
             }
             validateFontMagic(temp)
-            val base = displayName.substringBeforeLast('.').ifBlank { "font" }
-                .replace(Regex("[^A-Za-z0-9_-]+"), "_")
-                .trim('_')
-                .take(40)
-                .ifBlank { "font" }
+            val label = displayName.substringBeforeLast('.').ifBlank { "导入字体" }.trim()
+                .ifBlank { "导入字体" }
+            val base = sanitizeImportStem(label)
             val digest = MessageDigest.getInstance("SHA-256").digest(temp.readBytes())
             val hash = digest.take(4).joinToString("") { "%02x".format(it) }
             val target = File(dir, "${base}_$hash.$extension")
@@ -138,7 +150,10 @@ class ReaderFontStore(context: Context) {
             } else if (!temp.renameTo(target)) {
                 throw IllegalStateException("无法保存字体文件")
             }
-            val label = displayName.substringBeforeLast('.').ifBlank { "导入字体" }
+            // Preserve the exact user-visible font name (including CJK and
+            // underscores) instead of trying to recover it from the sanitized
+            // on-disk filename later.
+            prefs.edit().putString(labelPrefKey(target.name), label).apply()
             ReaderFontOption(id = IMPORT_PREFIX + target.name, label = label, file = target)
         } catch (error: Throwable) {
             temp.delete()
@@ -181,6 +196,7 @@ class ReaderFontStore(context: Context) {
         const val KEY_SHOW_CODE_LINE_NUMBERS = "show_code_line_numbers"
         const val KEY_TOP_BLANK_LINES = "top_blank_lines"
         const val KEY_BOTTOM_BLANK_LINES = "bottom_blank_lines"
+        const val KEY_FONT_LABEL_PREFIX = "font_label:"
         const val DEFAULT_BLANK_LINES = 1
         const val MIN_BLANK_LINES = 0
         const val MAX_BLANK_LINES = 8
@@ -203,6 +219,21 @@ class ReaderFontStore(context: Context) {
         )
         private const val MAX_FONT_BYTES = 32L * 1024L * 1024L
         private val SUPPORTED_EXTENSIONS = setOf("ttf", "otf", "ttc")
+        private val HASH_SUFFIX_REGEX = Regex("^(.*)_[0-9a-fA-F]{8}$")
+        private val INVALID_FILE_CHARS = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]+")
+
+        internal fun sanitizeImportStem(label: String): String {
+            val sanitized = label.replace(INVALID_FILE_CHARS, "_").trim('.', ' ', '_')
+                .take(60)
+                .ifBlank { "font" }
+            return if (sanitized.equals("CON", true) || sanitized.equals("PRN", true) ||
+                sanitized.equals("AUX", true) || sanitized.equals("NUL", true)
+            ) {
+                "font_$sanitized"
+            } else {
+                sanitized
+            }
+        }
 
         val BUILTIN_FONTS: List<ReaderFontOption> = listOf(
             ReaderFontOption(
