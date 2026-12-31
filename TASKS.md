@@ -11,14 +11,6 @@
 
 ## 阶段一：`vplib-common` 数据模型、派生色与持久化（共享基座）
 
-- [ ] **T-2202：实现线性空间色彩转换、WCAG 对比度计算与语义派生色算法**
-  - **目标文件**：`rust-core/crates/vplib-common/src/config/color_math.rs`
-  - **实现细节**：
-    - 实现 HEX 解析（支持 `#RRGGBB` 校验与容错）、sRGB ↔ 线性空间转换（`[f32; 3]`）及相对亮度（Relative Luminance）计算。
-    - 实现 `wcag_contrast_ratio(paper_hex, text_hex) -> f32` 与 `suggest_readable_text_hex(paper_hex, text_hex) -> String`（保持文字色相与饱和度，二分搜索调整明度至对比度 ≥ 4.5）。
-    - 实现 `ResolvedAppearancePalette` 派生结构：自动计算主/次文字色（`mix 0.50`）、分割线/引用框线色（`mix 0.22`）、以及适配深浅底色的批注高亮 RGBA。
-  - **验收标准**：单元测试覆盖纯白/纯黑边界（对比度 21.0）、低对比度警告阈值（`< 3.0`）及一键亮度修复输出。
-
 - [ ] **T-2203：SQLite 配置表迁移与 `vplib-sync` 跨设备外观同步适配**
   - **目标文件**：`rust-core/crates/vplib-common/src/db/settings.rs`、`rust-core/crates/vplib-sync/src/sync_payload.rs`
   - **实现细节**：

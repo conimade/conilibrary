@@ -993,3 +993,13 @@
   - **验收标准**：`cargo test -p vplib-common` 通过；缺失新字段的旧版 JSON 反序列化时自动回退至默认值（`#FBF9F5` + `#181818` + `Cotton` 0.35）。
   - **实现**：新增 `config::appearance` 模块并在 `config/mod.rs`、`lib.rs` 导出；实现 `PaperTextureId`（snake_case 序列化、`as_str`/`FromStr`/`parse_id`）、三向独立 `ReaderAppearanceConfig`（带 serde 缺省回退、强度/缩放钳制、历史色大写规范化与 4 格 LRU）、8 款纸张预设、7 款文字预设与 4 款快捷组合预设，并提供按 id 查询、预设应用与单维度更新方法。
   - **验证**：`cargo test -p vplib-common` 26 项通过（含默认值、旧 JSON 缺字段回退、纸纹字符串映射、两套色板与快捷组合、维度独立修改、LRU 历史与参数钳制、序列化往返）；`cargo check --workspace` 通过（仅存量无关警告）。
+
+- [x] **T-2202：实现线性空间色彩转换、WCAG 对比度计算与语义派生色算法**
+  - **目标文件**：`rust-core/crates/vplib-common/src/config/color_math.rs`
+  - **实现细节**：
+    - 实现 HEX 解析（支持 `#RRGGBB` 校验与容错）、sRGB ↔ 线性空间转换（`[f32; 3]`）及相对亮度（Relative Luminance）计算。
+    - 实现 `wcag_contrast_ratio(paper_hex, text_hex) -> f32` 与 `suggest_readable_text_hex(paper_hex, text_hex) -> String`（保持文字色相与饱和度，二分搜索调整明度至对比度 ≥ 4.5）。
+    - 实现 `ResolvedAppearancePalette` 派生结构：自动计算主/次文字色（`mix 0.50`）、分割线/引用框线色（`mix 0.22`）、以及适配深浅底色的批注高亮 RGBA。
+  - **验收标准**：单元测试覆盖纯白/纯黑边界（对比度 21.0）、低对比度警告阈值（`< 3.0`）及一键亮度修复输出。
+  - **实现**：新增 `config::color_math` 并在 `config/mod.rs` 导出；实现容错 HEX 解析与 `#RRGGBB` 规范化、sRGB/线性互转、相对亮度与 WCAG 对比度、`is_low_contrast`/`meets_wcag_aa`/`check_contrast` 报告、HSL 往返与 `suggest_readable_text_hex`（保持色相饱和度、16 步二分并针对 8-bit 量化回退校验至 `>= 4.5`）、`ResolvedAppearancePalette`（正文/页眉页脚 `mix 0.50`/分割线 `mix 0.22`/深浅纸批注高亮 RGBA `0.28` vs `0.22`/中缝阴影深纸衰减 `0.35`/浅深底色判定阈值 `0.18`）。
+  - **验证**：`cargo test -p vplib-common` 36 项通过（含黑白对比度 21.0、`< 3.0` 低对比告警、一键修复保持色相并达 `>= 4.5`、非法 HEX 容错、线性 mix 派生色与深色纸高亮/中缝衰减）；`cargo check --workspace` 通过（仅存量无关警告）。
