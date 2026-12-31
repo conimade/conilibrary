@@ -164,7 +164,11 @@ class ReaderContentScreenTest {
         }
         composeRule.onNodeWithTag("reader_settings_title").assertIsDisplayed()
         composeRule.onNodeWithTag("reader_font_size_up").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_settings_tab_import_font").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("reader_import_font").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_settings_tab_typography").performClick()
+        composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("reader_index_list").fetchSemanticsNodes().let {
             assertTrue(it.isEmpty())
         }
@@ -371,7 +375,11 @@ class ReaderContentScreenTest {
                 composeRule.onAllNodesWithTag("reader_settings_title").fetchSemanticsNodes().isNotEmpty()
             }
 
+            composeRule.onNodeWithTag("reader_settings_tab_import_font").performClick()
+            composeRule.waitForIdle()
             composeRule.onNodeWithTag("reader_import_font").assertIsDisplayed()
+            composeRule.onNodeWithTag("reader_settings_tab_code").performClick()
+            composeRule.waitForIdle()
             composeRule.onNodeWithTag("reader_code_block_wrap_switch").performScrollTo()
             composeRule.onNodeWithTag("reader_code_block_wrap_state").assertTextContains("当前：折行")
             composeRule.onNodeWithTag("reader_code_line_numbers_state").assertTextContains("当前：隐藏")

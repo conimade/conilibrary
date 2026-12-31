@@ -1,6 +1,5 @@
 # 任务清单（TASKS.md）
  
- - [ ] windows/android   导入字体可放到一个独立设置页。把现在的设置页做成多页面的设置。因为一页放不下，太拥挤了
  - [ ] windows/android 书的侧封文字要紧凑一点。现在他们的间隔宽了。
  - [ ] windows/android 字体支持 TTF、OTF、TTC、OTC
  - [ ] windows/android 字体导入支持批量导入，支持导入文件夹。

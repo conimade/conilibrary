@@ -151,6 +151,14 @@ private data class ReaderIndexEntry(
     val pageIndex: Int,
 )
 
+/** Sub-pages of the reader settings panel. */
+private enum class ReaderSettingsPage(val label: String, val tag: String) {
+    TYPOGRAPHY("排版", "typography"),
+    FONT("字体", "font"),
+    IMPORT_FONT("导入字体", "import_font"),
+    CODE("代码", "code"),
+}
+
 /**
  * L3 page renderer: parchment page with chapter title, paginated body text,
  * page indicator, tap zones and horizontal swipe page turns.
@@ -237,6 +245,7 @@ fun ReaderContentScreen(
         }
     }
     var showSettingsPage by remember { mutableStateOf(false) }
+    var settingsPage by remember { mutableStateOf(ReaderSettingsPage.TYPOGRAPHY) }
     var importStatus by remember { mutableStateOf<String?>(null) }
     var boxOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     val leftPlacements = remember(spreadStart, leftPage?.text, codeBlockWrap, showCodeLineNumbers) {
@@ -866,6 +875,7 @@ fun ReaderContentScreen(
                         IconButton(
                             onClick = {
                                 showSettingsPage = true
+                                settingsPage = ReaderSettingsPage.TYPOGRAPHY
                                 Log.i(READER_LOG_TAG, "VplibReader: settings page opened from index gear")
                             },
                             modifier = Modifier
@@ -967,288 +977,341 @@ fun ReaderContentScreen(
                 }
                 Spacer(Modifier.height(4.dp))
 
-                // Font size controls.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "字号",
-                        color = READER_INK,
-                        fontSize = 15.sp,
-                        modifier = Modifier.padding(end = 12.dp),
-                    )
-                    TextButton(
-                        onClick = { changeFontSize(-ReaderFontStore.FONT_SIZE_STEP) },
-                        enabled = fontSizeSp > ReaderFontStore.MIN_FONT_SIZE_SP,
-                        modifier = Modifier.testTag("reader_font_size_down"),
-                    ) {
-                        Text(
-                            text = "A-",
-                            color = Color(0xFF7A5230),
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                    ReaderSettingsPage.entries.forEach { page ->
+                        val selected = settingsPage == page
+                        TextButton(
+                            onClick = {
+                                settingsPage = page
+                                Log.i(READER_LOG_TAG, "VplibReader: settings tab=${page.tag}")
+                            },
+                            modifier = Modifier.testTag("reader_settings_tab_${page.tag}"),
+                        ) {
+                            Text(
+                                text = page.label,
+                                color = if (selected) READER_INK else Color(0xFF9A8468),
+                                fontSize = 15.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
                     }
-                    Text(
-                        text = "${fontSizeSp}sp",
-                        color = READER_INK,
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .padding(horizontal = 8.dp)
-                            .testTag("reader_font_size_value"),
-                    )
-                    TextButton(
-                        onClick = { changeFontSize(ReaderFontStore.FONT_SIZE_STEP) },
-                        enabled = fontSizeSp < ReaderFontStore.MAX_FONT_SIZE_SP,
-                        modifier = Modifier.testTag("reader_font_size_up"),
-                    ) {
-                        Text(
-                            text = "A+",
-                            color = Color(0xFF7A5230),
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = "13sp - ${ReaderFontStore.MAX_FONT_SIZE_SP}sp",
-                        color = Color(0xFF9A8468),
-                        fontSize = 11.sp,
-                    )
                 }
-
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "字体",
-                    color = READER_INK,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
                 Spacer(Modifier.height(4.dp))
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 230.dp)
-                        .verticalScroll(rememberScrollState())
-                        .testTag("reader_font_list"),
-                ) {
-                    fonts.forEach { option ->
-                        key(option.id) {
-                        val selected = option.id == selectedFontId
-                        val previewFamily = remember(option.id, fonts, assetManager) {
-                            resolveReaderFontFamily(option.id, fonts, assetManager)
+                when (settingsPage) {
+                    ReaderSettingsPage.TYPOGRAPHY -> {
+                        // Font size controls.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "字号",
+                                color = READER_INK,
+                                fontSize = 15.sp,
+                                modifier = Modifier.padding(end = 12.dp),
+                            )
+                            TextButton(
+                                onClick = { changeFontSize(-ReaderFontStore.FONT_SIZE_STEP) },
+                                enabled = fontSizeSp > ReaderFontStore.MIN_FONT_SIZE_SP,
+                                modifier = Modifier.testTag("reader_font_size_down"),
+                            ) {
+                                Text(
+                                    text = "A-",
+                                    color = Color(0xFF7A5230),
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Text(
+                                text = "${fontSizeSp}sp",
+                                color = READER_INK,
+                                fontSize = 16.sp,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp)
+                                    .testTag("reader_font_size_value"),
+                            )
+                            TextButton(
+                                onClick = { changeFontSize(ReaderFontStore.FONT_SIZE_STEP) },
+                                enabled = fontSizeSp < ReaderFontStore.MAX_FONT_SIZE_SP,
+                                modifier = Modifier.testTag("reader_font_size_up"),
+                            ) {
+                                Text(
+                                    text = "A+",
+                                    color = Color(0xFF7A5230),
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                text = "13sp - ${ReaderFontStore.MAX_FONT_SIZE_SP}sp",
+                                color = Color(0xFF9A8468),
+                                fontSize = 11.sp,
+                            )
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        // Configurable blank lines above/below page content.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "顶部留白",
+                                color = READER_INK,
+                                fontSize = 15.sp,
+                                modifier = Modifier.padding(end = 12.dp),
+                            )
+                            TextButton(
+                                onClick = {
+                                    val next = (topBlankLines - 1).coerceAtLeast(ReaderFontStore.MIN_BLANK_LINES)
+                                    if (next != topBlankLines) {
+                                        topBlankLines = next
+                                        fontStore.saveTopBlankLines(next)
+                                    }
+                                },
+                                enabled = topBlankLines > ReaderFontStore.MIN_BLANK_LINES,
+                                modifier = Modifier.testTag("reader_top_blank_down"),
+                            ) {
+                                Text("−", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Text(
+                                text = "${topBlankLines} 行",
+                                color = READER_INK,
+                                fontSize = 16.sp,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp)
+                                    .testTag("reader_top_blank_value"),
+                            )
+                            TextButton(
+                                onClick = {
+                                    val next = (topBlankLines + 1).coerceAtMost(ReaderFontStore.MAX_BLANK_LINES)
+                                    if (next != topBlankLines) {
+                                        topBlankLines = next
+                                        fontStore.saveTopBlankLines(next)
+                                    }
+                                },
+                                enabled = topBlankLines < ReaderFontStore.MAX_BLANK_LINES,
+                                modifier = Modifier.testTag("reader_top_blank_up"),
+                            ) {
+                                Text("+", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "底部留白",
+                                color = READER_INK,
+                                fontSize = 15.sp,
+                                modifier = Modifier.padding(end = 12.dp),
+                            )
+                            TextButton(
+                                onClick = {
+                                    val next = (bottomBlankLines - 1)
+                                        .coerceAtLeast(ReaderFontStore.MIN_BLANK_LINES)
+                                    if (next != bottomBlankLines) {
+                                        bottomBlankLines = next
+                                        fontStore.saveBottomBlankLines(next)
+                                    }
+                                },
+                                enabled = bottomBlankLines > ReaderFontStore.MIN_BLANK_LINES,
+                                modifier = Modifier.testTag("reader_bottom_blank_down"),
+                            ) {
+                                Text("−", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Text(
+                                text = "${bottomBlankLines} 行",
+                                color = READER_INK,
+                                fontSize = 16.sp,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp)
+                                    .testTag("reader_bottom_blank_value"),
+                            )
+                            TextButton(
+                                onClick = {
+                                    val next = (bottomBlankLines + 1).coerceAtMost(ReaderFontStore.MAX_BLANK_LINES)
+                                    if (next != bottomBlankLines) {
+                                        bottomBlankLines = next
+                                        fontStore.saveBottomBlankLines(next)
+                                    }
+                                },
+                                enabled = bottomBlankLines < ReaderFontStore.MAX_BLANK_LINES,
+                                modifier = Modifier.testTag("reader_bottom_blank_up"),
+                            ) {
+                                Text("+", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    ReaderSettingsPage.FONT -> {
+                        Text(
+                            text = "字体",
+                            color = READER_INK,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(4.dp))
+
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { selectFont(option) }
-                                .background(
-                                    if (selected) Color(0xFFEAD9BC) else Color.Transparent,
-                                    RoundedCornerShape(10.dp),
-                                )
-                                .padding(horizontal = 10.dp, vertical = 10.dp)
-                                .testTag("reader_font_option_${option.id}"),
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState())
+                                .testTag("reader_font_list"),
+                        ) {
+                            fonts.forEach { option ->
+                                key(option.id) {
+                                    val selected = option.id == selectedFontId
+                                    val previewFamily = remember(option.id, fonts, assetManager) {
+                                        resolveReaderFontFamily(option.id, fonts, assetManager)
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { selectFont(option) }
+                                            .background(
+                                                if (selected) Color(0xFFEAD9BC) else Color.Transparent,
+                                                RoundedCornerShape(10.dp),
+                                            )
+                                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                                            .testTag("reader_font_option_${option.id}"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = option.label,
+                                            color = READER_INK,
+                                            fontFamily = previewFamily,
+                                            fontSize = 17.sp,
+                                        )
+                                        if (selected) {
+                                            Text(
+                                                text = "当前",
+                                                color = Color(0xFF7A5230),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ReaderSettingsPage.IMPORT_FONT -> {
+                        Text(
+                            text = "导入字体",
+                            color = READER_INK,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "从任意目录选择字体文件导入，导入后会自动切换到该字体，并出现在“字体”页的列表中。",
+                            color = Color(0xFF9A8468),
+                            fontSize = 12.sp,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
+                            TextButton(
+                                onClick = { fontPicker.launch(arrayOf("*/*")) },
+                                modifier = Modifier.testTag("reader_import_font"),
+                            ) {
+                                Text("选择并导入字体", color = Color(0xFF7A5230), fontSize = 15.sp)
+                            }
                             Text(
-                                text = option.label,
-                                color = READER_INK,
-                                fontFamily = previewFamily,
-                                fontSize = 17.sp,
+                                text = "支持 .ttf / .otf / .ttc",
+                                color = Color(0xFF9A8468),
+                                fontSize = 11.sp,
                             )
-                            if (selected) {
+                        }
+                        importStatus?.let { status ->
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = status,
+                                color = Color(0xFF7A5230),
+                                fontSize = 13.sp,
+                                modifier = Modifier.testTag("reader_font_import_status"),
+                            )
+                        }
+                    }
+
+                    ReaderSettingsPage.CODE -> {
+                        Text(
+                            text = "代码显示",
+                            color = READER_INK,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "当前",
-                                    color = Color(0xFF7A5230),
-                                    fontSize = 12.sp,
+                                    text = "代码块折行 / 横向滚动",
+                                    color = READER_INK,
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
+                                Text(
+                                    text = if (codeBlockWrap) "当前：折行" else "当前：横向滚动",
+                                    color = Color(0xFF7A5230),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.testTag("reader_code_block_wrap_state"),
+                                )
                             }
+                            Switch(
+                                checked = codeBlockWrap,
+                                onCheckedChange = { checked ->
+                                    codeBlockWrap = checked
+                                    fontStore.saveCodeBlockWrap(checked)
+                                    Log.i(READER_LOG_TAG, "VplibReader: code_block_wrap=$checked")
+                                },
+                                modifier = Modifier.testTag("reader_code_block_wrap_switch"),
+                            )
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "显示代码行号",
+                                    color = READER_INK,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = if (showCodeLineNumbers) "当前：显示" else "当前：隐藏",
+                                    color = Color(0xFF7A5230),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.testTag("reader_code_line_numbers_state"),
+                                )
+                            }
+                            Switch(
+                                checked = showCodeLineNumbers,
+                                onCheckedChange = { checked ->
+                                    showCodeLineNumbers = checked
+                                    fontStore.saveShowCodeLineNumbers(checked)
+                                    Log.i(READER_LOG_TAG, "VplibReader: show_code_line_numbers=$checked")
+                                },
+                                modifier = Modifier.testTag("reader_code_line_numbers_switch"),
+                            )
                         }
-                    }
-                }
-
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    TextButton(
-                        onClick = { fontPicker.launch(arrayOf("*/*")) },
-                        modifier = Modifier.testTag("reader_import_font"),
-                    ) {
-                        Text("导入字体", color = Color(0xFF7A5230), fontSize = 15.sp)
-                    }
-                    Text(
-                        text = "支持 .ttf / .otf / .ttc，从任意目录选择",
-                        color = Color(0xFF9A8468),
-                        fontSize = 11.sp,
-                    )
-                }
-                importStatus?.let { status ->
-                    Text(
-                        text = status,
-                        color = Color(0xFF7A5230),
-                        fontSize = 13.sp,
-                        modifier = Modifier.testTag("reader_font_import_status"),
-                    )
-                }
-
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "代码块折行 / 横向滚动",
-                            color = READER_INK,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (codeBlockWrap) "当前：折行" else "当前：横向滚动",
-                            color = Color(0xFF7A5230),
-                            fontSize = 12.sp,
-                            modifier = Modifier.testTag("reader_code_block_wrap_state"),
-                        )
-                    }
-                    Switch(
-                        checked = codeBlockWrap,
-                        onCheckedChange = { checked ->
-                            codeBlockWrap = checked
-                            fontStore.saveCodeBlockWrap(checked)
-                            Log.i(READER_LOG_TAG, "VplibReader: code_block_wrap=$checked")
-                        },
-                        modifier = Modifier.testTag("reader_code_block_wrap_switch"),
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "显示代码行号",
-                            color = READER_INK,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (showCodeLineNumbers) "当前：显示" else "当前：隐藏",
-                            color = Color(0xFF7A5230),
-                            fontSize = 12.sp,
-                            modifier = Modifier.testTag("reader_code_line_numbers_state"),
-                        )
-                    }
-                    Switch(
-                        checked = showCodeLineNumbers,
-                        onCheckedChange = { checked ->
-                            showCodeLineNumbers = checked
-                            fontStore.saveShowCodeLineNumbers(checked)
-                            Log.i(READER_LOG_TAG, "VplibReader: show_code_line_numbers=$checked")
-                        },
-                        modifier = Modifier.testTag("reader_code_line_numbers_switch"),
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                // Configurable blank lines above/below page content.
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "顶部留白",
-                        color = READER_INK,
-                        fontSize = 15.sp,
-                        modifier = Modifier.padding(end = 12.dp),
-                    )
-                    TextButton(
-                        onClick = {
-                            val next = (topBlankLines - 1).coerceAtLeast(ReaderFontStore.MIN_BLANK_LINES)
-                            if (next != topBlankLines) {
-                                topBlankLines = next
-                                fontStore.saveTopBlankLines(next)
-                            }
-                        },
-                        enabled = topBlankLines > ReaderFontStore.MIN_BLANK_LINES,
-                        modifier = Modifier.testTag("reader_top_blank_down"),
-                    ) {
-                        Text("−", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Text(
-                        text = "${topBlankLines} 行",
-                        color = READER_INK,
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .padding(horizontal = 8.dp)
-                            .testTag("reader_top_blank_value"),
-                    )
-                    TextButton(
-                        onClick = {
-                            val next = (topBlankLines + 1).coerceAtMost(ReaderFontStore.MAX_BLANK_LINES)
-                            if (next != topBlankLines) {
-                                topBlankLines = next
-                                fontStore.saveTopBlankLines(next)
-                            }
-                        },
-                        enabled = topBlankLines < ReaderFontStore.MAX_BLANK_LINES,
-                        modifier = Modifier.testTag("reader_top_blank_up"),
-                    ) {
-                        Text("+", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "底部留白",
-                        color = READER_INK,
-                        fontSize = 15.sp,
-                        modifier = Modifier.padding(end = 12.dp),
-                    )
-                    TextButton(
-                        onClick = {
-                            val next = (bottomBlankLines - 1)
-                                .coerceAtLeast(ReaderFontStore.MIN_BLANK_LINES)
-                            if (next != bottomBlankLines) {
-                                bottomBlankLines = next
-                                fontStore.saveBottomBlankLines(next)
-                            }
-                        },
-                        enabled = bottomBlankLines > ReaderFontStore.MIN_BLANK_LINES,
-                        modifier = Modifier.testTag("reader_bottom_blank_down"),
-                    ) {
-                        Text("−", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Text(
-                        text = "${bottomBlankLines} 行",
-                        color = READER_INK,
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .padding(horizontal = 8.dp)
-                            .testTag("reader_bottom_blank_value"),
-                    )
-                    TextButton(
-                        onClick = {
-                            val next = (bottomBlankLines + 1).coerceAtMost(ReaderFontStore.MAX_BLANK_LINES)
-                            if (next != bottomBlankLines) {
-                                bottomBlankLines = next
-                                fontStore.saveBottomBlankLines(next)
-                            }
-                        },
-                        enabled = bottomBlankLines < ReaderFontStore.MAX_BLANK_LINES,
-                        modifier = Modifier.testTag("reader_bottom_blank_up"),
-                    ) {
-                        Text("+", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }

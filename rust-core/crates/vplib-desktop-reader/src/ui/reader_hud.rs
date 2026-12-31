@@ -633,6 +633,8 @@ pub struct ReaderHud {
     menu_visible: bool,
     /// True while the TOC panel is showing the reading-settings page.
     settings_visible: bool,
+    /// Active sub-page of the multi-page reading-settings panel.
+    settings_page: ReaderSettingsPage,
     /// Page-canvas zoom (1.0 = normal page) and pan offset in logical
     /// viewport pixels: screen = content * zoom + pan.
     zoom: f32,
@@ -802,6 +804,7 @@ impl ReaderHud {
             press_moved: false,
             menu_visible: false,
             settings_visible: false,
+            settings_page: ReaderSettingsPage::Typography,
             zoom: MIN_READER_ZOOM,
             pan: Vec2::ZERO,
             pan_drag: None,
@@ -2500,6 +2503,27 @@ enum ReaderToolbarAction {
     Exit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderSettingsPage {
+    Typography,
+    Font,
+    ImportFont,
+    Code,
+}
+
+impl ReaderSettingsPage {
+    const ALL: [Self; 4] = [Self::Typography, Self::Font, Self::ImportFont, Self::Code];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Typography => "排版",
+            Self::Font => "字体",
+            Self::ImportFont => "导入字体",
+            Self::Code => "代码",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ReaderPanelAction {
     OpenSettings,
@@ -2508,6 +2532,7 @@ enum ReaderPanelAction {
     JumpToChapter(usize),
     SelectFont(Option<String>),
     ImportFont,
+    SetSettingsPage(ReaderSettingsPage),
 }
 
 #[derive(Debug, Clone)]
@@ -2546,6 +2571,7 @@ struct ReaderFrameSnapshot {
     has_session: bool,
     menu_visible: bool,
     settings_visible: bool,
+    settings_page: ReaderSettingsPage,
     current_chapter: usize,
     toc_entries: Vec<TocEntry>,
     error: Option<String>,
@@ -2579,6 +2605,7 @@ impl ReaderHud {
             has_session: false,
             menu_visible: self.menu_visible,
             settings_visible: self.settings_visible,
+            settings_page: self.settings_page,
             current_chapter: 0,
             toc_entries: Vec::new(),
             error: self.error.clone(),
@@ -3050,191 +3077,255 @@ impl ReaderHud {
                                 );
                             });
                             ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("字号")
-                                        .strong()
-                                        .color(Color32::from_rgb(236, 222, 194)),
-                                );
-                                if ui.add(egui::Button::new("A-").fill(button_fill)).clicked() {
-                                    toolbar_actions.push(ReaderToolbarAction::FontDown);
-                                }
-                                ui.label(
-                                    egui::RichText::new(format!("{:.0}", snapshot.font_size))
-                                        .color(Color32::from_rgb(236, 222, 194)),
-                                );
-                                if ui.add(egui::Button::new("A+").fill(button_fill)).clicked() {
-                                    toolbar_actions.push(ReaderToolbarAction::FontUp);
-                                }
-                                ui.label(
-                                    egui::RichText::new(format!("排版：{}", snapshot.mode_label))
-                                        .color(Color32::from_rgb(196, 178, 150)),
-                                );
-                            });
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("阅读字体")
-                                    .strong()
-                                    .color(Color32::from_rgb(236, 222, 194)),
-                            );
-                            ui.add_space(4.0);
-                            let current_font_label = snapshot
-                                .font_family
-                                .as_deref()
-                                .map(|id| {
-                                    snapshot
-                                        .available_fonts
-                                        .iter()
-                                        .find(|choice| choice.id == id)
-                                        .map(|choice| choice.label.clone())
-                                        .unwrap_or_else(|| font_display_label(id))
-                                })
-                                .unwrap_or_else(|| BUNDLED_READER_FONT_LABEL.to_owned());
-                            egui::ComboBox::from_id_salt("conireader_reader_font")
-                                .width(panel_width)
-                                .selected_text(current_font_label)
-                                .show_ui(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for page in ReaderSettingsPage::ALL {
+                                    let selected = snapshot.settings_page == page;
+                                    let fill = if selected {
+                                        Color32::from_rgba_unmultiplied(98, 68, 40, 235)
+                                    } else {
+                                        button_fill
+                                    };
                                     if ui
-                                        .selectable_label(
-                                            snapshot.font_family.is_none(),
-                                            BUNDLED_READER_FONT_LABEL,
+                                        .add(egui::Button::new(page.label()).fill(fill))
+                                        .clicked()
+                                    {
+                                        panel_actions
+                                            .push(ReaderPanelAction::SetSettingsPage(page));
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            match snapshot.settings_page {
+                                ReaderSettingsPage::Typography => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("字号")
+                                                .strong()
+                                                .color(Color32::from_rgb(236, 222, 194)),
+                                        );
+                                        if ui
+                                            .add(egui::Button::new("A-").fill(button_fill))
+                                            .clicked()
+                                        {
+                                            toolbar_actions.push(ReaderToolbarAction::FontDown);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("{:.0}", snapshot.font_size))
+                                                .color(Color32::from_rgb(236, 222, 194)),
+                                        );
+                                        if ui
+                                            .add(egui::Button::new("A+").fill(button_fill))
+                                            .clicked()
+                                        {
+                                            toolbar_actions.push(ReaderToolbarAction::FontUp);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "排版：{}",
+                                                snapshot.mode_label
+                                            ))
+                                            .color(Color32::from_rgb(196, 178, 150)),
+                                        );
+                                    });
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new("页面上下留白（行）")
+                                            .strong()
+                                            .color(Color32::from_rgb(236, 222, 194)),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "顶部 {}",
+                                                snapshot.top_blank_lines
+                                            ))
+                                            .color(Color32::from_rgb(236, 222, 194)),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                snapshot.top_blank_lines > 0,
+                                                egui::Button::new("-").fill(button_fill),
+                                            )
+                                            .clicked()
+                                        {
+                                            toolbar_actions
+                                                .push(ReaderToolbarAction::TopBlankDown);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                snapshot.top_blank_lines < MAX_READER_BLANK_LINES,
+                                                egui::Button::new("+").fill(button_fill),
+                                            )
+                                            .clicked()
+                                        {
+                                            toolbar_actions.push(ReaderToolbarAction::TopBlankUp);
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "底部 {}",
+                                                snapshot.bottom_blank_lines
+                                            ))
+                                            .color(Color32::from_rgb(236, 222, 194)),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                snapshot.bottom_blank_lines > 0,
+                                                egui::Button::new("-").fill(button_fill),
+                                            )
+                                            .clicked()
+                                        {
+                                            toolbar_actions
+                                                .push(ReaderToolbarAction::BottomBlankDown);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                snapshot.bottom_blank_lines
+                                                    < MAX_READER_BLANK_LINES,
+                                                egui::Button::new("+").fill(button_fill),
+                                            )
+                                            .clicked()
+                                        {
+                                            toolbar_actions
+                                                .push(ReaderToolbarAction::BottomBlankUp);
+                                        }
+                                    });
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "滚轮缩放页面（以光标为中心），放大后拖动平移，快速双击恢复正常视图；点击中部 30% 区域打开菜单，点击页面边缘翻页；Esc 关闭菜单。",
+                                        )
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(154, 132, 104)),
+                                    );
+                                }
+                                ReaderSettingsPage::Font => {
+                                    ui.label(
+                                        egui::RichText::new("阅读字体")
+                                            .strong()
+                                            .color(Color32::from_rgb(236, 222, 194)),
+                                    );
+                                    ui.add_space(4.0);
+                                    let current_font_label = snapshot
+                                        .font_family
+                                        .as_deref()
+                                        .map(|id| {
+                                            snapshot
+                                                .available_fonts
+                                                .iter()
+                                                .find(|choice| choice.id == id)
+                                                .map(|choice| choice.label.clone())
+                                                .unwrap_or_else(|| font_display_label(id))
+                                        })
+                                        .unwrap_or_else(|| BUNDLED_READER_FONT_LABEL.to_owned());
+                                    egui::ComboBox::from_id_salt("conireader_reader_font")
+                                        .width(panel_width)
+                                        .selected_text(current_font_label)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    snapshot.font_family.is_none(),
+                                                    BUNDLED_READER_FONT_LABEL,
+                                                )
+                                                .clicked()
+                                            {
+                                                panel_actions
+                                                    .push(ReaderPanelAction::SelectFont(None));
+                                            }
+                                            egui::ScrollArea::vertical()
+                                                .max_height(220.0)
+                                                .show(ui, |ui| {
+                                                    for choice in &snapshot.available_fonts {
+                                                        let selected = snapshot
+                                                            .font_family
+                                                            .as_deref()
+                                                            == Some(choice.id.as_str());
+                                                        if ui
+                                                            .selectable_label(selected, &choice.label)
+                                                            .clicked()
+                                                        {
+                                                            panel_actions.push(
+                                                                ReaderPanelAction::SelectFont(Some(
+                                                                    choice.id.clone(),
+                                                                )),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                }
+                                ReaderSettingsPage::ImportFont => {
+                                    ui.label(
+                                        egui::RichText::new("导入阅读字体")
+                                            .strong()
+                                            .color(Color32::from_rgb(236, 222, 194)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "从本地选择字体文件导入，导入后自动出现在“字体”页的列表中并切换为当前阅读字体。",
+                                        )
+                                        .small()
+                                        .color(Color32::from_rgb(196, 178, 150)),
+                                    );
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_sized(
+                                            [panel_width, 34.0],
+                                            egui::Button::new("选择字体文件并导入")
+                                                .fill(button_fill),
                                         )
                                         .clicked()
                                     {
-                                        panel_actions.push(ReaderPanelAction::SelectFont(None));
+                                        panel_actions.push(ReaderPanelAction::ImportFont);
                                     }
-                                    egui::ScrollArea::vertical()
-                                        .max_height(220.0)
-                                        .show(ui, |ui| {
-                                            for choice in &snapshot.available_fonts {
-                                                let selected = snapshot
-                                                    .font_family
-                                                    .as_deref()
-                                                    == Some(choice.id.as_str());
-                                                if ui
-                                                    .selectable_label(selected, &choice.label)
-                                                    .clicked()
-                                                {
-                                                    panel_actions.push(
-                                                        ReaderPanelAction::SelectFont(Some(
-                                                            choice.id.clone(),
-                                                        )),
-                                                    );
-                                                }
-                                            }
-                                        });
-                                });
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(egui::Button::new("导入字体").fill(button_fill))
-                                    .clicked()
-                                {
-                                    panel_actions.push(ReaderPanelAction::ImportFont);
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new("支持 .ttf / .otf / .ttc")
+                                            .small()
+                                            .color(Color32::from_rgb(196, 178, 150)),
+                                    );
                                 }
-                                ui.label(
-                                    egui::RichText::new("支持 .ttf / .otf / .ttc")
-                                        .small()
-                                        .color(Color32::from_rgb(196, 178, 150)),
-                                );
-                            });
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("页面上下留白（行）")
-                                    .strong()
-                                    .color(Color32::from_rgb(236, 222, 194)),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("顶部 {}", snapshot.top_blank_lines))
-                                        .color(Color32::from_rgb(236, 222, 194)),
-                                );
-                                if ui
-                                    .add_enabled(
-                                        snapshot.top_blank_lines > 0,
-                                        egui::Button::new("-").fill(button_fill),
-                                    )
-                                    .clicked()
-                                {
-                                    toolbar_actions.push(ReaderToolbarAction::TopBlankDown);
+                                ReaderSettingsPage::Code => {
+                                    ui.label(
+                                        egui::RichText::new("代码显示")
+                                            .strong()
+                                            .color(Color32::from_rgb(236, 222, 194)),
+                                    );
+                                    ui.add_space(4.0);
+                                    let wrap_label = if snapshot.code_block_wrap {
+                                        "代码块：折行"
+                                    } else {
+                                        "代码块：横向滚动"
+                                    };
+                                    if ui
+                                        .add_sized(
+                                            [panel_width, 32.0],
+                                            egui::Button::new(wrap_label).fill(button_fill),
+                                        )
+                                        .clicked()
+                                    {
+                                        toolbar_actions
+                                            .push(ReaderToolbarAction::ToggleCodeWrap);
+                                    }
+                                    let numbers_label = if snapshot.show_code_line_numbers {
+                                        "显示代码行号：开"
+                                    } else {
+                                        "显示代码行号：关"
+                                    };
+                                    if ui
+                                        .add_sized(
+                                            [panel_width, 32.0],
+                                            egui::Button::new(numbers_label).fill(button_fill),
+                                        )
+                                        .clicked()
+                                    {
+                                        toolbar_actions
+                                            .push(ReaderToolbarAction::ToggleCodeLineNumbers);
+                                    }
                                 }
-                                if ui
-                                    .add_enabled(
-                                        snapshot.top_blank_lines < MAX_READER_BLANK_LINES,
-                                        egui::Button::new("+").fill(button_fill),
-                                    )
-                                    .clicked()
-                                {
-                                    toolbar_actions.push(ReaderToolbarAction::TopBlankUp);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("底部 {}", snapshot.bottom_blank_lines))
-                                        .color(Color32::from_rgb(236, 222, 194)),
-                                );
-                                if ui
-                                    .add_enabled(
-                                        snapshot.bottom_blank_lines > 0,
-                                        egui::Button::new("-").fill(button_fill),
-                                    )
-                                    .clicked()
-                                {
-                                    toolbar_actions.push(ReaderToolbarAction::BottomBlankDown);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        snapshot.bottom_blank_lines < MAX_READER_BLANK_LINES,
-                                        egui::Button::new("+").fill(button_fill),
-                                    )
-                                    .clicked()
-                                {
-                                    toolbar_actions.push(ReaderToolbarAction::BottomBlankUp);
-                                }
-                            });
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("代码显示")
-                                    .strong()
-                                    .color(Color32::from_rgb(236, 222, 194)),
-                            );
-                            ui.add_space(4.0);
-                            let wrap_label = if snapshot.code_block_wrap {
-                                "代码块：折行"
-                            } else {
-                                "代码块：横向滚动"
-                            };
-                            if ui
-                                .add_sized(
-                                    [panel_width, 32.0],
-                                    egui::Button::new(wrap_label).fill(button_fill),
-                                )
-                                .clicked()
-                            {
-                                toolbar_actions.push(ReaderToolbarAction::ToggleCodeWrap);
                             }
-                            let numbers_label = if snapshot.show_code_line_numbers {
-                                "显示代码行号：开"
-                            } else {
-                                "显示代码行号：关"
-                            };
-                            if ui
-                                .add_sized(
-                                    [panel_width, 32.0],
-                                    egui::Button::new(numbers_label).fill(button_fill),
-                                )
-                                .clicked()
-                            {
-                                toolbar_actions
-                                    .push(ReaderToolbarAction::ToggleCodeLineNumbers);
-                            }
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "滚轮缩放页面（以光标为中心），放大后拖动平移，快速双击恢复正常视图；点击中部 30% 区域打开菜单，点击页面边缘翻页；Esc 关闭菜单。",
-                                )
-                                .size(11.0)
-                                .color(Color32::from_rgb(154, 132, 104)),
-                            );
                         }
                     });
                 });
@@ -3395,9 +3486,13 @@ impl ReaderHud {
                         self.ensure_available_fonts();
                         self.menu_visible = true;
                         self.settings_visible = true;
+                        self.settings_page = ReaderSettingsPage::Typography;
                     }
                 }
                 ReaderPanelAction::CloseSettings => self.settings_visible = false,
+                ReaderPanelAction::SetSettingsPage(page) => {
+                    self.settings_page = page;
+                }
                 ReaderPanelAction::CloseMenu => {
                     self.dismiss_reader_menu();
                 }

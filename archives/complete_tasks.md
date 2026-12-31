@@ -964,3 +964,7 @@
 - [x] windows/android 导入字体 , 名称没有正常显示。
   - **修复**：Android `ReaderFontStore` 持久化原始字体显示名并保留 Unicode/下划线，旧文件从文件名剥离 `_<8位hex>` 哈希后缀；Windows `vplib-desktop-reader` 新增 `platform/imported_fonts.rs` 原子存储导入字体，阅读设置字体列表展示系统字体与原始名称的导入字体并支持导入后自动选中。
   - **验证**：`./gradlew.bat :core-common:testDebugUnitTest --tests "com.vplib.data.parser.ReaderFontStoreSettingsTest"` 通过；`cargo test -p vplib-desktop-reader imported_fonts` 4 项通过；`cargo test -p vplib-desktop-reader font_family_selection` 通过；`cargo check -p vplib-desktop-reader -p vplib-common` 通过。
+
+- [x] windows/android 导入字体可放到一个独立设置页。把现在的设置页做成多页面的设置。因为一页放不下，太拥挤了
+  - **实现**：Windows 阅读器（vplib-desktop-reader）与 Android 阅读器（ReaderContentScreen）的阅读设置页改为「排版 / 字体 / 导入字体 / 代码」四个子页面切换；导入字体独立成页，原有全部控件与测试标记保持兼容。
+  - **验证**：`cargo test -p vplib-desktop-reader` 55 项通过；`./gradlew.bat :core-common:testDebugUnitTest --tests com.vplib.ui.reader.ReaderContentScreenTest` 通过。
