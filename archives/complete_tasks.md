@@ -953,3 +953,6 @@
   - **完成情况**：`vplib-common/src/ipc.rs` 新增 `PREWARM_PIPE_NAME`、`IpcControlMessage::{PingPrewarm, ActivateBook, ShutdownPrewarm}` 编解码与 Windows 命名管道控制服务/客户端；`vplib-desktop-reader/src/main.rs` 支持 `--prewarm --parent-pid <PID>`，预热时隐藏窗口（`with_visible(false)` 且不调用显示），启动 60 秒空闲自毁与 5 秒父进程存活看门狗，收到 `ActivateBook` 后标记 `T_IPC_ACTIVATE`、显示窗口并加载目标 URI；`vplib-desktop/src/main.rs` 在驻留满 1.5 秒且无阅读器时后台拉起预热进程，`SceneAction::OpenBook` 优先经管道 `ActivateBook` 唤醒，失败则回收预热进程并冷启动，退出时 `ShutdownPrewarm` + 超时强制回收避免僵尸。
   - **验证**：`cargo test -p vplib-common --lib` 17 项通过（含 `control_messages_roundtrip...` 与命名管道 `ActivateBook` 往返 ≤ 50ms 单测）；`cargo test -p vplib-desktop-reader` 51 项通过（含预热参数解析、看门狗常量与进程存活检测）；`cargo test --workspace` 全绿；未执行双 GUI 进程人工端到端计时。
 - [x] windows/android 点开软件，图书馆视图，每个书架头上应显示分类名
+- [x] windows/android 书架视图，应该 让书架支持。无限制拖放，当前拖 到顶部就拖不了。拖到底部也拖不了。
+  - **完成情况**：Android 端 `L2ShelfScreen.kt` 移除单指/双指平移的 `(zoom - 1) * 700` 边界夹紧，缩放时不再强制清零 `pan`，书架可无限制拖动；Windows 端 `vplib-desktop/src/main.rs` 在 L2 拖动中指针接近窗口边缘或触发 `CursorLeft` 时自动将指针回收到窗口中心并同步拖拽基准点，使书架可连续无限拖动。
+  - **验证**：`cargo check --workspace` 通过；`cargo test -p vplib-desktop-lib --bin ConiLibrary ui::l2_shelf` 8 项通过；`./gradlew.bat :core-common:testDebugUnitTest` 通过。

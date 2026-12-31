@@ -948,6 +948,18 @@ impl DesktopApp {
                 self.controller.l2_view.pan_by(dx, dy);
             }
             self.l2_drag_last = Some(logical);
+            // Keep the drag alive when the pointer approaches a window edge:
+            // warp it back to the viewport centre so the shelf can be dragged
+            // without any upper/lower/left/right boundary.
+            if let Some(center) = self.l2_drag_recenter_target(logical) {
+                let scale = window.scale_factor().max(f64::EPSILON);
+                let _ = window.set_cursor_position(PhysicalPosition::new(
+                    center[0] as f64 * scale,
+                    center[1] as f64 * scale,
+                ));
+                self.cursor_logical = Some(center);
+                self.l2_drag_last = Some(center);
+            }
         }
         if l2 {
             // L2 spine picking works in shelf-bay frame pixels; convert the
@@ -974,6 +986,26 @@ impl DesktopApp {
             );
         }
         window.request_redraw();
+    }
+
+    /// Returns the viewport centre when a logical pointer position is close to
+    /// any window edge during an L2 shelf drag, signalling that the cursor
+    /// should be warped back to the centre to continue an unlimited drag.
+    fn l2_drag_recenter_target(&self, logical: [f32; 2]) -> Option<[f32; 2]> {
+        const EDGE_MARGIN: f32 = 24.0;
+        let [w, h] = self.logical_viewport;
+        if !(w.is_finite() && h.is_finite()) || w <= EDGE_MARGIN * 2.0 || h <= EDGE_MARGIN * 2.0 {
+            return None;
+        }
+        if logical[0] <= EDGE_MARGIN
+            || logical[0] >= w - EDGE_MARGIN
+            || logical[1] <= EDGE_MARGIN
+            || logical[1] >= h - EDGE_MARGIN
+        {
+            Some([w * 0.5, h * 0.5])
+        } else {
+            None
+        }
     }
 
     /// Recomputes the L2 hovered spine after the shelf zoom/pan changed.
@@ -1142,6 +1174,24 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                 self.on_cursor_moved(position.x, position.y, &window);
             }
             WindowEvent::CursorLeft { .. } => {
+                if self.l2_dragging && self.controller.scene.state() == SceneState::ShelfViewL2 {
+                    // Do not cancel an active shelf drag when the pointer
+                    // leaves the window: recenter it and keep dragging so the
+                    // shelf can be moved without any boundary.
+                    let [w, h] = self.logical_viewport;
+                    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                        let center = [w * 0.5, h * 0.5];
+                        let scale = window.scale_factor().max(f64::EPSILON);
+                        let _ = window.set_cursor_position(PhysicalPosition::new(
+                            center[0] as f64 * scale,
+                            center[1] as f64 * scale,
+                        ));
+                        self.cursor_logical = Some(center);
+                        self.l2_drag_last = Some(center);
+                        window.request_redraw();
+                        return;
+                    }
+                }
                 self.input.on_cursor_left();
                 self.l2_dragging = false;
                 self.l2_drag_last = None;

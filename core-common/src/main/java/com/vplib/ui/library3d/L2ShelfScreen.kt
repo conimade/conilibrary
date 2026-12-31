@@ -644,15 +644,9 @@ fun L2ShelfScreen(
                                     if (zoomFactor != 1f || panDelta != Offset.Zero) {
                                         val newZoom = (zoom * zoomFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
                                         zoom = newZoom
-                                        pan = if (newZoom > 1.02f) {
-                                            val limit = (newZoom - 1f) * 700f
-                                            Offset(
-                                                (pan.x + panDelta.x).coerceIn(-limit, limit),
-                                                (pan.y + panDelta.y).coerceIn(-limit, limit),
-                                            )
-                                        } else {
-                                            Offset.Zero
-                                        }
+                                        // Unlimited pan: never clamp the shelf offset so it can be
+                                        // dragged freely past any edge at every zoom level.
+                                        pan = Offset(pan.x + panDelta.x, pan.y + panDelta.y)
                                         val now = System.currentTimeMillis()
                                         if (now - lastLog > 350L) {
                                             lastLog = now
@@ -677,11 +671,8 @@ fun L2ShelfScreen(
                                         val dx = change.position.x - change.previousPosition.x
                                         val dy = change.position.y - change.previousPosition.y
                                         if (zoom > 1.02f) {
-                                            val limit = (zoom - 1f) * 700f
-                                            pan = Offset(
-                                                (pan.x + dx).coerceIn(-limit, limit),
-                                                (pan.y + dy).coerceIn(-limit, limit),
-                                            )
+                                            // Unlimited drag pan without boundary clamping.
+                                            pan = Offset(pan.x + dx, pan.y + dy)
                                             change.consume()
                                         } else {
                                             swipeTotal += dx
