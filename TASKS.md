@@ -2,7 +2,11 @@
  
  - [ ] windows/android 书架视图，应该 让书架支持。无限制拖放，当前拖 到顶部就拖不了。拖到底部也拖不了。
  - [ ] windows/android 书架上的书可以随意拖拽摆放到新的书架,就跟现实当中的书架一样我可以把书从书架的。三格第二列拖到第一个第三列。
- - [ ] windows/android 书的侧封文字要紧凑一点。现在他们的间隔太宽了。。
+ - [ ] windows/android 书的侧封文字要紧凑一点。现在他们的间隔太宽了。
+ - [ ] windows/android 字体支持 TTF、OTF、TTC、OTC
+ - [ ] windows/android 字体导入支持批量导入，支持导入文件夹。
+ - [ ] windows/android 图书导入支持批量导入，支持导入文件夹。
+ 
 
 # ConiLibrary / ConiReader V2.2 原子任务清单（TASKS.md）
 
