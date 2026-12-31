@@ -446,6 +446,7 @@ fun L2ShelfScreen(
     onSelectCategory: (Int) -> Unit,
     onBookClick: (LibraryBook) -> Unit,
     onImportFiles: () -> Unit,
+    onImportFolder: (() -> Unit)? = null,
     importStatus: String? = null,
     isImporting: Boolean = false,
     highlightedBookId: ULong? = null,
@@ -611,6 +612,19 @@ fun L2ShelfScreen(
                                 color = Color(0xFFFFE0B2),
                                 fontSize = 12.sp,
                             )
+                        }
+                        if (onImportFolder != null) {
+                            TextButton(
+                                onClick = onImportFolder,
+                                enabled = !isImporting,
+                                modifier = Modifier.testTag("l2_import_folder_button"),
+                            ) {
+                                Text(
+                                    text = "导入文件夹",
+                                    color = Color(0xFFFFE0B2),
+                                    fontSize = 12.sp,
+                                )
+                            }
                         }
                     }
                     Row(

@@ -252,6 +252,7 @@ fun LibraryScreen(
     onOpenSyncPanel: (() -> Unit)? = null,
     onSyncStateChanged: ((String, Double) -> Unit)? = null,
     onImportUris: ((List<Uri>) -> Unit)? = null,
+    onImportFolder: ((Uri) -> Unit)? = null,
     importStatus: String? = null,
     isImporting: Boolean = false,
     openedShelfCategory: Int? = null,
@@ -372,6 +373,26 @@ fun LibraryScreen(
             .onFailure { error ->
                 selectedBookId = null
                 android.util.Log.w("VplibImport", "Unable to open SAF import picker: ${error.message}")
+            }
+    }
+
+    val importFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.data?.let { treeUri -> onImportFolder?.invoke(treeUri) }
+        }
+    }
+
+    fun launchImportFolderPicker() {
+        if (onImportFolder == null) return
+        runCatching { importFolderLauncher.launch(BookImporter.createImportFolderIntent()) }
+            .onFailure { error ->
+                selectedBookId = null
+                android.util.Log.w(
+                    "VplibImport",
+                    "Unable to open SAF import folder picker: ${error.message}",
+                )
             }
     }
 
@@ -532,8 +553,27 @@ fun LibraryScreen(
                             )
                         }
                     }
+                    if (onImportFolder != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(enabled = !isImporting) { launchImportFolderPicker() }
+                                .testTag("import_folder_button"),
+                            shape = RoundedCornerShape(16.dp),
+                            tonalElevation = 4.dp,
+                            shadowElevation = 4.dp,
+                        ) {
+                            Text(
+                                text = if (isImporting) "导入中…" else "导入文件夹",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            )
+                        }
+                    }
                 }
-                if (onImportUris != null && !importStatus.isNullOrBlank()) {
+                if ((onImportUris != null || onImportFolder != null) && !importStatus.isNullOrBlank()) {
                     Text(
                         text = importStatus,
                         style = MaterialTheme.typography.labelSmall,
@@ -621,6 +661,11 @@ fun LibraryScreen(
                     onSelectCategory = { changeShelfCategory(it) },
                     onBookClick = { book -> selectedBookId = book.id },
                     onImportFiles = { launchImportPicker() },
+                    onImportFolder = if (onImportFolder != null) {
+                        { launchImportFolderPicker() }
+                    } else {
+                        null
+                    },
                     importStatus = importStatus,
                     isImporting = isImporting,
                     highlightedBookId = highlightedBookId,

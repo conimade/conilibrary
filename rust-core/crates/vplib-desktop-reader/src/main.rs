@@ -634,46 +634,27 @@ impl ConiReaderApp {
         self.reload_recent();
     }
 
-    /// Opens a book given an optional requested book id and either a managed
-    /// or external file path. External files are hashed, registered in the
-    /// shared database (only when missing) and copied into the managed books
-    /// directory without modifying the source file.
-    fn open_path(&mut self, file: &Path, requested_id: Option<i64>, notice: Option<String>) {
-        if self.opening_book {
-            self.notice = Some("正在打开书籍，请稍候…".to_owned());
-            return;
-        }
-        if self.hud.is_active() {
-            self.save_progress_now();
-            self.flush_bookmarks_now();
-        }
-        self.notice = notice;
-        let Some(format) = EbookFormat::detect_path(file) else {
-            let message = format!("不支持的文件格式：{}", file.display());
-            self.notice = Some(message.clone());
-            self.hud.report_error(message);
-            return;
-        };
+    /// Validates, registers in the shared database (when missing) and copies an
+    /// external ebook into the managed books directory without modifying the
+    /// source file. Returns the book row and whether it was newly registered.
+    fn ensure_managed_book(
+        &mut self,
+        file: &Path,
+        requested_id: Option<i64>,
+    ) -> Result<(BookEntity, bool), String> {
+        let format = EbookFormat::detect_path(file)
+            .ok_or_else(|| format!("不支持的文件格式：{}", file.display()))?;
         if !file.is_file() {
-            let message = format!("找不到电子书文件：{}", file.display());
-            self.notice = Some(message.clone());
-            self.hud.report_error(message);
-            return;
+            return Err(format!("找不到电子书文件：{}", file.display()));
         }
-        let hash = match hash_file(file) {
-            Ok(hash) => hash,
-            Err(error) => {
-                let message = format!("读取电子书失败：{error}");
-                self.notice = Some(message.clone());
-                self.hud.report_error(message);
-                return;
-            }
-        };
+        let hash = hash_file(file).map_err(|error| format!("读取电子书失败：{error}"))?;
         let now_ms = unix_time_ms();
-        let Some(database) = self.database.as_mut() else {
-            self.notice = Some("书库正在加载，请稍候…".to_owned());
-            return;
-        };
+        let device_id = self.device_id.clone();
+        let books_dir = self.books_dir.clone();
+        let database = self
+            .database
+            .as_mut()
+            .ok_or_else(|| "书库正在加载，请稍候…".to_owned())?;
         let existing = match requested_id {
             Some(id) if database.load_book(id).ok().flatten().is_some() => {
                 database.load_book(id).ok().flatten()
@@ -684,8 +665,8 @@ impl ConiReaderApp {
                 .into_iter()
                 .find(|book| book.content_hash == hash),
         };
-        let book = match existing {
-            Some(book) => book,
+        let (book, created) = match existing {
+            Some(book) => (book, false),
             None => {
                 let stem = file
                     .file_stem()
@@ -695,7 +676,7 @@ impl ConiReaderApp {
                     book_id: book_id_from_hash(&hash, 0),
                     title: stem,
                     content_hash: hash.clone(),
-                    source_device: self.device_id.clone(),
+                    source_device: device_id.clone(),
                     imported_at: now_ms,
                     updated_at: now_ms,
                     sync_version: 1,
@@ -708,26 +689,28 @@ impl ConiReaderApp {
                     }
                     book.book_id = book.book_id.wrapping_add(1).max(1);
                 }
-                if let Err(error) = database.upsert_book(&book, &self.device_id, now_ms) {
-                    let message = format!("登记外部书籍失败：{error}");
-                    self.notice = Some(message.clone());
-                    self.hud.report_error(message);
-                    return;
-                }
-                book
+                database
+                    .upsert_book(&book, &device_id, now_ms)
+                    .map_err(|error| format!("登记外部书籍失败：{error}"))?;
+                (book, true)
             }
         };
-        let managed = managed_book_path(&self.books_dir, &book.content_hash, format);
+        let managed = managed_book_path(&books_dir, &book.content_hash, format);
         if !managed.is_file() {
-            if let Err(error) = atomic_copy(file, &managed) {
-                let message = format!("复制电子书到书库失败：{error}");
-                self.notice = Some(message.clone());
-                self.hud.report_error(message);
-                return;
-            }
+            atomic_copy(file, &managed)
+                .map_err(|error| format!("复制电子书到书库失败：{error}"))?;
         }
+        Ok((book, created))
+    }
+
+    /// Starts parsing an already-registered/managed book on a worker thread.
+    fn open_book_entity(&mut self, book: BookEntity, notice: Option<String>) {
         let book_id = book.book_id;
         let title = book.title.clone();
+        let Some(database) = self.database.as_ref() else {
+            self.notice = Some("书库正在加载，请稍候…".to_owned());
+            return;
+        };
         let context = match self.hud.begin_open_book(book_id, &self.books_dir, database) {
             Ok(context) => context,
             Err(error) => {
@@ -740,7 +723,7 @@ impl ConiReaderApp {
         // Parse, cache and paginate off the UI thread so the window stays
         // responsive and keeps repainting while the book loads.
         self.opening_book = true;
-        self.notice = Some(format!("正在打开《{title}》…"));
+        self.notice = Some(notice.unwrap_or_else(|| format!("正在打开《{title}》…")));
         let proxy = self.proxy.clone();
         let spawn_result = std::thread::Builder::new()
             .name("conireader-book-open".to_owned())
@@ -756,16 +739,113 @@ impl ConiReaderApp {
         }
     }
 
-    /// Opens the native Windows file browser for local ebook selection.
+    /// Opens a book given an optional requested book id and either a managed
+    /// or external file path.
+    fn open_path(&mut self, file: &Path, requested_id: Option<i64>, notice: Option<String>) {
+        if self.opening_book {
+            self.notice = Some("正在打开书籍，请稍候…".to_owned());
+            return;
+        }
+        if self.hud.is_active() {
+            self.save_progress_now();
+            self.flush_bookmarks_now();
+        }
+        self.notice = notice;
+        match self.ensure_managed_book(file, requested_id) {
+            Ok((book, _)) => self.open_book_entity(book, None),
+            Err(message) => {
+                self.notice = Some(message.clone());
+                self.hud.report_error(message);
+            }
+        }
+    }
+
+    /// Batch-imports local ebook files (or every supported ebook collected from
+    /// a folder), keeping duplicate/failed items isolated, then opens the first
+    /// successfully registered book.
+    fn import_local_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.opening_book {
+            self.notice = Some("正在打开书籍，请稍候…".to_owned());
+            return;
+        }
+        if self.hud.is_active() {
+            self.save_progress_now();
+            self.flush_bookmarks_now();
+        }
+        let mut first_book: Option<BookEntity> = None;
+        let mut imported_count = 0usize;
+        let mut duplicate_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut first_error: Option<String> = None;
+        for path in paths {
+            match self.ensure_managed_book(path, None) {
+                Ok((book, created)) => {
+                    if created {
+                        imported_count += 1;
+                    } else {
+                        duplicate_count += 1;
+                    }
+                    if first_book.is_none() {
+                        first_book = Some(book);
+                    }
+                }
+                Err(message) => {
+                    failed_count += 1;
+                    if first_error.is_none() {
+                        first_error = Some(message);
+                    }
+                }
+            }
+        }
+        if let Some(book) = first_book {
+            let title = book.title.clone();
+            let mut summary = format!("已导入 {imported_count} 本");
+            if duplicate_count > 0 {
+                summary.push_str(&format!("，跳过重复 {duplicate_count} 本"));
+            }
+            if failed_count > 0 {
+                summary.push_str(&format!("，失败 {failed_count} 个"));
+            }
+            let notice = format!("{summary}，正在打开《{title}》…");
+            self.open_book_entity(book, Some(notice));
+        } else {
+            let message = first_error.unwrap_or_else(|| "没有可导入的电子书".to_owned());
+            self.notice = Some(message.clone());
+            self.hud.report_error(message);
+        }
+    }
+
+    /// Opens the native Windows file browser for multi-file local ebook import.
     fn pick_local_file(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("选择电子书")
+        let Some(paths) = rfd::FileDialog::new()
+            .set_title("选择电子书（可多选）")
             .add_filter("电子书", &["epub", "txt", "pdf"])
-            .pick_file()
+            .pick_files()
         else {
             return;
         };
-        self.open_path(&path, None, None);
+        self.import_local_paths(&paths);
+    }
+
+    /// Opens the native Windows folder browser for recursive ebook import.
+    fn pick_local_folder(&mut self) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("选择电子书文件夹")
+            .pick_folder()
+        else {
+            return;
+        };
+        let files = importer::collect_ebook_files_in_folder(&folder);
+        if files.is_empty() {
+            let message = format!("文件夹中没有支持的电子书：{}", folder.display());
+            self.notice = Some(message.clone());
+            self.hud.report_error(message);
+            return;
+        }
+        self.import_local_paths(&files);
     }
 
     fn open_book_by_id(&mut self, book_id: i64) {
@@ -866,9 +946,11 @@ impl ConiReaderApp {
             }
         });
         let mut pick_file_requested = false;
+        let mut pick_folder_requested = false;
         match recent_action {
             Some(RecentAction::OpenBook(book_id)) => self.open_request = Some(book_id),
             Some(RecentAction::PickFile) => pick_file_requested = true,
+            Some(RecentAction::PickFolder) => pick_folder_requested = true,
             None => {}
         }
         if let Some(state) = self.winit_state.as_mut() {
@@ -986,6 +1068,10 @@ impl ConiReaderApp {
 
         if pick_file_requested {
             self.pick_local_file();
+            window.request_redraw();
+        }
+        if pick_folder_requested {
+            self.pick_local_folder();
             window.request_redraw();
         }
 
@@ -1443,6 +1529,7 @@ impl ApplicationHandler<UserEvent> for ConiReaderApp {
 enum RecentAction {
     OpenBook(i64),
     PickFile,
+    PickFolder,
 }
 
 /// Draws the minimal recent-reading card and returns the clicked action.
@@ -1474,17 +1561,28 @@ fn draw_recent_card_ui(
                 } else {
                     ui.label("暂无最近阅读记录");
                     ui.add_space(8.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("请直接点开一本书进行阅读").size(16.0),
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("打开本地电子书…（可多选）").size(14.0),
+                                )
+                                .min_size(egui::vec2(196.0, 32.0)),
                             )
-                            .min_size(egui::vec2(400.0, 36.0)),
-                        )
-                        .clicked()
-                    {
-                        action = Some(RecentAction::PickFile);
-                    }
+                            .clicked()
+                        {
+                            action = Some(RecentAction::PickFile);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("导入文件夹…").size(14.0))
+                                    .min_size(egui::vec2(180.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(RecentAction::PickFolder);
+                        }
+                    });
                 }
             } else {
                 egui::ScrollArea::vertical()
@@ -1514,15 +1612,28 @@ fn draw_recent_card_ui(
                     });
                 if !loading {
                     ui.add_space(8.0);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("打开本地电子书…").size(14.0))
-                                .min_size(egui::vec2(400.0, 32.0)),
-                        )
-                        .clicked()
-                    {
-                        action = Some(RecentAction::PickFile);
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("打开本地电子书…（可多选）").size(14.0),
+                                )
+                                .min_size(egui::vec2(196.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(RecentAction::PickFile);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("导入文件夹…").size(14.0))
+                                    .min_size(egui::vec2(180.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(RecentAction::PickFolder);
+                        }
+                    });
                 }
             }
             if let Some(notice) = notice {

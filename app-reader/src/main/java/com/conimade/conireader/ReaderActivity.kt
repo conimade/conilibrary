@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -404,8 +405,18 @@ private fun ReaderOnlyHost(
             if (uris.isNotEmpty()) viewModel.importAndOpenBooks(uris)
         }
     }
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.data?.let { treeUri -> viewModel.importFolderAndOpenBooks(treeUri) }
+        }
+    }
     val pickLocalBook: () -> Unit = remember(filePicker) {
         { filePicker.launch(BookImporter.createImportFilesIntent()) }
+    }
+    val pickLocalFolder: () -> Unit = remember(folderPicker) {
+        { folderPicker.launch(BookImporter.createImportFolderIntent()) }
     }
     LaunchedEffect(viewModel) { viewModel.refreshNow() }
     // Open the requested book immediately instead of waiting for the full
@@ -488,7 +499,13 @@ private fun ReaderOnlyHost(
                     onClick = pickLocalBook,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(text = "请直接点开一本书进行阅读")
+                    Text(text = "请直接点开一本书进行阅读（可多选）")
+                }
+                TextButton(
+                    onClick = pickLocalFolder,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(text = "导入图书文件夹并阅读")
                 }
             } else {
                 Text(
@@ -515,11 +532,22 @@ private fun ReaderOnlyHost(
                         }
                     }
                 }
-                TextButton(
-                    onClick = pickLocalBook,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(text = "打开本地电子书…")
+                    TextButton(
+                        onClick = pickLocalBook,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = "打开本地电子书…（可多选）")
+                    }
+                    TextButton(
+                        onClick = pickLocalFolder,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = "导入图书文件夹…")
+                    }
                 }
             }
         }

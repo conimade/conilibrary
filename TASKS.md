@@ -1,7 +1,5 @@
 # 任务清单（TASKS.md）
  
- - [ ] windows/android 图书导入支持批量导入，支持导入文件夹。
- 
 
 # ConiLibrary / ConiReader V2.2 原子任务清单（TAKS.md）
 

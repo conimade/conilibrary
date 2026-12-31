@@ -28,6 +28,7 @@ import com.vplib.data.parser.BookImporter
 import com.vplib.data.parser.BookTextLoader
 import com.vplib.data.parser.CategoryRule
 import com.vplib.data.parser.DefaultReaderLayoutSpec
+import com.vplib.data.parser.ImportReport
 import com.vplib.data.parser.ImportedBook
 import com.vplib.data.parser.ReaderLayoutSpec
 import com.vplib.data.parser.ReaderPage
@@ -409,16 +410,7 @@ class LibraryViewModel(
             val outcome = runCatching { importer.importUris(uris) }
             refreshNow()
             val status = outcome.fold(
-                onSuccess = { report ->
-                    buildString {
-                        append("已导入 ${report.imported.size} 本")
-                        if (report.duplicateCount > 0) append("，跳过重复 ${report.duplicateCount} 本")
-                        if (report.unsupportedCount > 0) append("，不支持 ${report.unsupportedCount} 个")
-                        if (report.failed.isNotEmpty()) {
-                            append("，失败 ${report.failed.size} 个")
-                        }
-                    }
-                },
+                onSuccess = { report -> formatImportStatus(report) },
                 onFailure = { error -> "导入失败：${error.message ?: error.javaClass.simpleName}" },
             )
             _state.update { current -> current.copy(isImporting = false, importStatus = status) }
@@ -426,6 +418,13 @@ class LibraryViewModel(
                 warmImportedReaderCaches(report.imported)
             }
         }
+    }
+
+    private fun formatImportStatus(report: ImportReport): String = buildString {
+        append("已导入 ${report.imported.size} 本")
+        if (report.duplicateCount > 0) append("，跳过重复 ${report.duplicateCount} 本")
+        if (report.unsupportedCount > 0) append("，不支持 ${report.unsupportedCount} 个")
+        if (report.failed.isNotEmpty()) append("，失败 ${report.failed.size} 个")
     }
 
     /**
@@ -441,29 +440,50 @@ class LibraryViewModel(
         }
         viewModelScope.launch {
             val outcome = runCatching { importer.importUris(uris) }
-            refreshNow()
-            outcome.onSuccess { report ->
-                val importedId = report.imported.firstOrNull()?.bookId
-                val targetId = importedId ?: report.skipped.firstNotNullOfOrNull { skipped ->
-                    val hash = skipped.contentHash ?: return@firstNotNullOfOrNull null
-                    withContext(ioDispatcher) {
-                        database.bookDao().getAllIncludingDeleted()
-                            .firstOrNull { it.contentHash == hash && !it.isDeleted }
-                            ?.bookId
-                    }
-                }
-                if (targetId != null) {
-                    openBookInReader(targetId.toULong())
-                } else {
-                    val reason = report.failed.firstOrNull()?.message
-                        ?: if (report.unsupportedCount > 0) "不支持的电子书格式" else "导入失败"
-                    _state.update { it.copy(importStatus = reason) }
+            handleImportAndOpen(outcome)
+        }
+    }
+
+    /**
+     * Recursively imports a SAF folder tree and opens the first resulting book.
+     * Used by ConiReader's standalone folder picker.
+     */
+    fun importFolderAndOpenBooks(treeUri: Uri) {
+        val importer = bookImporter
+        if (importer == null) {
+            _state.update { it.copy(importStatus = "导入器未初始化") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(importStatus = "正在扫描文件夹…") }
+            val outcome = runCatching { importer.importTree(treeUri) }
+            handleImportAndOpen(outcome)
+        }
+    }
+
+    private suspend fun handleImportAndOpen(outcome: Result<ImportReport>) {
+        refreshNow()
+        outcome.onSuccess { report ->
+            val importedId = report.imported.firstOrNull()?.bookId
+            val targetId = importedId ?: report.skipped.firstNotNullOfOrNull { skipped ->
+                val hash = skipped.contentHash ?: return@firstNotNullOfOrNull null
+                withContext(ioDispatcher) {
+                    database.bookDao().getAllIncludingDeleted()
+                        .firstOrNull { it.contentHash == hash && !it.isDeleted }
+                        ?.bookId
                 }
             }
-            outcome.onFailure { error ->
-                _state.update {
-                    it.copy(importStatus = "导入失败：${error.message ?: error.javaClass.simpleName}")
-                }
+            if (targetId != null) {
+                openBookInReader(targetId.toULong())
+            } else {
+                val reason = report.failed.firstOrNull()?.message
+                    ?: if (report.unsupportedCount > 0) "不支持的电子书格式" else "导入失败"
+                _state.update { it.copy(importStatus = reason) }
+            }
+        }
+        outcome.onFailure { error ->
+            _state.update {
+                it.copy(importStatus = "导入失败：${error.message ?: error.javaClass.simpleName}")
             }
         }
     }
@@ -517,10 +537,7 @@ class LibraryViewModel(
             val outcome = runCatching { importer.importTree(treeUri) }
             refreshNow()
             val status = outcome.fold(
-                onSuccess = { report ->
-                    "已导入 ${report.imported.size} 本" +
-                        if (report.duplicateCount > 0) "，跳过重复 ${report.duplicateCount} 本" else ""
-                },
+                onSuccess = { report -> formatImportStatus(report) },
                 onFailure = { error -> "导入失败：${error.message ?: error.javaClass.simpleName}" },
             )
             _state.update { current -> current.copy(isImporting = false, importStatus = status) }
@@ -1120,6 +1137,7 @@ fun LibraryViewModelHost(
                 onOpenSyncPanel = { showSyncPanel = true },
                 onSyncStateChanged = syncController::onSyncStateChanged,
                 onImportUris = { uris -> viewModel.importBooks(uris) },
+                onImportFolder = { treeUri -> viewModel.importFolder(treeUri) },
                 importStatus = state.importStatus,
                 isImporting = state.isImporting,
                 openedShelfCategory = state.openedShelfCategory,

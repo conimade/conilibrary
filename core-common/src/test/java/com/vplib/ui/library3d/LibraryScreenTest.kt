@@ -289,6 +289,26 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun importFolderButtonIsShownWhenFolderImportIsAvailable() {
+        composeRule.setContent {
+            MaterialTheme {
+                LibraryScreen(
+                    books = sampleBooks,
+                    categories = categories(),
+                    surfaceContent = { modifier -> Box(modifier) },
+                    onImportFolder = {},
+                    importStatus = "已导入 2 本，跳过重复 1 本",
+                )
+            }
+        }
+        composeRule.onNodeWithTag("import_books_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("import_folder_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("import_status_text")
+            .assertIsDisplayed()
+            .assertTextContains("已导入 2 本，跳过重复 1 本")
+    }
+
+    @Test
     fun librarySearchMatchesTitleAuthorIsbnNotesAndCategory() {
         val resultsByTitle = LibrarySearch.search(sampleBooks, sampleNotes, "python")
         assertEquals(listOf(101uL), resultsByTitle.map { it.book.id })
