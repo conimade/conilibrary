@@ -1,10 +1,12 @@
-//! Label atlas and flat world-space quad geometry for the L1 overview.
+//! Label atlas and world-space quad geometry for the L1 overview.
 //!
-//! Every category shelf gets a parchment plaque with its category name, and
-//! the central pinned-book ring, reading area, service desk, entrance, north
-//! marker and the floor legend board get additional baked labels. The atlas
-//! stores linear-space straight-alpha RGBA pixels so the label shader can blend
-//! the plaques directly over the procedural library geometry.
+//! Every category shelf gets an upright parchment plaque standing on its top
+//! face so the category name reads like a physical bookshelf sign from the
+//! tilted north-up overview camera. The central pinned-book ring, reading
+//! area, service desk, entrance, north marker and the floor legend board get
+//! additional baked labels. The atlas stores linear-space straight-alpha RGBA
+//! pixels so the label shader can blend the plaques directly over the
+//! procedural library geometry.
 
 use std::collections::HashMap;
 
@@ -268,6 +270,18 @@ impl ShelfLabelAtlas {
         })
     }
 
+    fn fit_quad(width: f32, max_height: f32, aspect: f32) -> (f32, f32) {
+        let aspect = aspect.max(0.1);
+        let mut quad_w = width;
+        let mut quad_h = quad_w / aspect;
+        if quad_h > max_height {
+            quad_h = max_height;
+            quad_w = quad_h * aspect;
+        }
+        (quad_w, quad_h)
+    }
+
+    /// Horizontal floor / tabletop plaque lying on the XZ plane.
     fn push_quad(
         vertices: &mut Vec<L1LabelVertex>,
         center_x: f32,
@@ -278,13 +292,7 @@ impl ShelfLabelAtlas {
         uv: [f32; 4],
         aspect: f32,
     ) {
-        let aspect = aspect.max(0.1);
-        let mut quad_w = width;
-        let mut quad_h = quad_w / aspect;
-        if quad_h > max_height {
-            quad_h = max_height;
-            quad_w = quad_h * aspect;
-        }
+        let (quad_w, quad_h) = Self::fit_quad(width, max_height, aspect);
         let half_w = quad_w * 0.5;
         let half_h = quad_h * 0.5;
         let x0 = center_x - half_w;
@@ -296,6 +304,32 @@ impl ShelfLabelAtlas {
         let tr = L1LabelVertex { position: [x1, y, z0], uv: [uv[2], uv[1]] };
         let br = L1LabelVertex { position: [x1, y, z1], uv: [uv[2], uv[3]] };
         let bl = L1LabelVertex { position: [x0, y, z1], uv: [uv[0], uv[3]] };
+        vertices.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+    }
+
+    /// Upright shelf-head plaque standing on the shelf top and facing the
+    /// south (+Z) overview camera.
+    fn push_vertical_plaque(
+        vertices: &mut Vec<L1LabelVertex>,
+        center_x: f32,
+        center_z: f32,
+        base_y: f32,
+        width: f32,
+        max_height: f32,
+        uv: [f32; 4],
+        aspect: f32,
+    ) {
+        let (quad_w, quad_h) = Self::fit_quad(width, max_height, aspect);
+        let half_w = quad_w * 0.5;
+        let x0 = center_x - half_w;
+        let x1 = center_x + half_w;
+        let bottom_y = base_y;
+        let top_y = base_y + quad_h;
+        let z = center_z;
+        let tl = L1LabelVertex { position: [x0, top_y, z], uv: [uv[0], uv[1]] };
+        let tr = L1LabelVertex { position: [x1, top_y, z], uv: [uv[2], uv[1]] };
+        let br = L1LabelVertex { position: [x1, bottom_y, z], uv: [uv[2], uv[3]] };
+        let bl = L1LabelVertex { position: [x0, bottom_y, z], uv: [uv[0], uv[3]] };
         vertices.extend_from_slice(&[tl, tr, br, tl, br, bl]);
     }
 
@@ -342,7 +376,9 @@ impl ShelfLabelAtlas {
             };
             let quad_w = (size.x.max(size.z) * 0.62).clamp(2.2, 4.6);
             let max_h = 1.05;
-            Self::push_quad(
+            // Stand the plaque upright on the shelf head so its category
+            // name reads clearly from the tilted overview camera.
+            Self::push_vertical_plaque(
                 &mut vertices,
                 label_cx,
                 label_cz,
@@ -424,4 +460,45 @@ fn rasterize_label(font: &SpineFont, text: &str, px: f32) -> Option<(u32, u32, V
 pub fn shelf_top_center(group: &ShelfGroup) -> Vec3 {
     let center = group.aabb.center();
     Vec3::new(center.x, group.aabb.max.y, center.z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelf_plaque_stands_upright_above_shelf_top() {
+        let base_y = 2.29;
+        let uv = [0.0, 0.0, 0.5, 0.125];
+        let mut vertices = Vec::new();
+        ShelfLabelAtlas::push_vertical_plaque(
+            &mut vertices,
+            1.0,
+            -2.0,
+            base_y,
+            4.0,
+            1.05,
+            uv,
+            4.0,
+        );
+        assert_eq!(vertices.len(), 6);
+        assert!(vertices.iter().all(|v| v.position.iter().all(|c| c.is_finite())));
+        let min_y = vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::INFINITY, f32::min);
+        let max_y = vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_y - base_y).abs() < 1e-5, "plaque base = {min_y}");
+        assert!(max_y > base_y + 0.5, "plaque must stand above shelf top");
+        assert!(vertices.iter().all(|v| (v.position[2] + 2.0).abs() < 1e-5));
+        // Top texture row maps to the upper edge of the plaque.
+        let top_uv = vertices
+            .iter()
+            .filter(|v| (v.position[1] - max_y).abs() < 1e-5)
+            .map(|v| v.uv[1]);
+        assert!(top_uv.fold(true, |ok, v| ok && v.abs() < 1e-5));
+    }
 }

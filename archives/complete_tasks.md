@@ -952,3 +952,4 @@
 - [x] **T-V21-10：实现 --prewarm 静默预热进程生命周期与命名管道秒切协议**
   - **完成情况**：`vplib-common/src/ipc.rs` 新增 `PREWARM_PIPE_NAME`、`IpcControlMessage::{PingPrewarm, ActivateBook, ShutdownPrewarm}` 编解码与 Windows 命名管道控制服务/客户端；`vplib-desktop-reader/src/main.rs` 支持 `--prewarm --parent-pid <PID>`，预热时隐藏窗口（`with_visible(false)` 且不调用显示），启动 60 秒空闲自毁与 5 秒父进程存活看门狗，收到 `ActivateBook` 后标记 `T_IPC_ACTIVATE`、显示窗口并加载目标 URI；`vplib-desktop/src/main.rs` 在驻留满 1.5 秒且无阅读器时后台拉起预热进程，`SceneAction::OpenBook` 优先经管道 `ActivateBook` 唤醒，失败则回收预热进程并冷启动，退出时 `ShutdownPrewarm` + 超时强制回收避免僵尸。
   - **验证**：`cargo test -p vplib-common --lib` 17 项通过（含 `control_messages_roundtrip...` 与命名管道 `ActivateBook` 往返 ≤ 50ms 单测）；`cargo test -p vplib-desktop-reader` 51 项通过（含预热参数解析、看门狗常量与进程存活检测）；`cargo test --workspace` 全绿；未执行双 GUI 进程人工端到端计时。
+- [x] windows/android 点开软件，图书馆视图，每个书架头上应显示分类名
