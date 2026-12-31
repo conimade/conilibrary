@@ -28,6 +28,7 @@ zip.workspace = true
 roxmltree.workspace = true
 image.workspace = true
 rfd.workspace = true
+softbuffer.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

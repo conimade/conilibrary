@@ -14,19 +14,28 @@ pub mod material_loader;
 pub mod material_synth;
 pub mod mesh;
 pub mod pbr;
+pub mod pipeline_cache;
 pub mod quality;
+
+include!(concat!(env!("OUT_DIR"), "/shader_fingerprint.rs"));
 
 pub use atlas::{
     AtlasError, AtlasRect, FontdueRasterizer, RasterizedLabel, ShelfAtlasJob, SpineAtlas,
-    SpineAtlasConfig, SpineAtlasEntry, SpineAtlasService, SpineFont, SpineLabelSpec,
-    SpineRasterizer, SpineTextStyle, TextLinePlacement, DEFAULT_ATLAS_CACHE_SHELVES,
-    DEFAULT_RASTER_WORKERS, SPINE_ATLAS_BYTES, SPINE_ATLAS_CHANNELS, SPINE_ATLAS_SIZE,
-    SYSTEM_CHINESE_FONT_PATHS,
+    SpineAtlasConfig, SpineAtlasEntry, SpineAtlasService, SpineAtlasStreamer, SpineDirtyRect,
+    SpineFont, SpineLabelSpec, SpineRasterizer, SpineStreamRequest, SpineTextStyle,
+    TextLinePlacement, UploadStats, DEFAULT_ATLAS_CACHE_SHELVES, DEFAULT_RASTER_WORKERS,
+    DEFAULT_STREAM_WORKERS, MAX_UPLOAD_BYTES_PER_FRAME, SPINE_ATLAS_BYTES, SPINE_ATLAS_CHANNELS,
+    SPINE_ATLAS_SIZE, STREAM_BATCH_SIZE, SYSTEM_CHINESE_FONT_PATHS,
 };
 pub use context::{
-    backend_attempts, backend_label, choose_present_mode, choose_surface_format, BackendAttempt,
-    FrameOutcome, GpuContext, RenderError, RenderMode, RendererContext, SurfaceWindow,
-    LIBRARY_WARM_WOOD_SRGB, READER_PARCHMENT_SRGB,
+    backend_attempts, backend_label, choose_present_mode, choose_surface_format,
+    select_optimal_backends, BackendAttempt, FrameOutcome, GpuContext, RenderError, RenderMode,
+    RendererContext, SurfaceWindow, LIBRARY_WARM_WOOD_SRGB, READER_PARCHMENT_SRGB,
+};
+pub use pipeline_cache::{
+    cache_dir_writable, default_pipeline_cache_dir, decode_cache_payload, driver_hash,
+    encode_cache_payload, ensure_pipeline_cache_dir, DiskPipelineCache, PIPELINE_CACHE_KEEP,
+    PIPELINE_CACHE_MAGIC,
 };
 pub use instancing::{
     category_spine_color_linear, srgb_channel_to_linear, srgb_hex_to_linear_rgba,

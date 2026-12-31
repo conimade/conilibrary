@@ -84,18 +84,68 @@ pub struct BackendAttempt {
     pub gles3_minor: wgpu::Gles3MinorVersion,
 }
 
-/// Backend preference: Vulkan first, then GLES 3.2.
+/// Locks the optimal single graphics backend for the current platform.
+///
+/// Windows uses DX12 (skipping Vulkan/OpenGL driver enumeration), Android uses
+/// native Vulkan, and other platforms fall back to the portable PRIMARY set.
+pub fn select_optimal_backends() -> wgpu::Backends {
+    #[cfg(target_os = "windows")]
+    {
+        wgpu::Backends::DX12
+    }
+    #[cfg(target_os = "android")]
+    {
+        wgpu::Backends::VULKAN
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    {
+        wgpu::Backends::PRIMARY
+    }
+}
+
+/// Backend attempts: the platform-locked target first, then `PRIMARY` once as
+/// the safe compatibility fallback for old drivers or virtual machines.
 pub fn backend_attempts() -> [BackendAttempt; 2] {
+    let primary = select_optimal_backends();
+    let fallback = wgpu::Backends::PRIMARY;
     [
         BackendAttempt {
-            backends: wgpu::Backends::VULKAN,
+            backends: primary,
             gles3_minor: wgpu::Gles3MinorVersion::Automatic,
         },
         BackendAttempt {
-            backends: wgpu::Backends::GL,
-            gles3_minor: wgpu::Gles3MinorVersion::Version2,
+            backends: fallback,
+            gles3_minor: wgpu::Gles3MinorVersion::Automatic,
         },
     ]
+}
+
+/// Runs backend initialization attempts in order. The first failure logs a
+/// warning and retries once with the fallback plan; no path panics.
+fn try_backend_attempts<T, F>(plan: &[BackendAttempt], mut init: F) -> Result<T, RenderError>
+where
+    F: FnMut(BackendAttempt) -> Result<T, RenderError>,
+{
+    let mut last_error = None;
+    for (index, attempt) in plan.iter().enumerate() {
+        match init(*attempt) {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if index + 1 < plan.len() {
+                    log::warn!(
+                        "wgpu backend {:?} unavailable ({}); retrying with fallback {:?}",
+                        attempt.backends,
+                        error,
+                        plan[index + 1].backends
+                    );
+                } else {
+                    log::error!("wgpu backend {:?} initialization failed: {}", attempt.backends, error);
+                }
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or(RenderError::NoAdapter(wgpu::Backends::empty())))
 }
 
 /// Errors raised while bringing up the wgpu device or surface.
@@ -181,34 +231,10 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    /// Initializes Vulkan, falling back to GLES 3.2 if Vulkan fails.
+    /// Initializes the platform-locked backend, falling back once to
+    /// `wgpu::Backends::PRIMARY` when adapter/device creation fails.
     pub fn new() -> Result<Self, RenderError> {
-        let mut attempts = backend_attempts().into_iter();
-        let first = attempts
-            .next()
-            .expect("backend attempt list must not be empty");
-        match Self::try_init(first) {
-            Ok(context) => Ok(context),
-            Err(first_error) => {
-                log::warn!(
-                    "wgpu backend {:?} initialization failed ({}); falling back to GLES 3.2",
-                    first.backends,
-                    first_error
-                );
-                let fallback = attempts
-                    .next()
-                    .expect("backend attempt list must contain GLES fallback");
-                match Self::try_init(fallback) {
-                    Ok(context) => Ok(context),
-                    Err(fallback_error) => {
-                        log::error!(
-                            "all wgpu backends failed: primary={first_error}; fallback={fallback_error}"
-                        );
-                        Err(fallback_error)
-                    }
-                }
-            }
-        }
+        try_backend_attempts(&backend_attempts(), Self::try_init)
     }
 
     fn try_init(attempt: BackendAttempt) -> Result<Self, RenderError> {
@@ -1245,11 +1271,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_attempts_prefer_vulkan_then_gles32() {
+    fn backend_attempts_lock_platform_backend_then_primary_fallback() {
         let attempts = backend_attempts();
+        #[cfg(target_os = "windows")]
+        assert_eq!(attempts[0].backends, wgpu::Backends::DX12);
+        #[cfg(target_os = "android")]
         assert_eq!(attempts[0].backends, wgpu::Backends::VULKAN);
-        assert_eq!(attempts[1].backends, wgpu::Backends::GL);
-        assert_eq!(attempts[1].gles3_minor, wgpu::Gles3MinorVersion::Version2);
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
+        assert_eq!(attempts[0].backends, wgpu::Backends::PRIMARY);
+        assert_eq!(attempts[0].backends, select_optimal_backends());
+        assert_eq!(attempts[1].backends, wgpu::Backends::PRIMARY);
+    }
+
+    #[test]
+    fn empty_primary_adapter_falls_back_to_primary_once() {
+        let plan = backend_attempts();
+        let mut seen = Vec::new();
+        let result: Result<&'static str, RenderError> = try_backend_attempts(&plan, |attempt| {
+            seen.push(attempt.backends);
+            if seen.len() == 1 {
+                Err(RenderError::NoAdapter(attempt.backends))
+            } else {
+                Ok("fallback-adapter")
+            }
+        });
+        assert_eq!(result.unwrap(), "fallback-adapter");
+        assert_eq!(seen, vec![plan[0].backends, wgpu::Backends::PRIMARY]);
+
+        let mut calls = 0;
+        let failed: Result<(), RenderError> = try_backend_attempts(&plan, |attempt| {
+            calls += 1;
+            Err(RenderError::NoAdapter(attempt.backends))
+        });
+        assert_eq!(calls, 2);
+        assert!(matches!(failed, Err(RenderError::NoAdapter(b)) if b == wgpu::Backends::PRIMARY));
     }
 
     #[test]

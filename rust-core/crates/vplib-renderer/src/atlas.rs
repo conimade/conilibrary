@@ -17,6 +17,12 @@ use std::time::{Duration, Instant};
 
 use fontdue::{Font, FontSettings};
 
+pub mod spine_streamer;
+pub use spine_streamer::{
+    SpineAtlasStreamer, SpineDirtyRect, SpineStreamRequest, UploadStats, DEFAULT_STREAM_WORKERS,
+    MAX_UPLOAD_BYTES_PER_FRAME, STREAM_BATCH_SIZE,
+};
+
 /// Fixed 2048x2048 spine texture atlas edge length.
 pub const SPINE_ATLAS_SIZE: u32 = 2048;
 /// Number of bytes per atlas pixel (RGBA8).

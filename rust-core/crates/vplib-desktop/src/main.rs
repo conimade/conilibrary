@@ -88,6 +88,16 @@ struct DesktopApp {
     material_preset: vplib_renderer::MaterialPreset,
     material_applied_preset: Option<vplib_renderer::MaterialPreset>,
     last_frame: Instant,
+    /// True once the first 3D frame has been submitted/presented (`T2`).
+    first_frame_presented: bool,
+    /// When the library became resident (used for the 1.5 s prewarm delay).
+    resident_since: Instant,
+    /// Hidden `ConiReader --prewarm` child process, if one was spawned.
+    prewarm_child: Option<std::process::Child>,
+    /// Whether an active reader session is assumed (suppresses prewarming).
+    reader_active: bool,
+    /// Set once prewarming was spawned or abandoned, avoiding retry loops.
+    prewarm_decided: bool,
 }
 
 /// Windows host derived material cache directory:
@@ -195,6 +205,11 @@ impl DesktopApp {
             material_preset,
             material_applied_preset: None,
             last_frame: Instant::now(),
+            first_frame_presented: false,
+            resident_since: Instant::now(),
+            prewarm_child: None,
+            reader_active: false,
+            prewarm_decided: false,
         })
     }
 
@@ -563,11 +578,28 @@ impl DesktopApp {
     }
 
     /// Consumes V2.0 external scene events and hands open-book requests to
-    /// the standalone ConiReader process.
+    /// the standalone ConiReader process, preferring a prewarmed instance.
     fn dispatch_scene_actions(&mut self) {
         for action in self.controller.take_scene_actions() {
+            if self.prewarm_child.is_some()
+                && reader_launch::try_activate_prewarm(&action)
+            {
+                self.prewarm_child = None;
+                self.prewarm_decided = true;
+                self.reader_active = true;
+                self.overlay_state.status_message =
+                    Some("已唤醒预热阅读器".to_owned());
+                continue;
+            }
+            // A prewarm instance that could not be activated must not linger
+            // as a zombie while the cold reader handles the request.
+            if self.prewarm_child.is_some() {
+                reader_launch::shutdown_prewarm(&mut self.prewarm_child);
+            }
             match reader_launch::launch_reader(&action) {
                 Ok(()) => {
+                    self.reader_active = true;
+                    self.prewarm_decided = true;
                     self.overlay_state.status_message =
                         Some("正在唤起 ConiReader 阅读器...".to_owned());
                 }
@@ -794,8 +826,27 @@ impl DesktopApp {
         window.request_redraw();
     }
 
+    /// Spawns `ConiReader --prewarm --parent-pid <PID>` once the library has
+    /// been resident for 1.5 s with no active reader instance.
+    const PREWARM_DELAY: Duration = Duration::from_millis(1500);
+
+    fn maybe_spawn_prewarm(&mut self) {
+        if self.prewarm_decided || self.reader_active || self.prewarm_child.is_some() {
+            return;
+        }
+        if self.resident_since.elapsed() < Self::PREWARM_DELAY {
+            return;
+        }
+        self.prewarm_decided = true;
+        if let Some(child) = reader_launch::spawn_prewarm(std::process::id()) {
+            eprintln!("[ConiLibrary] spawned prewarmed ConiReader pid={}", child.id());
+            self.prewarm_child = Some(child);
+        }
+    }
+
     fn render_frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
         self.apply_ready_materials();
+        self.maybe_spawn_prewarm();
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_frame)
@@ -828,6 +879,11 @@ impl DesktopApp {
 
         match render_result {
             Ok(outcome) => {
+                if !self.first_frame_presented {
+                    self.first_frame_presented = true;
+                    vplib_common::profiler::mark(vplib_common::StartupPhase::T2);
+                    vplib_common::profiler::print_report();
+                }
                 let ui_overlay::OverlayOutcome {
                     actions,
                     workspace_actions,
@@ -847,6 +903,11 @@ impl DesktopApp {
                     _ if animating => {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(
                             Instant::now() + Duration::from_millis(16),
+                        ));
+                    }
+                    _ if !self.prewarm_decided && !self.reader_active => {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(
+                            self.resident_since + Self::PREWARM_DELAY,
                         ));
                     }
                     _ => event_loop.set_control_flow(ControlFlow::Wait),
@@ -961,6 +1022,15 @@ impl DesktopApp {
 }
 
 impl ApplicationHandler<UserEvent> for DesktopApp {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.maybe_spawn_prewarm();
+        if !self.prewarm_decided && !self.reader_active {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                self.resident_since + Self::PREWARM_DELAY,
+            ));
+        }
+    }
+
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         if let Some(window) = self.window.clone() {
             if let UserEvent::RefreshBookRibbon(book_id) = event {
@@ -1001,6 +1071,10 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
         match event_loop.create_window(attributes) {
             Ok(window) => {
                 let window = Arc::new(window);
+                // Inject the native dark warm-wood class brush before any paint
+                // so Windows never flashes a white client area.
+                platform::win_background::apply_dark_background(&window);
+                vplib_common::profiler::mark(vplib_common::StartupPhase::T1);
                 let size = window.inner_size();
                 self.input.resize(size.width, size.height);
                 self.controller.resize(size.width, size.height);
@@ -1199,10 +1273,14 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.capture_and_save();
+        reader_launch::shutdown_prewarm(&mut self.prewarm_child);
     }
 }
 
 fn main() {
+    let process_started = Instant::now();
+    vplib_common::profiler::init_from_env_and_args();
+    vplib_common::profiler::mark_t0(process_started);
     if let Err(error) = run() {
         eprintln!("[ConiLibrary] fatal error: {error}");
         std::process::exit(1);

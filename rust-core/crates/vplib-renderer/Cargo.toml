@@ -16,6 +16,9 @@ thiserror.workspace = true
 blake3.workspace = true
 vplib-scene.workspace = true
 
+[build-dependencies]
+blake3.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile = "3"

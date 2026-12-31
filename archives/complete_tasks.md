@@ -908,3 +908,47 @@
 - [x] **Android 阅读器全新打开时跳过前导空白页**
   - **完成情况**：在 `LibraryViewModel.loadReaderDocument` 中新增可读页判定与查找逻辑，若保存锚点对应的页面无可见文本/代码/表格/图片（如 EPUB spine 开头的空封面页/扉页），优先向后、其次向前跳转到第一个可读页面；已读出进度的书保持原位置不变。新增 3 项回归测试覆盖前导空白页跳过、已保存位置保留与末尾空白页回退。
   - **验收**：`.\gradlew.bat :core-common:testDebugUnitTest --tests "com.vplib.ui.library3d.LibraryViewModelTest"` 通过。报告见 `problems/20261231-android-reader-blank-leading-pages.md`。
+
+---
+
+## V2.1 极速冷启动与渐进式渲染管线优化（T-V21-01 ~ T-V21-10）
+
+- [x] **T-V21-01：实现启动阶段微秒级性能探针 StartupProfiler**
+  - **完成情况**：新增 `vplib-common/src/profiler.rs` 并在 `lib.rs` 导出 `StartupPhase` / `StartupProfiler` / `StartupReport`；全局 `AtomicBool` 零开销快速路径 + `OnceLock<Mutex<StartupProfiler>>`；支持 `T0`/`T1`/`T2`/`T3`/`T_IPC_ACTIVATE` 打点（同阶段首值保留、IPC 激活记录最新值），默认关闭，仅在 Debug 或 `VPLIB_PROFILE_STARTUP=1` / `--profile-startup` 时输出结构化耗时报告；提供 `format_lines()` / `print_report()`。
+  - **验证**：`cargo test -p vplib-common --lib` 17 项通过，覆盖零开销关闭、环境变量/CLI 启用、多阶段差值与首个 IPC 时间戳语义。
+
+- [x] **T-V21-02：vplib-renderer 单后端精准锁定与安全降级策略**
+  - **完成情况**：在 `vplib-renderer/src/context.rs` 实现 `select_optimal_backends()`（Windows 锁定 `DX12`、Android 锁定 `VULKAN`、其他平台 `PRIMARY`）；`GpuContext::new()` 通过 `try_backend_attempts` 在目标设备 `request_adapter` 返回 `None` 时记录警告并回退 `PRIMARY` 重试一次，不 panic；导出至 `lib.rs`。
+  - **验证**：`cargo test -p vplib-renderer --lib` 65 项通过，含后端计划与模拟空 Adapter 降级单测。
+
+- [x] **T-V21-03：build.rs 着色器指纹生成与 DiskPipelineCache 原子持久化**
+  - **完成情况**：`vplib-renderer/build.rs` 递归扫描渲染器及同级 `vplib-reader/shaders` 全部 `.wgsl`（含 `page_curl.wgsl`）并计算 BLAKE3，生成 `SHADER_FINGERPRINT` 与 `SHADER_FILE_COUNT`；`pipeline_cache.rs` 实现 `DiskPipelineCache`（后端/VendorID/DeviceID/驱动信息/指纹命名、独立 `cache/pipelines/` 目录、`VPLPIPE1` 封装+校验和、`.tmp -> sync_all -> rename`（Windows 覆盖采用 `.bak` 交换）、最多保留 3 个缓存文件、损坏文件自动剔除、不支持 PipelineCache 驱动自动跳过不崩溃）。
+  - **验证**：`cargo test -p vplib-renderer --lib` 65 项通过，含原子写入回读、损坏缓存剔除、版本指纹失效与旧缓存裁剪测试。
+
+- [x] **T-V21-04：fontdue 书脊图集后台光栅化与分帧流式上传（SpineAtlasStreamer）**
+  - **完成情况**：新增 `vplib-renderer/src/atlas/spine_streamer.rs` 及导出；`SpineAtlasStreamer` 使用有界通道后台线程池按相机视锥体/距离优先级分批（每批 ≤ 8 本）光栅化书脊，主线程 `upload_pending` 通过 `queue.write_texture` 上传且单帧预算严格限制 ≤ 2MB，超出部分延后到下一帧。
+  - **验证**：`cargo test -p vplib-renderer --lib` 通过，含大规模书单分批不阻塞主线程、2MB 上传预算硬上限及延迟余量单测。
+
+- [x] **T-V21-05：Windows 端 ConiLibrary 原生窗口防白屏底色与首帧同步呈现**
+  - **完成情况**：新增 `vplib-desktop/src/platform/win_background.rs`，在 `winit` 窗口创建后通过 Win32 `CreateSolidBrush` + `SetClassLongPtrW(GCLP_HBRBACKGROUND)` 注入暖木色背景刷并刷新客户区，消除初始化白闪；`main.rs` 接入 `StartupProfiler`（`T0` 进程入口、`T1` 窗口就绪、`T2` 首帧呈现并输出报告）。
+  - **验证**：`cargo build --release -p vplib-desktop-lib` 通过；`cargo check --workspace`、`cargo test --workspace` 全绿；未执行人工 GUI 交互测量。
+
+- [x] **T-V21-06：vplib-reader CPU 软光栅化渲染器（CpuSoftwareRenderer）**
+  - **完成情况**：新增 `vplib-reader/src/render/cpu_fallback.rs`，复用 cosmic-text 排版输出与 `SwashCache`，支持 RGBA8888/BGRA8888 输出，可绘制背景色、文本与基础选区；提供 `render_plain_text` / 页面渲染计划接口与 `copy_into_u32`；与 GPU 排版共用避头尾引擎保证布局一致。
+  - **验证**：`cargo test -p vplib-reader --lib render::` 11 项通过，含字形绘制、通道顺序交换、避头尾布局一致性与帧耗时预算单测。
+
+- [x] **T-V21-07：ProgressiveRenderDriver 跨线程 Surface 移交与状态机热切换**
+  - **完成情况**：新增 `vplib-reader/src/render/driver.rs`，实现 `ReaderRenderBackend`（`CpuFallback -> GpuActive`）、`ReadyGpuContext`、`WgpuReaderRenderer`、`ReaderGpuPipelines`（编译 `page_curl.wgsl`/`quad.wgsl` 与 glyphon 文本管线）及 `ProgressiveRenderDriver`；主线程创建 Instance + Surface，后台线程异步执行 adapter/device/管线初始化，失败保留 CPU 兜底；共享 `ReaderPageState` 在热切换时保持页面/选区状态。
+  - **验证**：`cargo test -p vplib-reader --lib render::` 11 项通过；`cargo test --workspace` 全绿（`vplib-reader` 154 项）。
+
+- [x] **T-V21-08：Windows 端 ConiReader（vplib-desktop-reader）零闪烁软硬切换集成**
+  - **完成情况**：`Cargo.toml` 引入 `softbuffer`；新增 `soft_present.rs`，窗口创建后立即用 `CpuSoftwareRenderer` 渲染并通过 `softbuffer` 上屏首帧（BGRA/XRGB 小端）；随后初始化 `GpuHost`，GPU 首帧 `present()` 后在下一轮事件循环释放 softbuffer；`resumed` 中通过 `ReaderGpuPipelines::compile` 激活 `page_curl.wgsl` 翻页管线并保存 `PageCurlState`（默认 `Curl3D`）。
+  - **验证**：`cargo build --release -p vplib-desktop-reader` 通过；`cargo test --workspace` 全绿；未执行真机人工耗时/视觉录屏测量。
+
+- [x] **T-V21-09：Android 端 app-reader（vplib-ffi）渐进式渲染桥接**
+  - **完成情况**：新增 `vplib-ffi/src/reader_ffi.rs`（reader feature 暴露 CPU 首帧 `render_cpu_reader_frame`、后台 GPU 初始化回调 `start_async_gpu_init`、状态桥 `ReaderProgressiveBridge`，Android 下通过 `ndk::NativeWindow` `lock`/`drop(auto unlockAndPost)` 写入首帧 RGBA 像素，并导出 JNI `nativeRenderCpuFrame` / `nativeBlitRgbaToSurface`）；新增 `app-reader/.../ReaderProgressiveBridge.kt`（`ReaderProgressiveSurfaceView` 优先 CPU 首帧，GPU 就绪后释放 Surface 给 wgpu）。
+  - **验证**：`scripts/build-rust.ps1 -Component all` 成功重建双 `.so`（`llvm-nm` 确认两个 ReaderProgressiveBridge JNI 符号导出）；`build.cmd 3`（Android 双 APK debug）`BUILD SUCCESSFUL`；`cargo test -p vplib-ffi` 25 项通过。未执行 Android 真机/模拟器 Surface 占用实测。
+
+- [x] **T-V21-10：实现 --prewarm 静默预热进程生命周期与命名管道秒切协议**
+  - **完成情况**：`vplib-common/src/ipc.rs` 新增 `PREWARM_PIPE_NAME`、`IpcControlMessage::{PingPrewarm, ActivateBook, ShutdownPrewarm}` 编解码与 Windows 命名管道控制服务/客户端；`vplib-desktop-reader/src/main.rs` 支持 `--prewarm --parent-pid <PID>`，预热时隐藏窗口（`with_visible(false)` 且不调用显示），启动 60 秒空闲自毁与 5 秒父进程存活看门狗，收到 `ActivateBook` 后标记 `T_IPC_ACTIVATE`、显示窗口并加载目标 URI；`vplib-desktop/src/main.rs` 在驻留满 1.5 秒且无阅读器时后台拉起预热进程，`SceneAction::OpenBook` 优先经管道 `ActivateBook` 唤醒，失败则回收预热进程并冷启动，退出时 `ShutdownPrewarm` + 超时强制回收避免僵尸。
+  - **验证**：`cargo test -p vplib-common --lib` 17 项通过（含 `control_messages_roundtrip...` 与命名管道 `ActivateBook` 往返 ≤ 50ms 单测）；`cargo test -p vplib-desktop-reader` 51 项通过（含预热参数解析、看门狗常量与进程存活检测）；`cargo test --workspace` 全绿；未执行双 GUI 进程人工端到端计时。

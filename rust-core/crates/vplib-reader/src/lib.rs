@@ -11,6 +11,7 @@ pub mod layout;
 pub mod paginator;
 pub mod pdf_bridge;
 pub mod reader_cache;
+pub mod render;
 pub mod render_pass;
 pub mod sanitizer;
 pub mod selection;
@@ -83,6 +84,12 @@ pub use render_pass::{
     TextLinePlan, TextRole, TextSpanPlan, ThemeError, WaveSegment, WavyStroke,
     WavyUnderlineRange, DEFAULT_WAVE_AMPLITUDE, DEFAULT_WAVE_THICKNESS,
     DEFAULT_WAVE_WAVELENGTH, FOOTER_BAR_HEIGHT, HEADER_BAR_HEIGHT, PAGE_CURL_WGSL, QUAD_WGSL,
+};
+pub use render::{
+    create_instance_and_surface, initialize_gpu_context, spawn_gpu_init, CpuFrameStats,
+    CpuPixelFormat, CpuSoftwareRenderer, FirstFrameFlag, GpuInitInput, ProgressiveRenderDriver,
+    ReaderGpuPipelines, ReaderPageState, ReaderPageStateSnapshot, ReaderRenderBackend,
+    ReadyGpuContext, WgpuReaderRenderer, CPU_TARGET_FRAME_BUDGET_MS,
 };
 pub use sanitizer::{
     sanitize_xhtml, BlockKind, BlockStyle, Sanitizer, SemanticBlock, StyleColor, TextSpan,

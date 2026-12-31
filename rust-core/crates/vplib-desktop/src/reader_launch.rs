@@ -105,6 +105,63 @@ pub fn launch_reader(action: &SceneAction) -> Result<(), ReaderLaunchError> {
     })
 }
 
+/// Launches `ConiReader --prewarm --parent-pid <PID>` as a hidden prewarmed
+/// process. Returns `None` when no sibling reader executable is installed.
+pub fn spawn_prewarm(parent_pid: u32) -> Option<std::process::Child> {
+    let reader_exe = find_sibling_reader()?;
+    let mut command = std::process::Command::new(&reader_exe);
+    command
+        .arg("--prewarm")
+        .arg("--parent-pid")
+        .arg(parent_pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.spawn().ok()
+}
+
+/// Attempts to activate an already prewarmed reader through the control pipe.
+/// Returns `true` when the `ActivateBook` message was delivered; callers
+/// should then fall back to a cold launch if it returns `false`.
+pub fn try_activate_prewarm(action: &SceneAction) -> bool {
+    let Ok(uri) = book_open_uri(action) else {
+        return false;
+    };
+    let Ok(uri_string) = uri.to_uri_string() else {
+        return false;
+    };
+    let dispatch_timestamp_ms = vplib_common::ipc::now_ms().max(0) as u64;
+    let message = vplib_common::ipc::IpcControlMessage::activate_book(
+        uri_string,
+        dispatch_timestamp_ms,
+    );
+    vplib_common::ipc::send_control_message(&message).is_ok()
+}
+
+/// Asks any prewarmed reader to exit and reaps the child handle.
+pub fn shutdown_prewarm(child: &mut Option<std::process::Child>) {
+    let _ = vplib_common::ipc::send_control_message(
+        &vplib_common::ipc::IpcControlMessage::ShutdownPrewarm,
+    );
+    if let Some(mut process) = child.take() {
+        // Give the reader a brief graceful-exit window before forcing it.
+        for _ in 0..20 {
+            if let Ok(Some(_)) = process.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = process.kill();
+        let _ = process.wait();
+    }
+}
+
 /// Opens a file with the system default associated application (fallback
 /// option when ConiReader is not installed).
 pub fn open_with_system_default(file_path: &str) -> Result<(), String> {

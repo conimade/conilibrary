@@ -12,6 +12,8 @@ pub mod android_jni;
 pub mod dto;
 #[cfg(feature = "reader")]
 pub mod reader_bridge;
+#[cfg(feature = "reader")]
+pub mod reader_ffi;
 pub use dto::*;
 
 /// Derived material cache subdirectory under Android's `context.cacheDir`.

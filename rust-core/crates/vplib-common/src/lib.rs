@@ -9,9 +9,11 @@ pub mod errors;
 pub mod events;
 pub mod ipc;
 pub mod models;
+pub mod profiler;
 pub mod uri;
 
 pub use constants::*;
+pub use profiler::{StartupPhase, StartupProfiler, StartupReport};
 pub use errors::{CommonError, CommonResult, ErrorCode};
 pub use events::SceneAction;
 pub use models::{BookMeta, HighlightNote, ReadProgress, ReaderThemeConfig};

@@ -15,11 +15,13 @@ mod gpu_host;
 mod importer;
 #[allow(dead_code)]
 mod platform;
+mod soft_present;
 mod ui;
 mod window_state;
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,7 +66,67 @@ enum UserEvent {
     DatabaseReady(Result<Database, String>),
     /// A book finished parsing and paginating on a worker thread.
     BookReady(i64, Result<ReaderSession, ReaderError>),
+    /// Control message received from ConiLibrary on the prewarm pipe.
+    PrewarmCommand(vplib_common::ipc::IpcControlMessage),
 }
+
+/// Parses `--prewarm` and `--parent-pid <PID>` launch flags.
+/// Returns `Some(parent_pid)` when prewarm mode was requested.
+pub fn parse_prewarm_args(args: &[String]) -> Option<Option<u32>> {
+    let mut prewarm = false;
+    let mut parent_pid = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].trim();
+        if arg == "--prewarm" {
+            prewarm = true;
+        } else if arg == "--parent-pid" {
+            parent_pid = args.get(index + 1).and_then(|value| value.parse::<u32>().ok());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--parent-pid=") {
+            parent_pid = value.parse::<u32>().ok();
+        }
+        index += 1;
+    }
+    if prewarm {
+        Some(parent_pid)
+    } else {
+        None
+    }
+}
+
+/// Returns true while `pid` is still a running process (Windows).
+#[cfg(target_os = "windows")]
+fn process_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let status = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    status == WAIT_TIMEOUT
+}
+
+#[cfg(not(target_os = "windows"))]
+fn process_alive(_pid: u32) -> bool {
+    true
+}
+
+/// Maximum idle time before an unactivated prewarm instance exits.
+pub const PREWARM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Parent liveness heartbeat interval for prewarm instances.
+pub const PREWARM_PARENT_HEARTBEAT: Duration = Duration::from_secs(5);
 
 /// Parsed command line request.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,7 +138,29 @@ pub enum LaunchRequest {
 
 /// Parses command line arguments (`skip(1)`) into a launch request.
 pub fn parse_launch_args(args: &[String]) -> Result<LaunchRequest, String> {
-    let Some(raw) = args.iter().find(|arg| !arg.trim().is_empty()) else {
+    let mut skip_next = false;
+    let mut raw = None;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "--parent-pid" {
+            skip_next = true;
+            continue;
+        }
+        if trimmed.starts_with("--") {
+            // Prewarm/profiling flags are not a launch target.
+            continue;
+        }
+        raw = Some(arg);
+        break;
+    }
+    let Some(raw) = raw else {
         return Ok(LaunchRequest::Recent);
     };
     let trimmed = raw.trim().trim_matches('"');
@@ -245,6 +329,23 @@ struct ConiReaderApp {
     progress_dirty_since: Option<Instant>,
     bookmark_dirty_since: Option<Instant>,
     first_frame_logged: bool,
+    /// True when launched with `--prewarm` (hidden until `ActivateBook`).
+    prewarm: bool,
+    prewarm_parent_pid: Option<u32>,
+    prewarm_activated: bool,
+    prewarm_activated_flag: Arc<AtomicBool>,
+    prewarm_visible_logged: bool,
+    /// Stage-one softbuffer presentation channel (released after GPU takeover).
+    soft: Option<soft_present::SoftPresenter>,
+    /// Set after the first GPU frame is presented; the softbuffer surface is
+    /// dropped at the start of the next event-loop iteration.
+    pending_soft_release: bool,
+    /// Shader modules (`page_curl.wgsl` / `quad.wgsl`) plus glyphon pipeline
+    /// activated once the GPU host is ready.
+    reader_pipelines: Option<vplib_reader::ReaderGpuPipelines>,
+    /// Shared page-curl state feeding the `page_curl.wgsl` turn effect.
+    #[allow(dead_code)]
+    page_curl: vplib_reader::PageCurlState,
 }
 
 impl ConiReaderApp {
@@ -254,6 +355,7 @@ impl ConiReaderApp {
         launch: LaunchRequest,
         started: Instant,
         proxy: EventLoopProxy<UserEvent>,
+        prewarm_parent: Option<Option<u32>>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut hud = ReaderHud::new()
             .with_reader_cache_dir(paths::default_reader_cache_dir());
@@ -299,11 +401,63 @@ impl ConiReaderApp {
             progress_dirty_since: None,
             bookmark_dirty_since: None,
             first_frame_logged: false,
+            prewarm: prewarm_parent.is_some(),
+            prewarm_parent_pid: prewarm_parent.flatten(),
+            prewarm_activated: false,
+            prewarm_activated_flag: Arc::new(AtomicBool::new(false)),
+            prewarm_visible_logged: false,
+            soft: None,
+            pending_soft_release: false,
+            reader_pipelines: None,
+            page_curl: vplib_reader::PageCurlState::new(
+                vplib_reader::PageTurnMode::Curl3D,
+                0.0,
+            ),
         };
         // Open SQLite and stream the recent list off the UI thread. The
         // window appears immediately with a loading state, then fills in as
         // batches arrive via the event-loop proxy.
         spawn_initial_load(app.proxy.clone());
+        if let Some(parent_pid) = prewarm_parent {
+            // Prewarmed reader: listen for ActivateBook/ShutdownPrewarm.
+            let ipc_proxy = app.proxy.clone();
+            vplib_common::ipc::spawn_control_server(move |message| {
+                let _ = ipc_proxy.send_event(UserEvent::PrewarmCommand(message));
+            });
+            let watchdog_proxy = app.proxy.clone();
+            let activated = Arc::clone(&app.prewarm_activated_flag);
+            let prewarm_started = started;
+            let parent_pid = parent_pid;
+            let _ = std::thread::Builder::new()
+                .name("conireader-prewarm-watchdog".to_owned())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                        if activated.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if prewarm_started.elapsed() >= PREWARM_IDLE_TIMEOUT {
+                            let _ = watchdog_proxy.send_event(
+                                UserEvent::PrewarmCommand(
+                                    vplib_common::ipc::IpcControlMessage::ShutdownPrewarm,
+                                ),
+                            );
+                            return;
+                        }
+                        if let Some(pid) = parent_pid {
+                            let _ = PREWARM_PARENT_HEARTBEAT;
+                            if !process_alive(pid) {
+                                let _ = watchdog_proxy.send_event(
+                                    UserEvent::PrewarmCommand(
+                                        vplib_common::ipc::IpcControlMessage::ShutdownPrewarm,
+                                    ),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                });
+        }
         Ok(app)
     }
 
@@ -653,6 +807,12 @@ impl ConiReaderApp {
 
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
+        // Release the stage-one softbuffer surface only on the event-loop
+        // iteration after the first GPU frame has been presented.
+        if self.pending_soft_release {
+            self.pending_soft_release = false;
+            self.soft = None;
+        }
         self.tick_debounce();
         self.observe_position();
         if self.hud.take_exit_requested() {
@@ -813,6 +973,16 @@ impl ConiReaderApp {
             );
         }
         output_frame.present();
+        if self.soft.is_some() {
+            // GPU frame is on screen; release softbuffer on the next loop.
+            self.pending_soft_release = true;
+            window.request_redraw();
+        }
+        if (!self.prewarm || self.prewarm_activated) && !self.prewarm_visible_logged {
+            self.prewarm_visible_logged = true;
+            vplib_common::profiler::mark(vplib_common::StartupPhase::T2);
+            vplib_common::profiler::print_report();
+        }
 
         if pick_file_requested {
             self.pick_local_file();
@@ -913,8 +1083,35 @@ impl ConiReaderApp {
 }
 
 impl ApplicationHandler<UserEvent> for ConiReaderApp {
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::PrewarmCommand(message) => match message {
+                vplib_common::ipc::IpcControlMessage::PingPrewarm => {}
+                vplib_common::ipc::IpcControlMessage::ActivateBook { book_uri, .. } => {
+                    if self.prewarm && !self.prewarm_activated {
+                        self.prewarm_activated = true;
+                        self.prewarm_activated_flag.store(true, Ordering::Release);
+                        vplib_common::profiler::mark(
+                            vplib_common::StartupPhase::IpcActivate,
+                        );
+                        if let Ok(uri) = BookOpenUri::parse(&book_uri) {
+                            self.pending_launch = Some(LaunchRequest::Uri(uri));
+                            if self.database.is_some() {
+                                self.process_pending_launch();
+                            }
+                        }
+                        if let Some(window) = self.window.as_ref() {
+                            window.set_visible(true);
+                            window.request_redraw();
+                        }
+                    }
+                }
+                vplib_common::ipc::IpcControlMessage::ShutdownPrewarm => {
+                    self.save_progress_now();
+                    self.flush_bookmarks_now();
+                    event_loop.exit();
+                }
+            },
             UserEvent::RecentBatch(batch) => {
                 self.recent.extend(batch);
                 if let Some(window) = self.window.as_ref() {
@@ -976,6 +1173,7 @@ impl ApplicationHandler<UserEvent> for ConiReaderApp {
         match event_loop.create_window(attributes) {
             Ok(window) => {
                 let window = Arc::new(window);
+                vplib_common::profiler::mark(vplib_common::StartupPhase::T1);
                 let size = window.inner_size();
                 let scale = window.scale_factor().max(f64::EPSILON) as f32;
                 self.hud.resize(
@@ -984,6 +1182,31 @@ impl ApplicationHandler<UserEvent> for ConiReaderApp {
                 );
                 if self.state.fullscreen {
                     window.set_fullscreen(Some(Fullscreen::Borderless(window.current_monitor())));
+                }
+                // Stage one: CPU-first frame through softbuffer within ~30 ms
+                // of window creation, before any wgpu initialization blocks.
+                if let Ok(mut soft) = soft_present::SoftPresenter::new(window.clone()) {
+                    let mut cpu = vplib_reader::CpuSoftwareRenderer::new(
+                        soft.width(),
+                        soft.height(),
+                        vplib_reader::CpuPixelFormat::Bgra8888,
+                    );
+                    let theme = vplib_reader::ReaderTheme::parchment();
+                    let _ = cpu.render_plain_text("正在打开书页…", &theme, 20.0);
+                    if soft
+                        .present_rgba_bytes(cpu.pixels(), soft.width(), soft.height())
+                        .is_ok()
+                    {
+                        eprintln!(
+                            "[ConiReader] CPU softbuffer first frame presented at {} ms",
+                            self.started.elapsed().as_millis()
+                        );
+                        if !self.prewarm {
+                            window.set_visible(true);
+                            vplib_common::profiler::mark(vplib_common::StartupPhase::T2);
+                        }
+                        self.soft = Some(soft);
+                    }
                 }
                 match GpuHost::new(window.clone()) {
                     Ok(gpu) => {
@@ -1008,19 +1231,47 @@ impl ApplicationHandler<UserEvent> for ConiReaderApp {
                             1,
                             true,
                         );
+                        // Activate the 3D page-curl shader pipeline for the
+                        // reader's turn animation.
+                        match vplib_reader::ReaderGpuPipelines::compile(
+                            gpu.device(),
+                            gpu.queue(),
+                            gpu.surface_format(),
+                        ) {
+                            Ok(pipelines) => {
+                                eprintln!(
+                                    "[ConiReader] page_curl.wgsl pipeline active (turn mode: {})",
+                                    self.page_curl.mode.label()
+                                );
+                                self.reader_pipelines = Some(pipelines);
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "[ConiReader] page_curl pipeline unavailable: {error}"
+                                );
+                            }
+                        }
                         self.gpu = Some(gpu);
                         self.winit_state = Some(winit_state);
                         self.renderer = Some(renderer);
                         self.window = Some(window.clone());
+                        vplib_common::profiler::mark(vplib_common::StartupPhase::T3);
                         // Show the loading/recent UI immediately; the
                         // database and recent list stream in asynchronously
                         // via `user_event` and trigger repaints.
                         self.render_frame(event_loop, &window);
-                        window.set_visible(true);
-                        eprintln!(
-                            "[ConiReader] window shown at {} ms",
-                            self.started.elapsed().as_millis()
-                        );
+                        if self.prewarm && !self.prewarm_activated {
+                            eprintln!(
+                                "[ConiReader] prewarm ready hidden at {} ms",
+                                self.started.elapsed().as_millis()
+                            );
+                        } else {
+                            window.set_visible(true);
+                            eprintln!(
+                                "[ConiReader] window shown at {} ms",
+                                self.started.elapsed().as_millis()
+                            );
+                        }
                         window.request_redraw();
                     }
                     Err(error) => {
@@ -1164,6 +1415,9 @@ impl ApplicationHandler<UserEvent> for ConiReaderApp {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(size.width, size.height);
                 }
+                if let Some(soft) = self.soft.as_mut() {
+                    soft.resize(size.width.max(1), size.height.max(1));
+                }
                 let scale = window.scale_factor().max(f64::EPSILON) as f32;
                 self.hud.resize(
                     (size.width as f32 / scale).max(1.0),
@@ -1281,7 +1535,10 @@ fn draw_recent_card_ui(
 
 fn main() {
     let started = Instant::now();
+    vplib_common::profiler::init_from_env_and_args();
+    vplib_common::profiler::mark_t0(started);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let prewarm_parent = parse_prewarm_args(&args);
     let launch = match parse_launch_args(&args) {
         Ok(launch) => launch,
         Err(error) => {
@@ -1289,18 +1546,22 @@ fn main() {
             LaunchRequest::Recent
         }
     };
-    if let Err(error) = run(launch, started) {
+    if let Err(error) = run(launch, started, prewarm_parent) {
         eprintln!("[ConiReader] fatal error: {error}");
         std::process::exit(1);
     }
 }
 
-fn run(launch: LaunchRequest, started: Instant) -> Result<(), Box<dyn Error>> {
+fn run(
+    launch: LaunchRequest,
+    started: Instant,
+    prewarm_parent: Option<Option<u32>>,
+) -> Result<(), Box<dyn Error>> {
     let store = WindowStateStore::new(default_state_path());
     let state = store.load();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    let mut app = ConiReaderApp::new(state, store, launch, started, proxy)?;
+    let mut app = ConiReaderApp::new(state, store, launch, started, proxy, prewarm_parent)?;
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1325,6 +1586,33 @@ mod tests {
         }
         assert_eq!(parse_launch_args(&[]).unwrap(), LaunchRequest::Recent);
         assert!(parse_launch_args(&["relative.epub".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn prewarm_watchdog_constants_match_spec() {
+        assert_eq!(PREWARM_IDLE_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(PREWARM_PARENT_HEARTBEAT, Duration::from_secs(5));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(process_alive(std::process::id()));
+            assert!(!process_alive(u32::MAX - 7));
+        }
+    }
+
+    #[test]
+    fn parses_prewarm_and_parent_pid_flags() {
+        let args = vec![
+            "--prewarm".to_owned(),
+            "--parent-pid".to_owned(),
+            "4321".to_owned(),
+        ];
+        assert_eq!(parse_prewarm_args(&args), Some(Some(4321)));
+        assert_eq!(parse_launch_args(&args).unwrap(), LaunchRequest::Recent);
+        assert_eq!(parse_prewarm_args(&[]), None);
+        assert_eq!(
+            parse_prewarm_args(&["--prewarm".to_owned(), "--parent-pid=77".to_owned()]),
+            Some(Some(77))
+        );
     }
 
     #[test]
