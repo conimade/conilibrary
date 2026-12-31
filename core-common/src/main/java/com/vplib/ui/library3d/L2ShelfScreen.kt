@@ -1130,7 +1130,8 @@ private fun ShelfSpine(
                             text = rotatedTitleText,
                             color = Color(0xFFF6EBDC),
                             fontSize = 8.sp,
-                            lineHeight = 9.sp,
+                            lineHeight = 8.sp,
+                            letterSpacing = (-0.3).sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             softWrap = false,
@@ -1147,7 +1148,7 @@ private fun ShelfSpine(
                                 text = ch.toString(),
                                 color = Color(0xFFF6EBDC),
                                 fontSize = 8.sp,
-                                lineHeight = 9.sp,
+                                lineHeight = 7.4.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )
@@ -1163,7 +1164,7 @@ private fun ShelfSpine(
                             text = ch.toString(),
                             color = Color(0xFFFFE9C4).copy(alpha = 0.85f),
                             fontSize = 6.sp,
-                            lineHeight = 6.5.sp,
+                            lineHeight = 5.6.sp,
                             maxLines = 1,
                         )
                     }

@@ -354,6 +354,19 @@ const SPINE_TITLE_COLOR: Color32 = Color32::from_rgb(255, 250, 238);
 
 const SPINE_FONT_SIZES: [f32; 4] = [8.0, 10.0, 12.0, 14.0];
 
+/// Tight vertical advance for stacked CJK spine glyphs. Egui's default row
+/// height includes generous font leading, which spreads spine titles out
+/// across the narrow spine; 0.86em keeps glyphs visually contiguous.
+const SPINE_ROW_HEIGHT_FACTOR: f32 = 0.86;
+
+/// Subtle negative tracking for rotated English spine titles so the line reads
+/// compactly along the spine instead of looking letter-spaced.
+const SPINE_ROTATED_TRACKING_FACTOR: f32 = -0.025;
+
+fn spine_line_height(font_size: f32) -> f32 {
+    (font_size * SPINE_ROW_HEIGHT_FACTOR).max(1.0)
+}
+
 /// Computes the cache key for a spine title. Returns `None` when the title has
 /// no drawable glyphs or the spine is too small to fit any.
 fn spine_text_key(
@@ -422,6 +435,7 @@ fn layout_vertical_galley(
         }
         text.push(ch);
     }
+    let line_height = spine_line_height(font_id.size);
     let mut job = LayoutJob::default();
     job.halign = Align::Center;
     job.wrap.max_width = f32::INFINITY;
@@ -431,6 +445,7 @@ fn layout_vertical_galley(
         TextFormat {
             font_id,
             color,
+            line_height: Some(line_height),
             ..Default::default()
         },
     );
@@ -490,7 +505,22 @@ fn fit_rotated_galley(
     color: Color32,
     max_length: f32,
 ) -> Arc<Galley> {
-    let full = painter.layout_no_wrap(text.to_owned(), font_id.clone(), color);
+    let layout_line = |line: String| {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        job.append(
+            &line,
+            0.0,
+            TextFormat {
+                font_id: font_id.clone(),
+                color,
+                extra_letter_spacing: font_id.size * SPINE_ROTATED_TRACKING_FACTOR,
+                ..Default::default()
+            },
+        );
+        painter.layout_job(job)
+    };
+    let full = layout_line(text.to_owned());
     if text.is_empty() || full.size().x <= max_length {
         return full;
     }
@@ -511,7 +541,7 @@ fn fit_rotated_galley(
     let mut best: Option<Arc<Galley>> = None;
     while lo <= hi {
         let mid = (lo + hi) / 2;
-        let galley = painter.layout_no_wrap(candidate(mid), font_id.clone(), color);
+        let galley = layout_line(candidate(mid));
         if galley.size().x <= max_length {
             best = Some(galley);
             lo = mid + 1;
@@ -521,9 +551,7 @@ fn fit_rotated_galley(
             hi = mid - 1;
         }
     }
-    best.unwrap_or_else(|| {
-        painter.layout_no_wrap(candidate(0), font_id.clone(), color)
-    })
+    best.unwrap_or_else(|| layout_line(candidate(0)))
 }
 
 /// Builds a single-line text shape rotated 90 degrees clockwise and centered
@@ -707,12 +735,8 @@ fn draw_with_budget(
         SHELF_WOOD_DARK,
     );
 
-    let row_heights: [(f32, f32); 4] = SPINE_FONT_SIZES.map(|size| {
-        let height = ctx
-            .fonts(|fonts| fonts.row_height(&FontId::proportional(size)))
-            .max(1.0);
-        (size, height)
-    });
+    let row_heights: [(f32, f32); 4] =
+        SPINE_FONT_SIZES.map(|size| (size, spine_line_height(size)));
     let row_height_for = |size: f32| {
         row_heights
             .iter()
@@ -911,10 +935,7 @@ mod tests {
                 ));
                 let spine = Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(18.0, 300.0));
                 let font_size = spine_font_size(spine.width());
-                let row_height = painter
-                    .ctx()
-                    .fonts(|fonts| fonts.row_height(&FontId::proportional(font_size)))
-                    .max(1.0);
+                let row_height = spine_line_height(font_size);
                 let (key, row_height) =
                     spine_text_key(1, "黑暗物质三部曲", spine, font_size, row_height)
                         .expect("title key");

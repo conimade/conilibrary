@@ -968,3 +968,7 @@
 - [x] windows/android 导入字体可放到一个独立设置页。把现在的设置页做成多页面的设置。因为一页放不下，太拥挤了
   - **实现**：Windows 阅读器（vplib-desktop-reader）与 Android 阅读器（ReaderContentScreen）的阅读设置页改为「排版 / 字体 / 导入字体 / 代码」四个子页面切换；导入字体独立成页，原有全部控件与测试标记保持兼容。
   - **验证**：`cargo test -p vplib-desktop-reader` 55 项通过；`./gradlew.bat :core-common:testDebugUnitTest --tests com.vplib.ui.reader.ReaderContentScreenTest` 通过。
+
+- [x] windows/android 书的侧封文字要紧凑一点。现在他们的间隔宽了。
+  - **修复**：Windows plib-desktop/src/ui/l2_shelf.rs 竖排书脊标题改用 0.86em 紧凑行高，旋转英文标题增加轻微负字距；Android L2ShelfScreen.kt 收紧竖排标题/进度文字行高并给旋转标题加负 letterSpacing。
+  - **验证**：cargo test -p vplib-desktop-lib l2_shelf 8 项通过；./gradlew.bat :core-common:compileDebugKotlin :core-common:testDebugUnitTest --tests "com.vplib.ui.library3d.*" 通过。
