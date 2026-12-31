@@ -617,7 +617,8 @@ fn configure_system_fonts_with_user_font(
                         .to_ascii_lowercase();
                     let is_font = name.ends_with(".ttf")
                         || name.ends_with(".otf")
-                        || name.ends_with(".ttc");
+                        || name.ends_with(".ttc")
+                        || name.ends_with(".otc");
                     let is_cjk = name.contains("cjk")
                         || name.contains("han")
                         || name.contains("fallback")

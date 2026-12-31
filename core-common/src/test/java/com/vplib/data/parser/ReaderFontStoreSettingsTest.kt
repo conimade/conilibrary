@@ -42,15 +42,20 @@ class ReaderFontStoreSettingsTest {
         prefs.edit().clear().commit()
         val dir = java.io.File(context.filesDir, "fonts")
         val file = java.io.File(dir, "思源宋体_SourceHan_1a2b3c4d.ttf")
+        val collection = java.io.File(dir, "思源黑体_Collection_0badf00d.otc")
         try {
             assertTrue(dir.exists() || dir.mkdirs())
             file.writeBytes(byteArrayOf(0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            collection.writeBytes(byteArrayOf(0x74, 0x74, 0x63, 0x66, 0, 0, 0, 0, 0, 0, 0, 0))
             val store = ReaderFontStore(context)
 
             // Existing imports without metadata still recover the full
             // human-readable filename (including CJK and inner underscores).
             val fromName = store.listFonts().first { it.id == ReaderFontStore.IMPORT_PREFIX + file.name }
             assertEquals("思源宋体_SourceHan", fromName.label)
+            val otc = store.listFonts().first { it.id == ReaderFontStore.IMPORT_PREFIX + collection.name }
+            assertEquals("思源黑体_Collection", otc.label)
+            assertEquals(collection, otc.file)
 
             // New imports persist the exact original display name.
             prefs.edit().putString("font_label:" + file.name, "思源宋体 SourceHan").commit()
@@ -61,6 +66,7 @@ class ReaderFontStoreSettingsTest {
             assertEquals("A_B", ReaderFontStore.sanitizeImportStem("A/B"))
         } finally {
             file.delete()
+            collection.delete()
             prefs.edit().clear().commit()
         }
     }

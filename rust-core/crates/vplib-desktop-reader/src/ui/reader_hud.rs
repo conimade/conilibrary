@@ -922,7 +922,7 @@ impl ReaderHud {
     fn import_font_from_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("导入字体")
-            .add_filter("字体文件", &["ttf", "otf", "ttc"])
+            .add_filter("字体文件", &["ttf", "otf", "ttc", "otc"])
             .pick_file()
         else {
             return;
@@ -3282,7 +3282,7 @@ impl ReaderHud {
                                     }
                                     ui.add_space(6.0);
                                     ui.label(
-                                        egui::RichText::new("支持 .ttf / .otf / .ttc")
+                                        egui::RichText::new("支持 .ttf / .otf / .ttc / .otc")
                                             .small()
                                             .color(Color32::from_rgb(196, 178, 150)),
                                     );

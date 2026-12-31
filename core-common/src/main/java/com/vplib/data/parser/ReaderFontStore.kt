@@ -110,7 +110,7 @@ class ReaderFontStore(context: Context) {
         val displayName = queryDisplayName(uri) ?: "font_${System.currentTimeMillis()}.ttf"
         val extension = displayName.substringAfterLast('.', "").lowercase()
         if (extension !in SUPPORTED_EXTENSIONS) {
-            throw IllegalArgumentException("不支持的字体格式，请选择 .ttf / .otf / .ttc 文件")
+            throw IllegalArgumentException("不支持的字体格式，请选择 .ttf / .otf / .ttc / .otc 文件")
         }
         val dir = fontDir
         if (!dir.exists() && !dir.mkdirs()) {
@@ -218,7 +218,7 @@ class ReaderFontStore(context: Context) {
             BUNDLED_FONT_P3_ASSET,
         )
         private const val MAX_FONT_BYTES = 32L * 1024L * 1024L
-        private val SUPPORTED_EXTENSIONS = setOf("ttf", "otf", "ttc")
+        private val SUPPORTED_EXTENSIONS = setOf("ttf", "otf", "ttc", "otc")
         private val HASH_SUFFIX_REGEX = Regex("^(.*)_[0-9a-fA-F]{8}$")
         private val INVALID_FILE_CHARS = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]+")
 

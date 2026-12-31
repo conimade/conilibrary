@@ -972,3 +972,6 @@
 - [x] windows/android 书的侧封文字要紧凑一点。现在他们的间隔宽了。
   - **修复**：Windows plib-desktop/src/ui/l2_shelf.rs 竖排书脊标题改用 0.86em 紧凑行高，旋转英文标题增加轻微负字距；Android L2ShelfScreen.kt 收紧竖排标题/进度文字行高并给旋转标题加负 letterSpacing。
   - **验证**：cargo test -p vplib-desktop-lib l2_shelf 8 项通过；./gradlew.bat :core-common:compileDebugKotlin :core-common:testDebugUnitTest --tests "com.vplib.ui.library3d.*" 通过。
+- [x] windows/android 字体支持 TTF、OTF、TTC、OTC
+  - **实现**：Windows 导入字体白名单新增 `otc` 并更新文件对话框过滤器与界面提示；`vplib-reader` 系统字体目录扫描新增 `.otc`；Android `ReaderFontStore` 导入扩展名白名单新增 `otc` 并更新错误提示与阅读页说明文案。`ttcf` 集合魔数校验与系统/导入字体解析复用既有逻辑，兼容 TrueType/OpenType 单字体与 TTC/OTC 集合文件。
+  - **验证**：`cargo test -p vplib-desktop-reader imported_fonts` 5 项通过（含 TTF/OTF/TTC/OTC 四种魔数导入与列表）；`./gradlew.bat :core-common:testDebugUnitTest --tests "com.vplib.data.parser.ReaderFontStoreSettingsTest"` 通过（含 `.otc` 文件列出与显示名测试）。

@@ -15,7 +15,7 @@ use crate::platform::win_fonts::SystemCjkFont;
 /// Prefix identifying an imported font in persisted reader settings / UI ids.
 pub const IMPORT_PREFIX: &str = "file:";
 /// Extensions accepted by the reader font importer.
-pub const SUPPORTED_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc"];
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_STEM_CHARS: usize = 60;
 
@@ -25,7 +25,7 @@ pub enum ImportedFontError {
     Io(#[from] std::io::Error),
     #[error("atomic write failed: {0}")]
     Atomic(#[from] vplib_sync::atomic_fs::AtomicFsError),
-    #[error("不支持的字体格式，请选择 .ttf / .otf / .ttc 文件")]
+    #[error("不支持的字体格式，请选择 .ttf / .otf / .ttc / .otc 文件")]
     UnsupportedExtension,
     #[error("字体文件过大（上限 32MB）")]
     TooLarge,
@@ -300,6 +300,32 @@ mod tests {
         let again = import_font_file_to(&source, &dir).unwrap();
         assert_eq!(again.id, imported.id);
         assert_eq!(list_imported_fonts_in(&dir).len(), 1);
+    }
+
+    #[test]
+    fn import_accepts_ttf_otf_ttc_and_otc_font_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fonts");
+        let cases: [(&str, &[u8; 4]); 4] = [
+            ("sans.ttf", &[0x00, 0x01, 0x00, 0x00]),
+            ("serif.otf", b"OTTO"),
+            ("collection.ttc", b"ttcf"),
+            ("collection.otc", b"ttcf"),
+        ];
+        for (name, magic) in cases {
+            let source = temp.path().join(name);
+            let mut bytes = vec![0u8; 64];
+            bytes[..4].copy_from_slice(magic);
+            fs::write(&source, &bytes).unwrap();
+            let imported = import_font_file_to(&source, &dir)
+                .unwrap_or_else(|error| panic!("{name} should be accepted: {error}"));
+            let extension = source.extension().unwrap().to_str().unwrap();
+            assert!(imported.id.ends_with(&format!(".{extension}")));
+            assert!(imported.path.is_file());
+        }
+        let listed = list_imported_fonts_in(&dir);
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().any(|font| font.id.ends_with(".otc")));
     }
 
     #[test]

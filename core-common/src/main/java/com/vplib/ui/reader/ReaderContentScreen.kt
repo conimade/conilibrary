@@ -1230,7 +1230,7 @@ fun ReaderContentScreen(
                                 Text("选择并导入字体", color = Color(0xFF7A5230), fontSize = 15.sp)
                             }
                             Text(
-                                text = "支持 .ttf / .otf / .ttc",
+                                text = "支持 .ttf / .otf / .ttc / .otc",
                                 color = Color(0xFF9A8468),
                                 fontSize = 11.sp,
                             )
