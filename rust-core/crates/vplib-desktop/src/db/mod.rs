@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(actual, expected, "columns of {table}");
     }
 
-    fn assert_schema_matches_room_v1(conn: &Connection) {
+    fn assert_schema_matches_room_v2(conn: &Connection) {
         assert_eq!(
             table_names(conn),
             vec!["bookmarks", "books", "devices", "notes", "sync_log"]
@@ -360,6 +360,7 @@ mod tests {
                 ("is_deleted", "INTEGER", 1, 0),
                 ("deleted_at", "INTEGER", 0, 0),
                 ("sync_version", "INTEGER", 1, 0),
+                ("shelf_slot", "INTEGER", 0, 0),
             ],
         );
         assert_columns(
@@ -514,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn new_database_enables_wal_and_matches_room_v1_schema() {
+    fn new_database_enables_wal_and_matches_room_v2_schema() {
         let (_dir, path) = temp_db_path();
         let db = Database::open(&path).unwrap();
         assert_eq!(db.path(), path.as_path());
@@ -524,8 +525,8 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap();
         assert_eq!(journal.to_ascii_lowercase(), "wal");
-        assert_eq!(db.schema_version().unwrap(), 1);
-        assert_schema_matches_room_v1(db.connection());
+        assert_eq!(db.schema_version().unwrap(), CURRENT_VERSION);
+        assert_schema_matches_room_v2(db.connection());
         // Fresh creation needs no migration backup.
         assert!(!backup_path_for(&path).exists());
 
@@ -570,7 +571,7 @@ mod tests {
 
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), CURRENT_VERSION);
-        assert_schema_matches_room_v1(db.connection());
+        assert_schema_matches_room_v2(db.connection());
         let journal: String = db
             .connection()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -613,7 +614,7 @@ mod tests {
 
         // Reopening the migrated database is a no-op for backup creation.
         let reopened = Database::open(&path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 1);
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_VERSION);
         assert_eq!(reopened.load_book(7).unwrap().unwrap().title, "旧版本遗留书籍");
         assert_eq!(fs::read(&backup_path).unwrap(), backup_bytes_before_reopen);
     }
@@ -679,11 +680,11 @@ mod tests {
         let (_dir, path) = temp_db_path();
         {
             let db = Database::open(&path).unwrap();
-            assert_eq!(db.schema_version().unwrap(), 1);
+            assert_eq!(db.schema_version().unwrap(), CURRENT_VERSION);
         }
         {
             let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "user_version", 2_i64).unwrap();
+            conn.pragma_update(None, "user_version", 3_i64).unwrap();
         }
         let before = fs::read(&path).unwrap();
         let error = Database::open(&path).unwrap_err();
@@ -691,8 +692,8 @@ mod tests {
             matches!(
                 error,
                 DbError::NewerSchema {
-                    found: 2,
-                    supported: 1
+                    found: 3,
+                    supported: 2
                 }
             ),
             "unexpected error: {error}"

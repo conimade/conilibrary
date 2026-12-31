@@ -249,6 +249,40 @@ pub fn viewport_to_frame(px: f32, py: f32, viewport_width: f32, viewport_height:
     )
 }
 
+/// Maps shelf-bay frame pixels back into logical window coordinates using the
+/// same zoom/pan transform as the painter.
+pub fn frame_to_viewport_with_view(
+    frame_x: f32,
+    frame_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    view: &L2ShelfView,
+) -> (f32, f32) {
+    let viewport = Rect::from_min_size(
+        Pos2::ZERO,
+        egui::vec2(viewport_width.max(1.0), viewport_height.max(1.0)),
+    );
+    let frame = shelf_screen_rect_with_view(viewport, view);
+    let px = frame.left()
+        + frame_x / vplib_scene::L2_SHELF_WIDTH_MM.max(1.0) * frame.width().max(1.0);
+    let py = frame.top()
+        + frame_y / vplib_scene::L2_SHELF_HEIGHT_MM.max(1.0) * frame.height().max(1.0);
+    (px, py)
+}
+
+/// Active L2 spine drag: the dragged book follows the cursor and the bay cell
+/// under the pointer is highlighted as the drop target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct L2SpineDrag {
+    pub book_id: u64,
+    /// Logical window-space cursor position (egui points).
+    pub cursor: [f32; 2],
+    /// Cursor offset from the spine centre at press time, in logical points.
+    pub grab_offset: [f32; 2],
+    /// Tier-major bay slot currently under the cursor (None outside the shelf).
+    pub target_slot: Option<usize>,
+}
+
 /// Maps a logical window pointer position into shelf-bay frame pixels using
 /// the same zoom/pan transform as the painter.
 pub fn viewport_to_frame_with_view(
@@ -637,7 +671,7 @@ fn draw_with_budget(
     painter.text(
         Pos2::new(bar_rect.right() - 14.0, bar_rect.center().y),
         Align2::RIGHT_CENTER,
-        "Esc 返回 L1 · A/D 或 ←/→ 切换书架 · 点击书脊抽书 · 滚轮缩放 · 拖动木框或空白移动书架",
+        "Esc 返回 L1 · A/D 或 ←/→ 切换书架 · 点击书脊抽书 · 拖动书脊换位 · 滚轮缩放 · 拖动木框或空白移动书架",
         FontId::proportional(12.0),
         Color32::from_rgb(232, 201, 166),
     );
@@ -688,9 +722,24 @@ fn draw_with_budget(
     };
 
     let highlighted = controller.highlighted_book_id.and_then(|id| u64::try_from(id).ok());
+    let spine_drag = controller.l2_book_drag;
+    let mut drag_ghost: Option<(Rect, [u8; 3], u64, &str)> = None;
     let mut spine_draws: Vec<SpineDraw<'_>> = Vec::new();
     for slot in &layout.slots {
         let cell = map_rect(slot.origin_x_px, slot.origin_y_px, slot.width_px, slot.height_px);
+        if spine_drag.and_then(|drag| drag.target_slot) == Some(slot.slot_index) {
+            painter.rect_filled(
+                cell,
+                2.0,
+                Color32::from_rgba_unmultiplied(246, 196, 69, 42),
+            );
+            painter.rect_stroke(
+                cell.shrink(1.5),
+                2.0,
+                Stroke::new(3.0, SHELF_GOLD),
+                StrokeKind::Inside,
+            );
+        }
         // Recessed dark interior with a lighter bottom lip.
         painter.rect_filled(cell, 1.5, SHELF_INTERIOR_TOP);
         let lower = Rect::from_min_max(
@@ -726,6 +775,20 @@ fn draw_with_budget(
             let color = book
                 .and_then(|book| parse_srgb_hex(&book.color_hex))
                 .unwrap_or(base_color);
+            if spine_drag.is_some_and(|drag| drag.book_id == span.book_id) {
+                if let Some(book) = book {
+                    let ghost_center = Pos2::new(
+                        spine_drag.unwrap().cursor[0] - spine_drag.unwrap().grab_offset[0],
+                        spine_drag.unwrap().cursor[1] - spine_drag.unwrap().grab_offset[1],
+                    );
+                    let ghost = Rect::from_center_size(
+                        ghost_center,
+                        spine.size() * 1.04,
+                    );
+                    drag_ghost = Some((ghost, color, span.book_id, &book.title));
+                }
+                continue;
+            }
             painter.rect_filled(spine, 1.0, book_spine_color(color, span.book_id));
             // Edge light/shadow for a subtle 3D spine bevel.
             painter.rect_stroke(
@@ -752,6 +815,26 @@ fn draw_with_budget(
                 });
             }
         }
+    }
+
+    if let Some((ghost, color, book_id, title)) = drag_ghost {
+        painter.rect_filled(
+            ghost.translate(egui::vec2(4.0, 5.0)),
+            2.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+        );
+        painter.rect_filled(ghost, 1.5, book_spine_color(color, book_id));
+        painter.rect_stroke(
+            ghost.expand(1.5),
+            2.0,
+            Stroke::new(2.5, SHELF_GOLD),
+            StrokeKind::Outside,
+        );
+        spine_draws.push(SpineDraw {
+            rect: ghost,
+            book_id,
+            title,
+        });
     }
 
     draw_spine_titles(

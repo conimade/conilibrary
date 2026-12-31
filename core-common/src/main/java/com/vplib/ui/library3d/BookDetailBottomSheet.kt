@@ -151,6 +151,49 @@ data class LibraryShelfLayout(
         return copy(shelves = updatedShelves)
     }
 
+    /**
+     * Moves [book] to an explicit tier-major bay slot [targetSlotIndex]
+     * (0..slotCapacity-1), preserving its category. If another book occupies
+     * the target slot it is swapped back into the dragged book's old slot (or
+     * the first free slot when the dragged book had none). Invalid indices or
+     * unknown books are no-ops.
+     */
+    fun moveBookToSlot(book: LibraryBook, targetSlotIndex: Int): LibraryShelfLayout {
+        if (targetSlotIndex !in 0 until slotCapacity) return this
+        val current = placementOf(book.id) ?: return this
+        val shelf = shelves[current.categoryId] ?: return this
+        if (current.slotIndex == targetSlotIndex) return this
+
+        val updatedSlots = shelf.slots.toMutableMap()
+        val occupant = updatedSlots[targetSlotIndex]
+        updatedSlots.remove(current.slotIndex)
+        updatedSlots[targetSlotIndex] = ShelfBookSlot(
+            slotIndex = targetSlotIndex,
+            book = book.copy(shelfSlot = targetSlotIndex),
+            categoryId = shelf.category.id,
+            zone = shelf.category.zone,
+            colorHex = shelf.category.colorHex,
+        )
+        if (occupant != null && occupant.book.id != book.id) {
+            val fallback = if (!updatedSlots.containsKey(current.slotIndex)) {
+                current.slotIndex
+            } else {
+                (0 until slotCapacity).firstOrNull { !updatedSlots.containsKey(it) }
+            }
+            if (fallback != null) {
+                updatedSlots[fallback] = occupant.copy(
+                    slotIndex = fallback,
+                    book = occupant.book.copy(shelfSlot = fallback),
+                )
+            }
+        }
+        return copy(
+            shelves = shelves + (
+                current.categoryId to shelf.copy(slots = updatedSlots.toMap())
+                ),
+        )
+    }
+
     companion object {
         const val SHELF_SLOT_CAPACITY = 30
 
@@ -169,10 +212,13 @@ data class LibraryShelfLayout(
                 val rule = rulesById[book.categoryId] ?: continue
                 val slots = slotsByCategory.getValue(rule.id)
                 if (slots.values.any { it.book.id == book.id }) continue
-                val freeSlot = (0 until slotCapacity).firstOrNull { !slots.containsKey(it) }
+                val preferred = book.shelfSlot
+                    ?.takeIf { it in 0 until slotCapacity && !slots.containsKey(it) }
+                val targetSlot = preferred
+                    ?: (0 until slotCapacity).firstOrNull { !slots.containsKey(it) }
                     ?: continue
-                slots[freeSlot] = ShelfBookSlot(
-                    slotIndex = freeSlot,
+                slots[targetSlot] = ShelfBookSlot(
+                    slotIndex = targetSlot,
                     book = book,
                     categoryId = rule.id,
                     zone = rule.zone,

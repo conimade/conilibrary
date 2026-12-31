@@ -518,6 +518,94 @@ class LibraryViewModelTest {
         assertEquals(0, findReadableReaderPageIndex(pages, 1))
     }
 
+    @Test
+    fun updateBookShelfSlotSwapsOccupantPersistsAndWritesSyncLog() = runBlocking {
+        val books = db.bookDao()
+        val logs = db.syncLogDao()
+        fun entity(id: Long, title: String, slot: Int) = BookEntity(
+            bookId = id,
+            title = title,
+            author = "测试作者",
+            categoryId = 1,
+            zone = "A",
+            categoryColorHex = "#D97706",
+            progress = 42.0,
+            chapterIndex = 3,
+            charOffset = 1024,
+            status = ReaderBookStatus.READING,
+            shelfSlot = slot,
+            importedAt = 100L,
+            updatedAt = 100L,
+        )
+        assertTrue(books.insert(entity(201L, "拖拽书一", 2), localDevice, 100L))
+        assertTrue(books.insert(entity(202L, "拖拽书二", 7), localDevice, 100L))
+        assertEquals(2, logs.count())
+
+        val runtime = FakeRuntime()
+        val bus = LibraryEventBus()
+        val viewModel = LibraryViewModel(
+            database = db,
+            runtime = runtime,
+            eventBus = bus,
+            deviceId = localDevice,
+            clock = { 9_000L },
+            ioDispatcher = Dispatchers.IO,
+        )
+        viewModel.refreshNow()
+        assertEquals(2, viewModel.state.value.books.first { it.id == 201uL }.shelfSlot)
+
+        assertTrue(viewModel.updateBookShelfSlot(201uL, 7))
+
+        // Persistence runs on the IO dispatcher; wait for the swap to land.
+        var moved = books.getById(201L)!!
+        var displaced = books.getById(202L)!!
+        repeat(100) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            moved = books.getById(201L)!!
+            displaced = books.getById(202L)!!
+            if (moved.shelfSlot == 7 && displaced.shelfSlot == 2) return@repeat
+            Thread.sleep(20)
+        }
+        assertEquals(7, moved.shelfSlot)
+        assertEquals(2, displaced.shelfSlot)
+        // Non-slot user data is preserved by the swap.
+        assertEquals(42.0, moved.progress, 0.0)
+        assertEquals(3, moved.chapterIndex)
+        assertEquals(1024, moved.charOffset)
+        assertEquals("拖拽书二", displaced.title)
+        assertTrue(moved.syncVersion > 1L)
+        assertTrue(displaced.syncVersion > 1L)
+
+        // Both swapped rows appended MessagePack UPSERT rows with shelf_slot.
+        val moveRecord = decodeMap(logs.getForEntity("book", "201").last().payloadMsgpack).record()
+        assertEquals(7L, moveRecord["shelf_slot"])
+        val displacedRecord = decodeMap(logs.getForEntity("book", "202").last().payloadMsgpack).record()
+        assertEquals(2L, displacedRecord["shelf_slot"])
+
+        // In-memory state exposes the new slot for both rows.
+        repeat(100) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            val state = viewModel.state.value.books
+            if (state.first { it.id == 201uL }.shelfSlot == 7 &&
+                state.first { it.id == 202uL }.shelfSlot == 2
+            ) return@repeat
+            Thread.sleep(20)
+        }
+        val state = viewModel.state.value.books
+        assertEquals(7, state.first { it.id == 201uL }.shelfSlot)
+        assertEquals(2, state.first { it.id == 202uL }.shelfSlot)
+        assertEquals(setOf(201uL, 202uL), runtime.incrementalCalls.last().toSet())
+
+        // Out-of-range slot is normalized to automatic placement (null).
+        assertTrue(viewModel.updateBookShelfSlot(201uL, 999))
+        repeat(100) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            if (books.getById(201L)!!.shelfSlot == null) return@repeat
+            Thread.sleep(20)
+        }
+        assertEquals(null, books.getById(201L)!!.shelfSlot)
+    }
+
     private fun blankPage(chapterIndex: Int) = ReaderPage(
         chapterIndex = chapterIndex,
         startCharOffset = 0,

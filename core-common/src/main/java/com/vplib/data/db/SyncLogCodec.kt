@@ -36,7 +36,7 @@ object SyncPayloadCodec {
         loggedAt = loggedAt,
         isDeleted = book.isDeleted,
         recordWriter = { packer ->
-            packer.packMapHeader(21)
+            packer.packMapHeader(22)
             packer.packString("book_id")
             packer.packLong(book.bookId)
             packer.packString("title")
@@ -79,6 +79,8 @@ object SyncPayloadCodec {
             packer.packNullableLong(book.deletedAt)
             packer.packString("sync_version")
             packer.packLong(book.syncVersion)
+            packer.packString("shelf_slot")
+            packer.packNullableInt(book.shelfSlot)
         },
     )
 
@@ -240,5 +242,9 @@ object SyncPayloadCodec {
 
     private fun MessagePacker.packNullableLong(value: Long?) {
         if (value == null) packNil() else packLong(value)
+    }
+
+    private fun MessagePacker.packNullableInt(value: Int?) {
+        if (value == null) packNil() else packInt(value)
     }
 }

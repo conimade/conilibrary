@@ -63,6 +63,8 @@ data class LibraryBook(
     val charOffset: Int = 0,
     val contentHash: String = "",
     val updatedAt: Long = 0L,
+    /** Persisted manual shelf bay slot (tier-major 0..29); null = automatic. */
+    val shelfSlot: Int? = null,
 ) {
     val hasSpineRibbon: Boolean
         get() = ribbonFlags() != 0
@@ -188,6 +190,7 @@ suspend fun loadLibraryScreenData(
             chapterIndex = entity.chapterIndex,
             charOffset = entity.charOffset,
             contentHash = entity.contentHash,
+            shelfSlot = entity.shelfSlot,
         )
     }
     val notes = database.noteDao().getAllIncludingDeleted()
@@ -244,6 +247,7 @@ fun LibraryScreen(
     onBookSelectedFromScene: ((ULong) -> Unit)? = null,
     onBookPinnedChanged: ((LibraryBook, Boolean) -> Unit)? = null,
     onBookCategoryChanged: ((LibraryBook, Int) -> Unit)? = null,
+    onBookShelfSlotChanged: ((LibraryBook, Int) -> Unit)? = null,
     onShelfLayoutChanged: ((LibraryShelfLayout) -> Unit)? = null,
     onOpenSyncPanel: (() -> Unit)? = null,
     onSyncStateChanged: ((String, Double) -> Unit)? = null,
@@ -283,18 +287,27 @@ fun LibraryScreen(
     }
     var categoryOverrides by remember { mutableStateOf<Map<ULong, Int>>(emptyMap()) }
     var pinnedOverrides by remember { mutableStateOf<Map<ULong, Boolean>>(emptyMap()) }
+    var slotOverrides by remember { mutableStateOf<Map<ULong, Int>>(emptyMap()) }
     var shelfLayout by remember {
         mutableStateOf(LibraryShelfLayout.build(books, resolvedCategories))
     }
 
-    val effectiveBooks = remember(books, pinnedBookIds, categoryOverrides, pinnedOverrides) {
+    val effectiveBooks = remember(
+        books,
+        pinnedBookIds,
+        categoryOverrides,
+        pinnedOverrides,
+        slotOverrides,
+    ) {
         books.map { book ->
             val categoryId = categoryOverrides[book.id] ?: book.categoryId
             val isPinned = pinnedOverrides[book.id] ?: (book.isPinned || book.id in pinnedBookIds)
+            val shelfSlot = slotOverrides[book.id] ?: book.shelfSlot
             book.copy(
                 categoryId = categoryId,
                 shelfId = categoryId.toULong(),
                 isPinned = isPinned,
+                shelfSlot = shelfSlot,
             )
         }
     }
@@ -312,6 +325,27 @@ fun LibraryScreen(
     }
     val selectedBook = remember(selectedBookId, effectiveBooks) {
         selectedBookId?.let { id -> effectiveBooks.firstOrNull { it.id == id } }
+    }
+
+    fun applyShelfSlot(book: LibraryBook, slotIndex: Int) {
+        val clamped = slotIndex.coerceIn(0, LibraryShelfLayout.SHELF_SLOT_CAPACITY - 1)
+        val updated = book.copy(shelfSlot = clamped)
+        val nextLayout = shelfLayout.moveBookToSlot(updated, clamped)
+        val nextOverrides = slotOverrides.toMutableMap()
+        nextOverrides[book.id] = clamped
+        // Keep a swapped occupant's local override in sync with the layout so
+        // the L2 spine grid places it in its new bay immediately.
+        nextLayout.shelf(updated.categoryId)?.slots?.values?.forEach { slot ->
+            if (slot.book.id == book.id) return@forEach
+            val persisted = books.firstOrNull { it.id == slot.book.id }?.shelfSlot
+            val previous = slotOverrides[slot.book.id] ?: persisted
+            if (previous != slot.slotIndex) {
+                nextOverrides[slot.book.id] = slot.slotIndex
+            }
+        }
+        slotOverrides = nextOverrides
+        shelfLayout = nextLayout
+        onBookShelfSlotChanged?.invoke(updated, clamped)
     }
 
     /** Looks up the category of a shelf selected from the L1 scene. */
@@ -590,6 +624,7 @@ fun LibraryScreen(
                     importStatus = importStatus,
                     isImporting = isImporting,
                     highlightedBookId = highlightedBookId,
+                    onBookSlotChanged = { book, slot -> applyShelfSlot(book, slot) },
                     modifier = Modifier.fillMaxSize(),
                 )
                 CategoryIndexEntryCard(

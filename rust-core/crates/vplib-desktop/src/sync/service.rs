@@ -1588,6 +1588,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             sync_version: 1,
+            shelf_slot: None,
         }
     }
 

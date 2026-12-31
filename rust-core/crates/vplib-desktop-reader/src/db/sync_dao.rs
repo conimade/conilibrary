@@ -28,7 +28,7 @@ pub const ENTITY_DEVICE: &str = "device";
 pub const OPERATION_UPSERT: &str = "UPSERT";
 pub const OPERATION_TOMBSTONE: &str = "TOMBSTONE";
 
-const UPSERT_BOOK_SQL: &str = "INSERT INTO books (book_id, title, author, category_id, zone, category_color_hex, spine_width_mm, spine_height_mm, progress, chapter_index, char_offset, status, is_pinned, content_hash, source_device, cover_path, imported_at, updated_at, is_deleted, deleted_at, sync_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) ON CONFLICT(book_id) DO UPDATE SET title = excluded.title, author = excluded.author, category_id = excluded.category_id, zone = excluded.zone, category_color_hex = excluded.category_color_hex, spine_width_mm = excluded.spine_width_mm, spine_height_mm = excluded.spine_height_mm, progress = excluded.progress, chapter_index = excluded.chapter_index, char_offset = excluded.char_offset, status = excluded.status, is_pinned = excluded.is_pinned, content_hash = excluded.content_hash, source_device = excluded.source_device, cover_path = excluded.cover_path, imported_at = excluded.imported_at, updated_at = excluded.updated_at, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, sync_version = excluded.sync_version";
+const UPSERT_BOOK_SQL: &str = "INSERT INTO books (book_id, title, author, category_id, zone, category_color_hex, spine_width_mm, spine_height_mm, progress, chapter_index, char_offset, status, is_pinned, content_hash, source_device, cover_path, imported_at, updated_at, is_deleted, deleted_at, sync_version, shelf_slot) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22) ON CONFLICT(book_id) DO UPDATE SET title = excluded.title, author = excluded.author, category_id = excluded.category_id, zone = excluded.zone, category_color_hex = excluded.category_color_hex, spine_width_mm = excluded.spine_width_mm, spine_height_mm = excluded.spine_height_mm, progress = excluded.progress, chapter_index = excluded.chapter_index, char_offset = excluded.char_offset, status = excluded.status, is_pinned = excluded.is_pinned, content_hash = excluded.content_hash, source_device = excluded.source_device, cover_path = excluded.cover_path, imported_at = excluded.imported_at, updated_at = excluded.updated_at, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, sync_version = excluded.sync_version, shelf_slot = excluded.shelf_slot";
 
 const UPSERT_BOOKMARK_SQL: &str = "INSERT INTO bookmarks (bookmark_id, book_id, chapter_index, char_offset, excerpt, created_at, updated_at, is_deleted, deleted_at, sync_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(bookmark_id) DO UPDATE SET book_id = excluded.book_id, chapter_index = excluded.chapter_index, char_offset = excluded.char_offset, excerpt = excluded.excerpt, created_at = excluded.created_at, updated_at = excluded.updated_at, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, sync_version = excluded.sync_version";
 
@@ -309,6 +309,10 @@ pub fn book_to_sync_record(book: &BookEntity) -> Result<BookRecord, DbError> {
             .map(|value| to_u64(value, "deleted_at"))
             .transpose()?,
         sync_version: to_u64(book.sync_version, "sync_version")?,
+        shelf_slot: book
+            .shelf_slot
+            .map(|value| to_u32(value, "shelf_slot"))
+            .transpose()?,
     })
 }
 
@@ -416,7 +420,8 @@ impl Database {
                 book.updated_at,
                 book.is_deleted,
                 book.deleted_at,
-                book.sync_version
+                book.sync_version,
+                book.shelf_slot
             ],
         )?;
         append_log(
@@ -632,7 +637,8 @@ impl Database {
                 book.updated_at,
                 book.is_deleted,
                 book.deleted_at,
-                book.sync_version
+                book.sync_version,
+                book.shelf_slot
             ],
         )?;
         append_log(
@@ -1017,6 +1023,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             sync_version: 3,
+            shelf_slot: Some(7),
         }
     }
 
@@ -1106,19 +1113,22 @@ mod tests {
         assert_eq!(object["operation"], "UPSERT");
         assert_eq!(object["device_id"], "desktop-coni");
         let record = object["record"].as_object().unwrap();
-        assert_eq!(record.len(), 21);
+        assert_eq!(record.len(), 22);
         assert_eq!(record["book_id"], 9001);
         assert_eq!(record["title"], "Rust 程序设计语言");
         assert_eq!(record["category_id"], 13);
         assert_eq!(record["progress"], 37.5);
         assert_eq!(record["cover_path"], "covers/9001.webp");
+        assert_eq!(record["shelf_slot"], 7);
 
         let mut no_cover = sample_book(9002);
         no_cover.cover_path = None;
+        no_cover.shelf_slot = None;
         let bytes = encode_book_envelope(SyncOperation::Upsert, &no_cover, "desktop-coni", 7).unwrap();
         let value: serde_json::Value = rmp_serde::from_slice(&bytes).unwrap();
         assert!(value["record"]["cover_path"].is_null());
         assert!(value["record"]["deleted_at"].is_null());
+        assert!(value["record"]["shelf_slot"].is_null());
 
         // Encoding is deterministic for identical input.
         let again = encode_book_envelope(SyncOperation::Upsert, &no_cover, "desktop-coni", 7).unwrap();

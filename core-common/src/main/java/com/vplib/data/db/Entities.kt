@@ -45,6 +45,8 @@ data class BookEntity(
     @ColumnInfo(name = "is_deleted") val isDeleted: Boolean = false,
     @ColumnInfo(name = "deleted_at") val deletedAt: Long? = null,
     @ColumnInfo(name = "sync_version") val syncVersion: Long = 1L,
+    /** Persisted manual shelf bay slot (tier-major 0..29); null = automatic layout. */
+    @ColumnInfo(name = "shelf_slot") val shelfSlot: Int? = null,
 )
 
 /** One reading bookmark in a book. Deletion is logical only. */

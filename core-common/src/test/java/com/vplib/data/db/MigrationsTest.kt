@@ -1,5 +1,9 @@
 package com.vplib.data.db
 
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -90,10 +94,79 @@ class MigrationsTest {
             error("missing entity $table")
         }
         val books = columnsOf("books")
-        assertTrue(books.keys.containsAll(setOf("book_id", "progress", "chapter_index", "char_offset", "content_hash", "updated_at", "is_deleted", "deleted_at", "sync_version")))
+        assertTrue(books.keys.containsAll(setOf("book_id", "progress", "chapter_index", "char_offset", "content_hash", "updated_at", "is_deleted", "deleted_at", "sync_version", "shelf_slot")))
+        assertEquals("INTEGER", books["shelf_slot"])
         val notes = columnsOf("notes")
         assertTrue(notes.keys.containsAll(setOf("note_id", "book_id", "chapter_index", "start_char_offset", "end_char_offset", "updated_at", "is_deleted", "deleted_at", "sync_version")))
         val bookmarks = columnsOf("bookmarks")
         assertTrue(bookmarks.keys.containsAll(setOf("bookmark_id", "book_id", "chapter_index", "char_offset", "updated_at", "is_deleted", "deleted_at", "sync_version")))
+    }
+
+    /**
+     * T34: opening a real v1 database file through Room with MIGRATION_1_2
+     * must keep existing books intact and expose a nullable shelf_slot column.
+     */
+    @Test
+    fun v1ToV2MigrationPreservesBooksAndAddsNullableShelfSlot() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "migration-v1-to-v2-test.db"
+        context.deleteDatabase(name)
+        val dbFile = context.getDatabasePath(name)
+        dbFile.parentFile?.mkdirs()
+
+        val v1Relative = "schemas/com.vplib.data.db.AppDatabase/1.json"
+        val v1SchemaFile = listOf(File(v1Relative), File("app/$v1Relative")).firstOrNull { it.isFile }
+        assertNotNull("Missing exported Room schema for v1", v1SchemaFile)
+        val v1Entities = JSONObject(v1SchemaFile!!.readText())
+            .getJSONObject("database")
+            .getJSONArray("entities")
+
+        val raw = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            for (i in 0 until v1Entities.length()) {
+                val entity = v1Entities.getJSONObject(i)
+                val tableName = entity.getString("tableName")
+                raw.execSQL(entity.getString("createSql").replace("\${TABLE_NAME}", tableName))
+            }
+            raw.execSQL(
+                """
+                INSERT INTO books (
+                    book_id, title, author, category_id, zone, category_color_hex,
+                    spine_width_mm, spine_height_mm, progress, chapter_index, char_offset,
+                    status, is_pinned, cover_path, content_hash, source_device,
+                    imported_at, updated_at, is_deleted, deleted_at, sync_version
+                ) VALUES (
+                    7, '旧书', '作者', 1, 'A', '#D97706',
+                    28, 210, 42.0, 3, 1024,
+                    'READING', 1, NULL, 'hash-7', 'old-device',
+                    100, 100, 0, NULL, 1
+                )
+                """.trimIndent(),
+            )
+            raw.version = 1
+        } finally {
+            raw.close()
+        }
+
+        val db = Room.databaseBuilder(context, AppDatabase::class.java, name)
+            .addMigrations(*Migrations.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val migrated = db.bookDao().getById(7L)
+            assertNotNull(migrated)
+            assertEquals("旧书", migrated!!.title)
+            assertEquals(1024, migrated.charOffset)
+            assertEquals(1L, migrated.syncVersion)
+            assertEquals(null, migrated.shelfSlot)
+            assertEquals(2, db.openHelper.readableDatabase.version)
+
+            // The migrated database can immediately persist a new slot.
+            db.bookDao().update(migrated.copy(shelfSlot = 5), "test-device", 2_000L)
+            assertEquals(5, db.bookDao().getById(7L)!!.shelfSlot)
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
     }
 }

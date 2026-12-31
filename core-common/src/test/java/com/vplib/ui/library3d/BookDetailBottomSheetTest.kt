@@ -257,6 +257,39 @@ class BookDetailBottomSheetTest {
         assertEquals(13, fullTarget.placementOf(101uL)!!.categoryId)
     }
 
+    @Test
+    fun shelfLayoutHonorsExplicitShelfSlotAndSwapMovesOccupantToOldSlot() {
+        val allCategories = categories()
+        val positioned = listOf(
+            sampleBooks[0].copy(shelfSlot = 17),
+            sampleBooks[1].copy(shelfSlot = 7),
+        )
+        val layout = LibraryShelfLayout.build(positioned, allCategories)
+        assertEquals(17, layout.placementOf(101uL)!!.slotIndex)
+        assertEquals(7, layout.placementOf(102uL)!!.slotIndex)
+
+        val dragged = positioned[0]
+        val swapped = layout.moveBookToSlot(dragged, 7)
+        val moved = swapped.placementOf(101uL)!!
+        assertEquals(7, moved.slotIndex)
+        assertEquals(7, moved.book.shelfSlot)
+        val occupant = swapped.placementOf(102uL)!!
+        assertEquals(17, occupant.slotIndex)
+        assertEquals(17, occupant.book.shelfSlot)
+
+        // Out-of-range or unknown moves are no-ops.
+        assertEquals(swapped, swapped.moveBookToSlot(dragged, 30))
+        assertEquals(swapped, swapped.moveBookToSlot(dragged, -1))
+        assertEquals(swapped, swapped.moveBookToSlot(dragged.copy(id = 999uL), 7))
+
+        // An out-of-range stored slot falls back to automatic placement.
+        val fallback = LibraryShelfLayout.build(
+            listOf(sampleBooks[0].copy(shelfSlot = 99)),
+            allCategories,
+        )
+        assertEquals(0, fallback.placementOf(101uL)!!.slotIndex)
+    }
+
     companion object {
         private const val A_COLOR = "#D97706"
     }

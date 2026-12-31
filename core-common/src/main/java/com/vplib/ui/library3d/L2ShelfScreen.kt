@@ -2,6 +2,7 @@ package com.vplib.ui.library3d
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -9,6 +10,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,8 +31,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +43,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -52,6 +57,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -60,6 +68,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.vplib.data.parser.CategoryRule
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -99,7 +108,10 @@ private data class SpinePlacement(
     val tier: Int,
     val widthDp: Float,
     val heightFraction: Float,
-)
+) {
+    /** Tier-major persisted shelf bay slot shared with Windows (0..29). */
+    val slotIndex: Int get() = tier * SHELF_UNITS + unit
+}
 
 /** Deterministic 32-bit hash so spine geometry stays stable across recompositions. */
 private fun stableHash(text: String, salt: Int = 0): Int {
@@ -112,30 +124,61 @@ private fun stableHash(text: String, salt: Int = 0): Int {
 }
 
 private fun layoutSpines(books: List<LibraryBook>): List<List<SpinePlacement>> {
+    // Stored column-major as [unit * SHELF_TIERS + tier] to preserve the 5x6
+    // Compose grid order, while persisted `shelfSlot` is tier-major (slot =
+    // tier * SHELF_UNITS + unit), matching the Windows client.
     val tiers = MutableList(SHELF_UNITS * SHELF_TIERS) { mutableListOf<SpinePlacement>() }
+    val cellWidths = FloatArray(SHELF_UNITS * SHELF_TIERS)
+    fun makePlacement(book: LibraryBook, unit: Int, tier: Int): SpinePlacement {
+        val seed = stableHash(book.title + book.id, book.id.toInt())
+        val widthDp = 15f + (abs(seed) % 7).toFloat()
+        val heightFraction = 0.82f + ((abs(seed / 7) % 17).toFloat() / 100f)
+        return SpinePlacement(book, unit, tier, widthDp, heightFraction)
+    }
+    val autoBooks = ArrayList<LibraryBook>(books.size)
+    for (book in books) {
+        val slot = book.shelfSlot
+        if (slot != null && slot in 0 until SHELF_UNITS * SHELF_TIERS) {
+            val unit = slot % SHELF_UNITS
+            val tier = slot / SHELF_UNITS
+            val cellIndex = unit * SHELF_TIERS + tier
+            val placement = makePlacement(book, unit, tier)
+            tiers[cellIndex].add(placement)
+            cellWidths[cellIndex] += placement.widthDp
+        } else {
+            autoBooks.add(book)
+        }
+    }
     var unit = 0
     var tier = 0
-    var usedWidth = 0f
+    var cursor = 0
+    var usedWidth = cellWidths[0]
     fun advance() {
         tier += 1
         if (tier >= SHELF_TIERS) {
             tier = 0
             unit += 1
         }
-        usedWidth = 0f
+        cursor = unit * SHELF_TIERS + tier
+        usedWidth = if (cursor in cellWidths.indices) cellWidths[cursor] else 0f
     }
-    for (book in books) {
+    for (book in autoBooks) {
         if (unit >= SHELF_UNITS) break
         val seed = stableHash(book.title + book.id, book.id.toInt())
         val widthDp = 15f + (abs(seed) % 7).toFloat()
-        if (usedWidth > 0f && usedWidth + widthDp > TIER_WIDTH_BUDGET_DP) {
+        while (unit < SHELF_UNITS &&
+            usedWidth > 0f &&
+            usedWidth + widthDp > TIER_WIDTH_BUDGET_DP
+        ) {
             advance()
         }
         if (unit >= SHELF_UNITS) break
         val heightFraction = 0.82f + ((abs(seed / 7) % 17).toFloat() / 100f)
         val placement = SpinePlacement(book, unit, tier, widthDp, heightFraction)
-        tiers[unit * SHELF_TIERS + tier].add(placement)
-        usedWidth += widthDp
+        val cellIndex = unit * SHELF_TIERS + tier
+        tiers[cellIndex].add(placement)
+        cellWidths[cellIndex] += widthDp
+        usedWidth = cellWidths[cellIndex]
     }
     return tiers
 }
@@ -406,6 +449,8 @@ fun L2ShelfScreen(
     importStatus: String? = null,
     isImporting: Boolean = false,
     highlightedBookId: ULong? = null,
+    /** Called after a long-press drag drops a book into a tier-major bay slot 0..29. */
+    onBookSlotChanged: ((LibraryBook, Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val sortedCategories = remember(categories) { categories.sortedBy { it.id } }
@@ -426,6 +471,29 @@ fun L2ShelfScreen(
     var zoom by remember(categoryId) { mutableStateOf(1f) }
     var pan by remember(categoryId) { mutableStateOf(Offset.Zero) }
     var gestureLogState by remember(categoryId) { mutableStateOf(0) }
+    var draggingBookId by remember(categoryId) { mutableStateOf<ULong?>(null) }
+    var dragTargetSlot by remember(categoryId) { mutableStateOf<Int?>(null) }
+    val cellBounds = remember(categoryId) { mutableStateMapOf<Int, Rect>() }
+    val currentOnBookSlotChanged by rememberUpdatedState(onBookSlotChanged)
+
+    fun updateDragTarget(rootPosition: Offset) {
+        dragTargetSlot = cellBounds.entries
+            .firstOrNull { (_, bounds) -> bounds.contains(rootPosition) }
+            ?.key
+    }
+
+    fun finishSpineDrag(commit: Boolean, book: LibraryBook) {
+        val target = dragTargetSlot
+        draggingBookId = null
+        dragTargetSlot = null
+        if (commit && target != null && target in 0 until SHELF_UNITS * SHELF_TIERS) {
+            android.util.Log.i(
+                "VplibL2",
+                "spine drop book=${book.id} category=$categoryId slot=$target",
+            )
+            currentOnBookSlotChanged?.invoke(book, target)
+        }
+    }
 
     fun resetZoom() {
         zoom = 1f
@@ -667,7 +735,7 @@ fun L2ShelfScreen(
                                 } else if (pressed.size == 1) {
                                     val change = pressed[0]
                                     if (mode == 0) mode = 1
-                                    if (mode == 1) {
+                                    if (mode == 1 && draggingBookId == null && !change.isConsumed) {
                                         val dx = change.position.x - change.previousPosition.x
                                         val dy = change.position.y - change.previousPosition.y
                                         if (zoom > 1.02f) {
@@ -767,6 +835,7 @@ fun L2ShelfScreen(
                                 ) {
                                     for (tier in 0 until SHELF_TIERS) {
                                         val tierIndex = unit * SHELF_TIERS + tier
+                                        val baySlot = tier * SHELF_UNITS + unit
                                         val spines = tiers[tierIndex]
                                         val fillers = remember(categoryId, unit, tier, color) {
                                             generateFillerSpines(categoryId, unit, tier, color)
@@ -780,6 +849,20 @@ fun L2ShelfScreen(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .weight(1f)
+                                                    .onGloballyPositioned { coords ->
+                                                        cellBounds[baySlot] = coords.boundsInRoot()
+                                                    }
+                                                    .then(
+                                                        if (draggingBookId != null && dragTargetSlot == baySlot) {
+                                                            Modifier.border(
+                                                                width = 2.dp,
+                                                                color = Color(0xFFF6C445),
+                                                                shape = RoundedCornerShape(2.dp),
+                                                            )
+                                                        } else {
+                                                            Modifier
+                                                        },
+                                                    )
                                                     .background(
                                                         Brush.verticalGradient(
                                                             listOf(
@@ -819,12 +902,23 @@ fun L2ShelfScreen(
                                                             categoryColor = color,
                                                             unitYaw = unitYaw * 0.45f,
                                                             highlighted = placement.book.id == highlightedBookId,
+                                                            dragging = draggingBookId == placement.book.id,
                                                             onClick = {
                                                                 android.util.Log.i(
                                                                     "VplibL2",
                                                                     "spine selected book=${placement.book.id} category=$categoryId",
                                                                 )
                                                                 onBookClick(placement.book)
+                                                            },
+                                                            onDragStart = {
+                                                                draggingBookId = placement.book.id
+                                                                dragTargetSlot = placement.slotIndex
+                                                            },
+                                                            onDragMove = { rootPosition ->
+                                                                updateDragTarget(rootPosition)
+                                                            },
+                                                            onDragEnd = { commit ->
+                                                                finishSpineDrag(commit, placement.book)
                                                             },
                                                         )
                                                     }
@@ -897,7 +991,11 @@ private fun ShelfSpine(
     categoryColor: Color,
     unitYaw: Float,
     highlighted: Boolean,
+    dragging: Boolean,
     onClick: () -> Unit,
+    onDragStart: () -> Unit,
+    onDragMove: (Offset) -> Unit,
+    onDragEnd: (Boolean) -> Unit,
 ) {
     val book = placement.book
     val seed = stableHash(book.title + book.id, book.id.toInt())
@@ -915,16 +1013,49 @@ private fun ShelfSpine(
     val rotatedTitleText = book.title.trim().take(24)
     val progressChars = "$progressPct%"
     val density = LocalDensity.current
+    var dragOffset by remember(book.id) { mutableStateOf(Offset.Zero) }
+    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragMove by rememberUpdatedState(onDragMove)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
 
     Box(
         modifier = Modifier
             .width(placement.widthDp.dp)
             .fillMaxHeight(placement.heightFraction)
+            .zIndex(if (dragging) 10f else 0f)
+            .onGloballyPositioned { coordinates = it }
             .graphicsLayer {
                 rotationY = unitYaw
                 cameraDistance = 12f * density.density
+                translationX = dragOffset.x
+                translationY = dragOffset.y
+                scaleX = if (dragging) 1.08f else 1f
+                scaleY = if (dragging) 1.08f else 1f
+                alpha = if (dragging) 0.88f else 1f
             }
             .clickable(onClick = onClick)
+            .pointerInput(book.id) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = {
+                        dragOffset = Offset.Zero
+                        currentOnDragStart()
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        dragOffset += dragAmount
+                        coordinates?.localToRoot(change.position)?.let(currentOnDragMove)
+                    },
+                    onDragEnd = {
+                        dragOffset = Offset.Zero
+                        currentOnDragEnd(true)
+                    },
+                    onDragCancel = {
+                        dragOffset = Offset.Zero
+                        currentOnDragEnd(false)
+                    },
+                )
+            }
             .semantics {
                 contentDescription = "${book.title} | ${book.author} | 进度 $progressPct%" +
                     if (ribbonColor != null) {

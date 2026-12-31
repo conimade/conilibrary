@@ -1,13 +1,14 @@
 # 任务清单（TASKS.md）
  
- - [ ] windows/android 书架上的书可以随意拖拽摆放到新的书架,就跟现实当中的书架一样我可以把书从书架的。三格第二列拖到第一个第三列。
- - [ ] windows/android 书的侧封文字要紧凑一点。现在他们的间隔太宽了。
+ - [ ] windows/android   导入字体 , 名称没有正常显示。
+ - [ ] windows/android   导入字体可放到一个独立设置页。把现在的设置页做成多页面的设置。因为一页放不下，太拥挤了
+ - [ ] windows/android 书的侧封文字要紧凑一点。现在他们的间隔宽了。
  - [ ] windows/android 字体支持 TTF、OTF、TTC、OTC
  - [ ] windows/android 字体导入支持批量导入，支持导入文件夹。
  - [ ] windows/android 图书导入支持批量导入，支持导入文件夹。
  
 
-# ConiLibrary / ConiReader V2.2 原子任务清单（TASKS.md）
+# ConiLibrary / ConiReader V2.2 原子任务清单（TAKS.md）
 
 > **目标**：实现阅读器“纸张底色、文字颜色、纸张纹路”三向完全解耦自定义、程序化无缝纸纹烘焙、`page_curl.wgsl` 物理级 3D 翻页贴合渲染，以及双端 UI 与局域网同步。
 > **执行规范**：按序号顺序推进；每个任务完成后须通过对应模块的 `cargo test` / 平台编译检查后再进入下一项。

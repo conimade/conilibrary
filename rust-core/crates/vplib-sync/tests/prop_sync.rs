@@ -41,6 +41,7 @@ fn shared_book(progress: f64, chapter: u32, offset: u32, updated_at: u64, last_r
         is_deleted: false,
         deleted_at: None,
         sync_version: 1,
+        shelf_slot: None,
     }
 }
 

@@ -59,6 +59,18 @@ use window_state::{
     WindowStateStore, APP_DATA_DIR, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH,
 };
 
+/// Logical-pixel travel before a spine press becomes a shelf-slot drag.
+const L2_SPINE_DRAG_THRESHOLD: f32 = 6.0;
+
+#[derive(Debug, Clone, Copy)]
+struct L2BookPress {
+    book_id: u64,
+    start_logical: [f32; 2],
+    /// Cursor offset from the spine centre at press time (logical points).
+    grab_offset: [f32; 2],
+    dragging: bool,
+}
+
 struct DesktopApp {
     window: Option<Arc<Window>>,
     state: WindowState,
@@ -74,6 +86,8 @@ struct DesktopApp {
     cursor_logical: Option<[f32; 2]>,
     l2_dragging: bool,
     l2_drag_last: Option<[f32; 2]>,
+    /// Pending/active L2 spine press (click pulls the book, drag moves slot).
+    l2_book_press: Option<L2BookPress>,
     input: InputMapper,
     import_service: ImportService,
     /// Books committed by the import worker but not yet flushed into the live
@@ -194,6 +208,7 @@ impl DesktopApp {
             cursor_logical: None,
             l2_dragging: false,
             l2_drag_last: None,
+            l2_book_press: None,
             input,
             import_service,
             pending_imported_books: Vec::new(),
@@ -941,6 +956,25 @@ impl DesktopApp {
         if !l2 {
             self.l2_dragging = false;
             self.l2_drag_last = None;
+            self.l2_book_press = None;
+            self.controller.l2_book_drag = None;
+        } else if let Some(mut press) = self.l2_book_press {
+            let dx = logical[0] - press.start_logical[0];
+            let dy = logical[1] - press.start_logical[1];
+            if !press.dragging && (dx * dx + dy * dy).sqrt() >= L2_SPINE_DRAG_THRESHOLD {
+                press.dragging = true;
+                self.l2_dragging = false;
+                self.l2_drag_last = None;
+            }
+            if press.dragging {
+                self.controller.l2_book_drag = Some(ui::l2_shelf::L2SpineDrag {
+                    book_id: press.book_id,
+                    cursor: logical,
+                    grab_offset: press.grab_offset,
+                    target_slot: self.l2_target_slot(logical),
+                });
+            }
+            self.l2_book_press = Some(press);
         } else if self.l2_dragging {
             if let Some(last) = self.l2_drag_last {
                 let dx = logical[0] - last[0];
@@ -1006,6 +1040,51 @@ impl DesktopApp {
         } else {
             None
         }
+    }
+
+    /// Converts a logical window position to shelf-bay frame pixels.
+    fn l2_frame_point(&self, logical: [f32; 2]) -> (f32, f32) {
+        ui::l2_shelf::viewport_to_frame_with_view(
+            logical[0],
+            logical[1],
+            self.logical_viewport[0],
+            self.logical_viewport[1],
+            &self.controller.l2_view,
+        )
+    }
+
+    /// Returns the book spine currently under the logical pointer, if any.
+    fn l2_pick_book(&self, logical: [f32; 2]) -> Option<u64> {
+        let (fx, fy) = self.l2_frame_point(logical);
+        self.controller.deck.pick_current_book_id(fx, fy)
+    }
+
+    /// Returns the tier-major bay slot under the logical pointer.
+    fn l2_target_slot(&self, logical: [f32; 2]) -> Option<usize> {
+        let (fx, fy) = self.l2_frame_point(logical);
+        self.controller
+            .deck
+            .current_layout()?
+            .slot_index_at(fx, fy)
+    }
+
+    /// Computes the cursor offset from a spine centre so the dragged spine
+    /// stays anchored under the pointer while it follows the cursor.
+    fn l2_spine_grab_offset(&self, book_id: u64, logical: [f32; 2]) -> [f32; 2] {
+        let Ok(book_id_i64) = i64::try_from(book_id) else {
+            return [0.0, 0.0];
+        };
+        let Some((fx, fy)) = self.controller.spine_center_px(book_id_i64) else {
+            return [0.0, 0.0];
+        };
+        let (cx, cy) = ui::l2_shelf::frame_to_viewport_with_view(
+            fx,
+            fy,
+            self.logical_viewport[0],
+            self.logical_viewport[1],
+            &self.controller.l2_view,
+        );
+        [logical[0] - cx, logical[1] - cy]
     }
 
     /// Recomputes the L2 hovered spine after the shelf zoom/pan changed.
@@ -1195,6 +1274,8 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                 self.input.on_cursor_left();
                 self.l2_dragging = false;
                 self.l2_drag_last = None;
+                self.l2_book_press = None;
+                self.controller.l2_book_drag = None;
                 window.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1258,28 +1339,78 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                 {
                     match state {
                         ElementState::Pressed => {
-                            let effect = self.input.on_mouse_button(
-                                state,
-                                button,
-                                &self.controller.topology,
-                                &mut self.controller.scene,
-                                &mut self.controller.camera,
-                                &mut self.controller.deck,
-                                &mut self.overlay_state,
-                            );
-                            if effect != InputEffect::None {
-                                // Press on a book spine pulls the book out.
-                                self.apply_input_effect(effect, &window);
+                            self.l2_book_press = None;
+                            self.controller.l2_book_drag = None;
+                            let logical = self.cursor_logical;
+                            let picked = logical.and_then(|pos| self.l2_pick_book(pos));
+                            if let (Some(pos), Some(book_id)) = (logical, picked) {
+                                // Defer: a release pulls the book out, while
+                                // moving past the drag threshold relocates it
+                                // to the shelf bay under the cursor.
+                                self.l2_book_press = Some(L2BookPress {
+                                    book_id,
+                                    start_logical: pos,
+                                    grab_offset: self.l2_spine_grab_offset(book_id, pos),
+                                    dragging: false,
+                                });
+                                self.l2_dragging = false;
+                                self.l2_drag_last = None;
                             } else {
-                                // Press on the wooden frame or an empty area starts
-                                // dragging the whole shelf (free pan, no limits).
-                                self.l2_dragging = true;
-                                self.l2_drag_last = self.cursor_logical;
+                                let effect = self.input.on_mouse_button(
+                                    state,
+                                    button,
+                                    &self.controller.topology,
+                                    &mut self.controller.scene,
+                                    &mut self.controller.camera,
+                                    &mut self.controller.deck,
+                                    &mut self.overlay_state,
+                                );
+                                if effect != InputEffect::None {
+                                    self.apply_input_effect(effect, &window);
+                                } else {
+                                    // Press on the wooden frame or an empty area starts
+                                    // dragging the whole shelf (free pan, no limits).
+                                    self.l2_dragging = true;
+                                    self.l2_drag_last = self.cursor_logical;
+                                }
                             }
                         }
                         ElementState::Released => {
                             self.l2_dragging = false;
                             self.l2_drag_last = None;
+                            if let Some(press) = self.l2_book_press.take() {
+                                let drag = self.controller.l2_book_drag.take();
+                                if press.dragging {
+                                    if let Some(slot) = drag.and_then(|drag| drag.target_slot) {
+                                        let book_id = press.book_id as i64;
+                                        if let Err(error) = self.controller.move_book_to_slot(
+                                            &mut self.database,
+                                            &self.device_id,
+                                            book_id,
+                                            slot as i32,
+                                            ui::unix_time_ms(),
+                                            &mut self.overlay_state,
+                                        ) {
+                                            self.overlay_state.status_message =
+                                                Some(format!("移动书籍失败：{error}"));
+                                        }
+                                    }
+                                    self.refresh_l2_pointer();
+                                } else {
+                                    // Simple click on a spine keeps the original
+                                    // pull-book interaction.
+                                    let effect = self.input.on_mouse_button(
+                                        ElementState::Pressed,
+                                        button,
+                                        &self.controller.topology,
+                                        &mut self.controller.scene,
+                                        &mut self.controller.camera,
+                                        &mut self.controller.deck,
+                                        &mut self.overlay_state,
+                                    );
+                                    self.apply_input_effect(effect, &window);
+                                }
+                            }
                         }
                     }
                     window.request_redraw();

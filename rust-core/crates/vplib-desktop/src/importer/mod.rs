@@ -939,6 +939,7 @@ fn import_candidate(
         is_deleted: false,
         deleted_at: None,
         sync_version: 1,
+        shelf_slot: None,
     };
     let stage_started = Instant::now();
     if let Err(error) = database.upsert_book(&book, &config.device_id, now_ms) {
@@ -2705,6 +2706,7 @@ mod tests {
                 is_deleted: false,
                 deleted_at: None,
                 sync_version: 1,
+                shelf_slot: None,
             };
             let t = Instant::now();
             phase_db

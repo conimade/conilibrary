@@ -122,6 +122,8 @@ pub struct LibraryBook {
     pub imported_at: i64,
     pub updated_at: i64,
     pub notes: Vec<LibraryNote>,
+    /// Persisted manual tier-major shelf bay slot (0..29) or None for auto.
+    pub shelf_slot: Option<i32>,
 }
 
 impl LibraryBook {
@@ -271,6 +273,7 @@ impl LibraryCatalog {
                     imported_at: book.imported_at,
                     updated_at: book.updated_at,
                     notes,
+                    shelf_slot: book.shelf_slot,
                 }
             })
             .collect()
@@ -339,6 +342,7 @@ impl LibraryCatalog {
             imported_at: imported.imported_at,
             updated_at: imported.updated_at,
             notes: Vec::new(),
+            shelf_slot: None,
         };
         let position = self.books.partition_point(|existing| {
             existing.imported_at > book.imported_at
@@ -415,26 +419,9 @@ impl LibraryCatalog {
     }
 }
 
-/// Largest shelf column count whose cells can still hold the widest possible
-/// spine (55 mm). More columns narrow the cells below the spine width and make
-/// `ShelfBayLayout` reject every book that lands alone in a cell.
-fn max_shelf_columns() -> usize {
-    let mut max_columns = L2_SHELF_COLUMNS;
-    for columns in L2_SHELF_COLUMNS..=32 {
-        let config = ShelfLayoutConfig {
-            columns,
-            tiers: L2_SHELF_TIERS,
-            ..ShelfLayoutConfig::default()
-        };
-        match ShelfBayGeometry::from_config(&config) {
-            Ok(geometry) if geometry.cell_width_px + 1.0e-4 >= SPINE_MAX_WIDTH_MM => {
-                max_columns = columns;
-            }
-            _ => break,
-        }
-    }
-    max_columns
-}
+/// Canonical shelf bay grid shared with Android (5 columns x 6 tiers) so
+/// persisted tier-major `shelf_slot` indices mean the same cell on both ends.
+pub const CANONICAL_SHELF_SLOTS: i32 = (L2_SHELF_COLUMNS * L2_SHELF_TIERS) as i32;
 
 /// Collects one category's books as display spines in shelf order.
 fn shelf_spines(catalog: &LibraryCatalog, category_id: u32) -> Vec<SpineBook> {
@@ -458,44 +445,23 @@ fn shelf_spines(catalog: &LibraryCatalog, category_id: u32) -> Vec<SpineBook> {
         }
         let width = (book.spine_width_mm as f32).clamp(SPINE_MIN_WIDTH_MM, SPINE_MAX_WIDTH_MM);
         let height = (book.spine_height_mm as f32).clamp(80.0, L2_SHELF_HEIGHT_MM);
-        spines.push(SpineBook::new(book_id, width, height));
+        let slot = book
+            .shelf_slot
+            .filter(|slot| (0..CANONICAL_SHELF_SLOTS).contains(slot))
+            .and_then(|slot| usize::try_from(slot).ok());
+        spines.push(SpineBook::with_slot(book_id, width, height, slot));
     }
     spines
 }
 
-/// Picks the shelf grid that keeps the most columns (closest to the one-book-
-/// per-slot spread) while still packing every category's books without
-/// overflow. Falls back to the canonical 5-column grid, which has the widest
-/// cells and the largest total capacity.
-fn choose_shelf_config(topology: &LibraryTopology, catalog: &LibraryCatalog) -> ShelfLayoutConfig {
-    let shelves: Vec<(u64, Vec<SpineBook>)> = topology
-        .shelf_groups
-        .iter()
-        .map(|group| (group.id, shelf_spines(catalog, group.category_id)))
-        .collect();
-    let max_books = shelves
-        .iter()
-        .map(|(_, spines)| spines.len())
-        .max()
-        .unwrap_or(0);
-    let desired = max_books
-        .div_ceil(L2_SHELF_TIERS)
-        .clamp(L2_SHELF_COLUMNS, max_shelf_columns());
-    let config_for = |columns: usize| ShelfLayoutConfig {
-        columns,
+/// Uses the canonical 5x6 shelf grid shared with Android so persisted
+/// tier-major `shelf_slot` indices map to the same cell on both platforms.
+fn choose_shelf_config(_topology: &LibraryTopology, _catalog: &LibraryCatalog) -> ShelfLayoutConfig {
+    ShelfLayoutConfig {
+        columns: L2_SHELF_COLUMNS,
         tiers: L2_SHELF_TIERS,
         ..ShelfLayoutConfig::default()
-    };
-    for columns in (L2_SHELF_COLUMNS..=desired).rev() {
-        let config = config_for(columns);
-        if shelves
-            .iter()
-            .all(|(shelf_id, spines)| ShelfBayLayout::new(*shelf_id, spines, config).is_ok())
-        {
-            return config;
-        }
     }
-    config_for(L2_SHELF_COLUMNS)
 }
 
 /// Errors returned by desktop workspace navigation and classification.
@@ -513,6 +479,8 @@ pub enum WorkspaceError {
     BookDeleted(i64),
     #[error("category {0} is not one of the 21 fixed categories")]
     UnknownCategory(i32),
+    #[error("shelf slot {0} is outside the canonical 0..30 bay grid")]
+    InvalidShelfSlot(i32),
     #[error("this action is not available in the current scene state")]
     InvalidScene,
     #[error("book {requested} is not the selected book ({selected:?})")]
@@ -537,6 +505,8 @@ pub struct WorkspaceController {
     pub highlighted_category_id: Option<i32>,
     /// Zoom/pan of the L2 frontal shelf bay (wheel zoom + drag pan).
     pub l2_view: l2_shelf::L2ShelfView,
+    /// Active L2 spine drag (book following the cursor to a new bay slot).
+    pub l2_book_drag: Option<l2_shelf::L2SpineDrag>,
     /// Managed copies directory used to resolve `SceneAction::RequestOpenBook`.
     books_dir: PathBuf,
     /// External hand-off actions emitted by the V2.0 library host.
@@ -582,6 +552,7 @@ impl WorkspaceController {
             highlighted_book_id: None,
             highlighted_category_id: None,
             l2_view: l2_shelf::L2ShelfView::default(),
+            l2_book_drag: None,
             books_dir,
             pending_scene_actions: Vec::new(),
             viewport_width,
@@ -969,6 +940,123 @@ impl WorkspaceController {
         } else {
             format!("《{}》已属于 {} 区 · {}", entity.title, spec.zone.as_str(), spec.name)
         });
+        Ok(())
+    }
+
+    /// Persists a manual L2 spine drag result into `books.shelf_slot` and
+    /// reflows the shelves. When another book of the same category occupies
+    /// `target_slot`, the two books swap slots so no book is lost. Both
+    /// mutations increment `sync_version` and append a `book` UPSERT row to
+    /// `sync_log` via `Database::upsert_book`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_book_to_slot(
+        &mut self,
+        database: &mut Database,
+        device_id: &str,
+        book_id: i64,
+        target_slot: i32,
+        now_ms: i64,
+        overlay: &mut OverlayState,
+    ) -> Result<(), WorkspaceError> {
+        if !(0..CANONICAL_SHELF_SLOTS).contains(&target_slot) {
+            return Err(WorkspaceError::InvalidShelfSlot(target_slot));
+        }
+        let mut entity = database
+            .load_book(book_id)?
+            .ok_or(WorkspaceError::BookNotFound(book_id))?;
+        if entity.is_deleted {
+            return Err(WorkspaceError::BookDeleted(book_id));
+        }
+        let current_slot = entity
+            .shelf_slot
+            .or_else(|| {
+                let category_id = u32::try_from(entity.category_id).ok()?;
+                let shelf_id = self.topology.shelf_for_category(category_id)?.id;
+                let slot = self.deck.shelf_layout(shelf_id)?.slot_of_book(book_id as u64)?;
+                i32::try_from(slot).ok()
+            });
+        if current_slot == Some(target_slot)
+            && entity.shelf_slot == Some(target_slot)
+        {
+            overlay.status_message = Some(format!(
+                "《{}》已在第 {} 层第 {} 列",
+                entity.title,
+                target_slot / L2_SHELF_COLUMNS as i32 + 1,
+                target_slot % L2_SHELF_COLUMNS as i32 + 1
+            ));
+            return Ok(());
+        }
+        if current_slot == Some(target_slot) {
+            // Book was auto-placed into this very cell: pin it explicitly.
+            entity.shelf_slot = Some(target_slot);
+            entity.updated_at = now_ms;
+            entity.sync_version = entity.sync_version.max(1).saturating_add(1);
+            database.upsert_book(&entity, device_id, now_ms)?;
+            self.catalog.reload_from_database(database)?;
+            self.reload_deck()?;
+            overlay.status_message = Some(format!(
+                "《{}》已固定在第 {} 层第 {} 列",
+                entity.title,
+                target_slot / L2_SHELF_COLUMNS as i32 + 1,
+                target_slot % L2_SHELF_COLUMNS as i32 + 1
+            ));
+            return Ok(());
+        }
+
+        let all_books = database.load_books()?;
+        let occupant = all_books
+            .iter()
+            .find(|book| {
+                !book.is_deleted
+                    && book.book_id != book_id
+                    && book.category_id == entity.category_id
+                    && book.shelf_slot == Some(target_slot)
+            })
+            .cloned();
+
+        if let Some(mut occupant) = occupant {
+            let occupied: HashSet<i32> = all_books
+                .iter()
+                .filter(|book| {
+                    !book.is_deleted
+                        && book.category_id == entity.category_id
+                        && book.book_id != occupant.book_id
+                        && book.book_id != book_id
+                })
+                .filter_map(|book| book.shelf_slot)
+                .collect();
+            let fallback = current_slot
+                .filter(|slot| *slot != target_slot && !occupied.contains(slot))
+                .or_else(|| {
+                    (0..CANONICAL_SHELF_SLOTS)
+                        .find(|slot| *slot != target_slot && !occupied.contains(slot))
+                });
+            if let Some(slot) = fallback {
+                occupant.shelf_slot = Some(slot);
+            } else {
+                // Bay is completely full: move the dragged book and let the
+                // occupant fall back to automatic placement.
+                occupant.shelf_slot = None;
+            }
+            occupant.updated_at = now_ms;
+            occupant.sync_version = occupant.sync_version.max(1).saturating_add(1);
+            database.upsert_book(&occupant, device_id, now_ms)?;
+        }
+        entity.shelf_slot = Some(target_slot);
+        entity.updated_at = now_ms;
+        entity.sync_version = entity.sync_version.max(1).saturating_add(1);
+        database.upsert_book(&entity, device_id, now_ms)?;
+        self.catalog.reload_from_database(database)?;
+        self.reload_deck()?;
+        self.highlighted_book_id = Some(book_id);
+        self.highlighted_category_id = Some(entity.category_id);
+        overlay.category_panel.highlighted_category_id = Some(entity.category_id);
+        overlay.status_message = Some(format!(
+            "已将《{}》移动到第 {} 层第 {} 列并写入同步日志",
+            entity.title,
+            target_slot / L2_SHELF_COLUMNS as i32 + 1,
+            target_slot % L2_SHELF_COLUMNS as i32 + 1
+        ));
         Ok(())
     }
 
@@ -2185,5 +2273,75 @@ mod tests {
                 stat.category_id
             );
         }
+    }
+
+    #[test]
+    fn move_book_to_slot_swaps_occupant_persists_shelf_slot_and_sync_log() {
+        let (_dir, mut database) = open_temp_db();
+        let mut first = test_book(201, "拖拽书一", "甲", 1, "A", "#D97706", "UNREAD", 10);
+        first.shelf_slot = Some(2);
+        let mut second = test_book(202, "拖拽书二", "乙", 1, "A", "#D97706", "UNREAD", 20);
+        second.shelf_slot = Some(7);
+        database.upsert_book(&first, "desktop-test", 10).unwrap();
+        database.upsert_book(&second, "desktop-test", 20).unwrap();
+        let catalog = LibraryCatalog::from_database(&database).unwrap();
+        let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+        let shelf_id = controller.topology.shelf_for_category(1).unwrap().id;
+        assert_eq!(
+            controller
+                .deck
+                .shelf_layout(shelf_id)
+                .unwrap()
+                .slot_of_book(201),
+            Some(2)
+        );
+        assert_eq!(
+            controller
+                .deck
+                .shelf_layout(shelf_id)
+                .unwrap()
+                .slot_of_book(202),
+            Some(7)
+        );
+
+        // Dragging book 201 onto book 202's cell swaps the two books.
+        controller
+            .move_book_to_slot(&mut database, "desktop-test", 201, 7, 500, &mut overlay)
+            .unwrap();
+        let stored_first = database.load_book(201).unwrap().unwrap();
+        let stored_second = database.load_book(202).unwrap().unwrap();
+        assert_eq!(stored_first.shelf_slot, Some(7));
+        assert_eq!(stored_second.shelf_slot, Some(2));
+        assert!(stored_first.sync_version > first.sync_version);
+        assert!(stored_second.sync_version > second.sync_version);
+        // Non-slot user data is preserved by the swap.
+        assert_eq!(stored_first.chapter_index, first.chapter_index);
+        assert_eq!(stored_first.char_offset, first.char_offset);
+        assert_eq!(stored_first.content_hash, first.content_hash);
+        assert_eq!(stored_second.title, second.title);
+        assert_eq!(stored_second.content_hash, second.content_hash);
+
+        let layout = controller.deck.shelf_layout(shelf_id).unwrap();
+        assert_eq!(layout.slot_of_book(201), Some(7));
+        assert_eq!(layout.slot_of_book(202), Some(2));
+
+        // Out-of-range slot is rejected without touching the database.
+        let invalid = controller.move_book_to_slot(
+            &mut database,
+            "desktop-test",
+            201,
+            30,
+            600,
+            &mut overlay,
+        );
+        assert!(matches!(
+            invalid,
+            Err(WorkspaceError::InvalidShelfSlot(30))
+        ));
+        assert_eq!(
+            database.load_book(201).unwrap().unwrap().shelf_slot,
+            Some(7)
+        );
     }
 }

@@ -956,3 +956,7 @@
 - [x] windows/android 书架视图，应该 让书架支持。无限制拖放，当前拖 到顶部就拖不了。拖到底部也拖不了。
   - **完成情况**：Android 端 `L2ShelfScreen.kt` 移除单指/双指平移的 `(zoom - 1) * 700` 边界夹紧，缩放时不再强制清零 `pan`，书架可无限制拖动；Windows 端 `vplib-desktop/src/main.rs` 在 L2 拖动中指针接近窗口边缘或触发 `CursorLeft` 时自动将指针回收到窗口中心并同步拖拽基准点，使书架可连续无限拖动。
   - **验证**：`cargo check --workspace` 通过；`cargo test -p vplib-desktop-lib --bin ConiLibrary ui::l2_shelf` 8 项通过；`./gradlew.bat :core-common:testDebugUnitTest` 通过。
+
+- [x] windows/android 书架上的书可以随意拖拽摆放到新的书架,就跟现实当中的书架一样我可以把书从书架的。三格第二列拖到第一个第三列。
+  - **完成情况**：两端 `books` 表新增可空同步字段 `shelf_slot`（0..29，按层优先 `tier * 5 + column`，NULL 为自动排版）：Android Room v1→v2 无损迁移（`ALTER TABLE books ADD COLUMN shelf_slot INTEGER`，导出 `2.json`）与 `SyncLogCodec` 22 字段编码；Windows `vplib-desktop` / `vplib-desktop-reader` rusqlite v2 同步字段、`vplib-sync::BookRecord.shelf_slot` 合并规则与两端 Field 映射。Android `L2ShelfScreen` 长按书脊拖拽到目标格并高亮，`LibraryViewModel.updateBookShelfSlot` 事务内写入/交换占用者并各自写 `sync_log`；`LibraryShelfLayout` 优先显式槽位。Windows `L2ShelfView` 书脊拖拽（区分单击抽书与 6px 拖拽阈值）、目标格高亮与 ghost 跟随；`WorkspaceController.move_book_to_slot` 校验槽位、占用者交换/回退首个空槽、递增 `sync_version`、写同步日志并刷新书架。
+  - **验证**：`cargo check --workspace` 通过；`cargo test --workspace` 全绿（含 `vplib-scene` 显式槽位/越界回退测试与 `vplib-desktop` `move_book_to_slot` 交换、持久化、同步日志及非法槽位测试）；`./gradlew.bat testDebugUnitTest` 全绿（含 v1→v2 真实 SQLite 迁移保留数据、ViewModel 槽位交换写入与同步日志、`LibraryShelfLayout` 显式槽位/交换测试）。

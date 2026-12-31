@@ -315,6 +315,10 @@ fn book_entity_from_record(
         .map(|value| to_i64(value, "deleted_at"))
         .transpose()?;
     entity.sync_version = to_i64(record.sync_version.max(1), "sync_version")?;
+    entity.shelf_slot = record
+        .shelf_slot
+        .map(|value| to_i32(value, "shelf_slot"))
+        .transpose()?;
     Ok(entity)
 }
 
@@ -629,6 +633,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             sync_version: 2,
+            shelf_slot: Some(4),
         }
     }
 
@@ -679,6 +684,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             sync_version: 3,
+            shelf_slot: Some(4),
         };
         let remote_note = NoteRecord {
             note_id: "note-remote".to_owned(),
@@ -712,6 +718,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             sync_version: 1,
+            shelf_slot: None,
         };
         // Exercise content hash lookup: remote first book shares hash.
         let _ = &mut remote_book;

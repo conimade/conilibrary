@@ -73,6 +73,9 @@ pub struct BookRecord {
     pub deleted_at: Option<u64>,
     /// Local optimistic concurrency version.
     pub sync_version: u64,
+    /// Persisted manual shelf bay slot (tier-major 0..29), or `None` for auto.
+    #[serde(default)]
+    pub shelf_slot: Option<u32>,
 }
 
 /// Highlight / note row mirroring the Room `notes` table.
@@ -422,6 +425,10 @@ fn merge_same_book(
         is_deleted: false,
         deleted_at: None,
         sync_version: local.sync_version.max(remote.sync_version),
+        shelf_slot: metadata_source
+            .shelf_slot
+            .or(local.shelf_slot)
+            .or(remote.shelf_slot),
     }
 }
 
@@ -585,6 +592,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             sync_version: 1,
+            shelf_slot: None,
         }
     }
 

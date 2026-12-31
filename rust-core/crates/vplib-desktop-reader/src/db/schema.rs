@@ -1,15 +1,20 @@
-//! SQLite v1 schema and row models isomorphic to the Android Room schema.
+//! SQLite schema (v2) and row models isomorphic to the Android Room schema.
 //!
 //! Column names, SQLite affinities, nullability, primary keys, indexes,
 //! foreign-key actions and Unix millisecond timestamps mirror
-//! `app/schemas/com.vplib.data.db.AppDatabase/1.json` exactly, so the desktop
-//! `library.db` and Android Room databases exchange the same sync payloads
-//! and reconcile rows losslessly.
+//! `core-common/schemas/com.vplib.data.db.AppDatabase/2.json` exactly, so the
+//! desktop `library.db` and Android Room databases exchange the same sync
+//! payloads and reconcile rows losslessly.
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
 
-pub const CREATE_BOOKS_SQL: &str = "CREATE TABLE IF NOT EXISTS `books` (`book_id` INTEGER NOT NULL, `title` TEXT NOT NULL, `author` TEXT NOT NULL, `category_id` INTEGER NOT NULL, `zone` TEXT NOT NULL, `category_color_hex` TEXT NOT NULL, `spine_width_mm` INTEGER NOT NULL, `spine_height_mm` INTEGER NOT NULL, `progress` REAL NOT NULL, `chapter_index` INTEGER NOT NULL, `char_offset` INTEGER NOT NULL, `status` TEXT NOT NULL, `is_pinned` INTEGER NOT NULL, `content_hash` TEXT NOT NULL, `source_device` TEXT NOT NULL, `cover_path` TEXT, `imported_at` INTEGER NOT NULL, `updated_at` INTEGER NOT NULL, `is_deleted` INTEGER NOT NULL, `deleted_at` INTEGER, `sync_version` INTEGER NOT NULL, PRIMARY KEY(`book_id`))";
+pub const CREATE_BOOKS_SQL: &str = "CREATE TABLE IF NOT EXISTS `books` (`book_id` INTEGER NOT NULL, `title` TEXT NOT NULL, `author` TEXT NOT NULL, `category_id` INTEGER NOT NULL, `zone` TEXT NOT NULL, `category_color_hex` TEXT NOT NULL, `spine_width_mm` INTEGER NOT NULL, `spine_height_mm` INTEGER NOT NULL, `progress` REAL NOT NULL, `chapter_index` INTEGER NOT NULL, `char_offset` INTEGER NOT NULL, `status` TEXT NOT NULL, `is_pinned` INTEGER NOT NULL, `content_hash` TEXT NOT NULL, `source_device` TEXT NOT NULL, `cover_path` TEXT, `imported_at` INTEGER NOT NULL, `updated_at` INTEGER NOT NULL, `is_deleted` INTEGER NOT NULL, `deleted_at` INTEGER, `sync_version` INTEGER NOT NULL, `shelf_slot` INTEGER, PRIMARY KEY(`book_id`))";
+
+/// v1 -> v2 additive upgrade: persisted manual shelf bay slot (0..29, NULL
+/// means automatic slot placement). Idempotent at the migration layer.
+pub const ALTER_BOOKS_ADD_SHELF_SLOT_SQL: &str =
+    "ALTER TABLE `books` ADD COLUMN `shelf_slot` INTEGER";
 
 pub const CREATE_BOOKMARKS_SQL: &str = "CREATE TABLE IF NOT EXISTS `bookmarks` (`bookmark_id` TEXT NOT NULL, `book_id` INTEGER NOT NULL, `chapter_index` INTEGER NOT NULL, `char_offset` INTEGER NOT NULL, `excerpt` TEXT NOT NULL, `created_at` INTEGER NOT NULL, `updated_at` INTEGER NOT NULL, `is_deleted` INTEGER NOT NULL, `deleted_at` INTEGER, `sync_version` INTEGER NOT NULL, PRIMARY KEY(`bookmark_id`), FOREIGN KEY(`book_id`) REFERENCES `books`(`book_id`) ON UPDATE NO ACTION ON DELETE NO ACTION )";
 
@@ -119,6 +124,9 @@ pub struct BookEntity {
     pub deleted_at: Option<i64>,
     #[serde(default = "default_sync_version")]
     pub sync_version: i64,
+    /// Persisted manual shelf bay slot (tier-major 0..29) or None for automatic layout.
+    #[serde(default)]
+    pub shelf_slot: Option<i32>,
 }
 
 impl Default for BookEntity {
@@ -145,6 +153,7 @@ impl Default for BookEntity {
             is_deleted: false,
             deleted_at: None,
             sync_version: 1,
+            shelf_slot: None,
         }
     }
 }
@@ -173,6 +182,7 @@ impl BookEntity {
             is_deleted: row.get("is_deleted")?,
             deleted_at: row.get("deleted_at")?,
             sync_version: row.get("sync_version")?,
+            shelf_slot: row.get("shelf_slot")?,
         })
     }
 }

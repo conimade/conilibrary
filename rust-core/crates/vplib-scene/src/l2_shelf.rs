@@ -108,6 +108,9 @@ pub struct SpineBook {
     pub width_mm: f32,
     /// Visual spine height in millimetres.
     pub height_mm: f32,
+    /// Optional explicit tier-major bay slot (0..=columns*tiers-1). `None`
+    /// lets the layout place the spine automatically.
+    pub slot: Option<usize>,
 }
 
 impl SpineBook {
@@ -116,6 +119,16 @@ impl SpineBook {
             book_id,
             width_mm,
             height_mm,
+            slot: None,
+        }
+    }
+
+    pub fn with_slot(book_id: u64, width_mm: f32, height_mm: f32, slot: Option<usize>) -> Self {
+        Self {
+            book_id,
+            width_mm,
+            height_mm,
+            slot,
         }
     }
 
@@ -377,7 +390,7 @@ impl ShelfBayLayout {
         }
 
         let mut seen_ids = HashSet::with_capacity(books.len());
-        let mut slot_cursor = 0_usize;
+        let mut auto_books: Vec<&SpineBook> = Vec::new();
         for book in books {
             book.validate()?;
             if !seen_ids.insert(book.book_id) {
@@ -385,6 +398,38 @@ impl ShelfBayLayout {
                     book_id: book.book_id,
                 });
             }
+            let width_px = book.width_mm * config.pixels_per_mm;
+            if let Some(slot_index) = book.slot {
+                let placed = slots.get_mut(slot_index).and_then(|slot| {
+                    let remaining = slot.width_px - slot.used_width_px;
+                    if width_px > remaining + EPSILON {
+                        return None;
+                    }
+                    let start_px = slot.used_width_px;
+                    let end_px = (start_px + width_px).min(slot.width_px);
+                    slot.used_width_px = end_px;
+                    slot.books.push(SpineSpan {
+                        book_id: book.book_id,
+                        width_mm: book.width_mm,
+                        height_mm: book.height_mm,
+                        start_px,
+                        end_px,
+                    });
+                    Some(())
+                });
+                if placed.is_none() {
+                    // Synced or legacy slot metadata may exceed the canonical
+                    // bay or overfill a cell; keep the book visible via the
+                    // automatic shelf flow instead of failing the whole shelf.
+                    auto_books.push(book);
+                }
+            } else {
+                auto_books.push(book);
+            }
+        }
+
+        let mut slot_cursor = 0_usize;
+        for book in auto_books {
             let width_px = book.width_mm * config.pixels_per_mm;
             loop {
                 let Some(slot) = slots.get_mut(slot_cursor) else {
@@ -466,6 +511,26 @@ impl ShelfBayLayout {
 
     pub fn pick_book_id_at(&self, x_px: f32, y_px: f32) -> Option<u64> {
         self.pick_at(x_px, y_px).map(|pick| pick.book_id)
+    }
+
+    /// Resolves a frame-relative point to its tier-major bay slot index,
+    /// regardless of whether the cell currently contains any books.
+    pub fn slot_index_at(&self, x_px: f32, y_px: f32) -> Option<usize> {
+        let (column, tier, _local_x, _local_y) = self.geometry.locate_cell(x_px, y_px)?;
+        let slot_index = tier * self.geometry.columns + column;
+        if slot_index < self.slots.len() {
+            Some(slot_index)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the tier-major slot index currently occupied by `book_id`.
+    pub fn slot_of_book(&self, book_id: u64) -> Option<usize> {
+        self.slots
+            .iter()
+            .find(|slot| slot.books.iter().any(|span| span.book_id == book_id))
+            .map(|slot| slot.slot_index)
     }
 }
 
@@ -1389,6 +1454,44 @@ mod tests {
         deck.clear_pull();
         assert!(deck.pull_animation().is_none());
         assert_eq!(deck.pull_progress(), 0.0);
+    }
+
+    #[test]
+    fn explicit_slots_place_spines_in_requested_cells_and_keep_auto_flow() {
+        let config = ShelfLayoutConfig::default();
+        let books = vec![
+            SpineBook::with_slot(1, 30.0, 210.0, Some(17)),
+            SpineBook::with_slot(2, 30.0, 210.0, Some(0)),
+            SpineBook::with_slot(3, 30.0, 210.0, None),
+            // Out-of-range slot must not fail the shelf; falls back to auto.
+            SpineBook::with_slot(4, 30.0, 210.0, Some(999)),
+        ];
+        let layout = ShelfBayLayout::new(100, &books, config).unwrap();
+        assert_eq!(layout.total_books(), 4);
+        assert_eq!(layout.slot_of_book(1), Some(17));
+        assert_eq!(layout.slot_of_book(2), Some(0));
+        assert_eq!(
+            layout.slots[17].books.iter().map(|s| s.book_id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        // Auto books (3 and the out-of-range 4) flow into the first cell that
+        // still has room, which already contains explicit book 2.
+        assert_eq!(
+            layout.slots[0].books.iter().map(|s| s.book_id).collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert_eq!(layout.slot_of_book(3), Some(0));
+        assert_eq!(layout.slot_of_book(4), Some(0));
+
+        // slot_index_at resolves any cell center to its tier-major index.
+        let slot = &layout.slots[17];
+        assert_eq!(
+            layout.slot_index_at(
+                slot.origin_x_px + slot.width_px * 0.5,
+                slot.origin_y_px + slot.height_px * 0.5,
+            ),
+            Some(17)
+        );
     }
 }
 
