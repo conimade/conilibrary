@@ -981,3 +981,15 @@
 - [x] windows/android 图书导入支持批量导入，支持导入文件夹。
   - **实现**：Windows ConiLibrary 图书导入已具备多选文件与递归文件夹导入；补齐 ConiReader 独立阅读器 `pick_local_file` 为多选文件，新增 `pick_local_folder` 与 `collect_ebook_files_in_folder` 递归收集 EPUB/PDF/TXT，逐个登记/复制并隔离重复与失败项，完成后打开首本并提示批量结果。Android 图书库在 L1/L2 界面新增“导入文件夹”入口并接入 `LibraryViewModel.importFolder`，统一文件/文件夹导入结果汇总（导入数/重复数/不支持数/失败数）；Android ConiReader 独立阅读器补齐多选文件与 SAF 文件夹树导入并自动打开首本。
   - **验证**：`cargo test -p vplib-desktop-lib importer` 19 项通过（含递归文件夹导入 EPUB/PDF/TXT、50 本后台批量导入与大文件批次进度）；`cargo test -p vplib-desktop-reader` 58 项通过（含文件夹递归过滤排序测试）；`./gradlew.bat :core-common:testDebugUnitTest --tests "com.vplib.ui.library3d.LibraryScreenTest" --tests "com.vplib.data.parser.BookImporterTest"` 通过；`./gradlew.bat :app-reader:compileDebugKotlin :app-library:compileDebugKotlin` 通过。
+
+## V2.2 阅读器外观系统（纸张底色 / 文字颜色 / 纸张纹路三向解耦）
+
+- [x] **T-2201：定义 `ReaderAppearanceConfig` 三向解耦数据模型与预设常量**
+  - **目标文件**：`rust-core/crates/vplib-common/src/config/appearance.rs`（及 `mod.rs` 导出）
+  - **实现细节**：
+    - 定义 `PaperTextureId` 枚举（`None`、`Cotton`、`Xuan`、`Laid`、`Linen`、`Kraft`）及序列化字符串映射。
+    - 定义 `ReaderAppearanceConfig` 结构体，包含独立字段：`paper_color_preset`、`paper_color_hex`、`custom_paper_history`（最多 4 项 LRU）、`text_color_preset`、`text_color_hex`、`custom_text_history`（最多 4 项 LRU）、`paper_texture_id`、`texture_intensity`（`0.0..=1.0`）、`texture_scale`（`0.5..=2.0`）。
+    - 提供 8 款内置纸张预设色板常量、7 款内置文字预设色板常量，以及 4 个快捷组合胶囊预设（默认象牙、古籍羊皮、护眼豆绿、夜间墨黑）。
+  - **验收标准**：`cargo test -p vplib-common` 通过；缺失新字段的旧版 JSON 反序列化时自动回退至默认值（`#FBF9F5` + `#181818` + `Cotton` 0.35）。
+  - **实现**：新增 `config::appearance` 模块并在 `config/mod.rs`、`lib.rs` 导出；实现 `PaperTextureId`（snake_case 序列化、`as_str`/`FromStr`/`parse_id`）、三向独立 `ReaderAppearanceConfig`（带 serde 缺省回退、强度/缩放钳制、历史色大写规范化与 4 格 LRU）、8 款纸张预设、7 款文字预设与 4 款快捷组合预设，并提供按 id 查询、预设应用与单维度更新方法。
+  - **验证**：`cargo test -p vplib-common` 26 项通过（含默认值、旧 JSON 缺字段回退、纸纹字符串映射、两套色板与快捷组合、维度独立修改、LRU 历史与参数钳制、序列化往返）；`cargo check --workspace` 通过（仅存量无关警告）。

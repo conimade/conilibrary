@@ -11,14 +11,6 @@
 
 ## 阶段一：`vplib-common` 数据模型、派生色与持久化（共享基座）
 
-- [ ] **T-2201：定义 `ReaderAppearanceConfig` 三向解耦数据模型与预设常量**
-  - **目标文件**：`rust-core/crates/vplib-common/src/config/appearance.rs`（及 `mod.rs` 导出）
-  - **实现细节**：
-    - 定义 `PaperTextureId` 枚举（`None`、`Cotton`、`Xuan`、`Laid`、`Linen`、`Kraft`）及序列化字符串映射。
-    - 定义 `ReaderAppearanceConfig` 结构体，包含独立字段：`paper_color_preset`、`paper_color_hex`、`custom_paper_history`（最多 4 项 LRU）、`text_color_preset`、`text_color_hex`、`custom_text_history`（最多 4 项 LRU）、`paper_texture_id`、`texture_intensity`（`0.0..=1.0`）、`texture_scale`（`0.5..=2.0`）。
-    - 提供 8 款内置纸张预设色板常量、7 款内置文字预设色板常量，以及 4 个快捷组合胶囊预设（默认象牙、古籍羊皮、护眼豆绿、夜间墨黑）。
-  - **验收标准**：`cargo test -p vplib-common` 通过；缺失新字段的旧版 JSON 反序列化时自动回退至默认值（`#FBF9F5` + `#181818` + `Cotton` 0.35）。
-
 - [ ] **T-2202：实现线性空间色彩转换、WCAG 对比度计算与语义派生色算法**
   - **目标文件**：`rust-core/crates/vplib-common/src/config/color_math.rs`
   - **实现细节**：
