@@ -21,11 +21,12 @@
 
 ## 修复
 - **修改方案**：
-  1. footer row 仅在目录/设置面板可见时显示（`footerVisible = leftPage != null && !zoomed && showMenu`），默认隐藏且按钮不可点击；保持其在布局中的占位以维持分页尺寸不变，打开/关闭目录不会触发重新分页。
+  1. footer row 仅在目录/设置面板可见时显示（`footerVisible = leftPage != null && !zoomed && showMenu`），默认不参与组合也不占布局空间；将其移出分页 Column 改为根 `Box` 底部叠加层，页面区域始终使用全屏高度与 Rust 排版视口一致，不再出现底部空白遮挡或需要上下拖动才能看到最后一行的问题。
   2. 将阅读页系统栏统一为 `WindowInsetsCompat.Type.systemBars()`（同时包含顶部状态栏与底部导航栏），并继续由 `showMenu` 驱动显示/隐藏；目录面板与页脚在系统导航栏临时显示时避让其高度。
+  3. 修正纯文本回退路径 `ReaderPageBlocks` 中 Compose `lineHeight` 使用 `1.65f` 与 Rust 排版 `READER_LINE_HEIGHT_MULTIPLIER = 1.55f` 不一致导致的末行溢出。
 - **代码变更**：
-  - `ReaderContentScreen.kt`：footer Row 的 `alpha` 与按钮 `enabled` 增加 `showMenu` 条件；通过 `offset(y = -navigationBarBottom)` 将 footer 抬到系统导航栏上方而不改变测量高度；目录面板在背景之前增加 `navigationBarsPadding()` 与底部 30dp 留白，使页脚可与面板一并显示；进入阅读页/退出/切换目录时使用 `show/hide(systemBars())`。
-- **边界处理**：保持 `WindowCompat.setDecorFitsSystemWindows(window, false)` 边到边布局与 `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE` 临时唤出行为不变；目录关闭、点击遮罩、跳转章节、完成设置都会将 `showMenu` 置为 `false`，footer 与底部系统栏同步隐藏；footer 保留布局空间，分页高度保持稳定；未改动任何数据库、文件存储或同步逻辑。
+  - `ReaderContentScreen.kt`：footer Row 改为 `if (footerVisible)` 条件组合的 `BottomCenter` 叠加层，外层 Column 只保留全屏分页区；`offset(y = -navigationBarBottom)` 将 footer 抬到系统导航栏上方；目录面板在背景之前增加 `navigationBarsPadding()` 与底部 30dp 留白，使页脚可与面板一并显示；纯文本回退行高改为 `READER_LINE_HEIGHT_MULTIPLIER`；进入阅读页/退出/切换目录时使用 `show/hide(systemBars())`。
+- **边界处理**：保持 `WindowCompat.setDecorFitsSystemWindows(window, false)` 边到边布局与 `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE` 临时唤出行为不变；目录关闭、点击遮罩、跳转章节、完成设置都会将 `showMenu` 置为 `false`，footer 与底部系统栏同步隐藏；footer 不占分页布局空间，不会产生底部空白条；未改动任何数据库、文件存储或同步逻辑。
 
 ## 本机验证
 - **自动化测试**：`.\gradlew.bat :core-common:testDebugUnitTest --console=plain` 通过（`BUILD SUCCESSFUL`，含 `ReaderContentScreenTest` 平板横屏双页等回归测试）；此前 `.\gradlew.bat :app-reader:testDebugUnitTest :core-common:testDebugUnitTest --console=plain` 通过。

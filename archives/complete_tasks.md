@@ -903,3 +903,8 @@
 - [x] **Android ÔÄ¶ÁÒ³È«ÆÁ³Á½ş£ºµ×²¿ÏµÍ³À¸ËæÄ¿Â¼Ãæ°åÁª¶¯**
   - **Íê³É**£º`ReaderContentScreen.kt` ½«ÔÄ¶ÁÒ³ÏµÍ³À¸¿ØÖÆÓÉ `statusBars()` Í³Ò»Îª `systemBars()`£»½øÈëÔÄ¶ÁÒ³Ä¬ÈÏÒş²Ø¶¥²¿×´Ì¬À¸Óëµ×²¿µ¼º½À¸£¬µã»÷ÖĞ¼äÇøÓò´ò¿ªÄ¿Â¼/ÉèÖÃÃæ°åÊ±Ò»²¢ÏÔÊ¾£¬Ä¿Â¼¹Ø±ÕºóÍ¬²½Òş²Ø£»Ãæ°åµ×²¿Ôö¼Ó `navigationBarsPadding()` ·ÀÖ¹±»µ¼º½À¸ÕÚµ²¡£±¨¸æ£º`problems/20261230-android-reader-immersive-bottom-system-bar.md`¡£
   - **ÑéÖ¤**£º`./gradlew :app-reader:testDebugUnitTest :core-common:testDebugUnitTest` Í¨¹ı¡£
+---
+
+- [x] **Android é˜…è¯»å™¨å…¨æ–°æ‰“å¼€æ—¶è·³è¿‡å‰å¯¼ç©ºç™½é¡µ**
+  - **å®Œæˆæƒ…å†µ**ï¼šåœ¨ `LibraryViewModel.loadReaderDocument` ä¸­æ–°å¢å¯è¯»é¡µåˆ¤å®šä¸æŸ¥æ‰¾é€»è¾‘ï¼Œè‹¥ä¿å­˜é”šç‚¹å¯¹åº”çš„é¡µé¢æ— å¯è§æ–‡æœ¬/ä»£ç /è¡¨æ ¼/å›¾ç‰‡ï¼ˆå¦‚ EPUB spine å¼€å¤´çš„ç©ºå°é¢é¡µ/æ‰‰é¡µï¼‰ï¼Œä¼˜å…ˆå‘åã€å…¶æ¬¡å‘å‰è·³è½¬åˆ°ç¬¬ä¸€ä¸ªå¯è¯»é¡µé¢ï¼›å·²è¯»å‡ºè¿›åº¦çš„ä¹¦ä¿æŒåŸä½ç½®ä¸å˜ã€‚æ–°å¢ 3 é¡¹å›å½’æµ‹è¯•è¦†ç›–å‰å¯¼ç©ºç™½é¡µè·³è¿‡ã€å·²ä¿å­˜ä½ç½®ä¿ç•™ä¸æœ«å°¾ç©ºç™½é¡µå›é€€ã€‚
+  - **éªŒæ”¶**ï¼š`.\gradlew.bat :core-common:testDebugUnitTest --tests "com.vplib.ui.library3d.LibraryViewModelTest"` é€šè¿‡ã€‚æŠ¥å‘Šè§ `problems/20261231-android-reader-blank-leading-pages.md`ã€‚
