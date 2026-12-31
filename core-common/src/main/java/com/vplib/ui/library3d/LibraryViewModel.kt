@@ -202,6 +202,7 @@ internal fun BookEntity.toLibraryBook(): LibraryBook = LibraryBook(
     chapterIndex = chapterIndex,
     charOffset = charOffset,
     contentHash = contentHash,
+    updatedAt = updatedAt,
 )
 
 /**
@@ -329,6 +330,46 @@ class LibraryViewModel(
             _state.update { current -> current.copy(isImporting = false, importStatus = status) }
             outcome.getOrNull()?.let { report ->
                 warmImportedReaderCaches(report.imported)
+            }
+        }
+    }
+
+    /**
+     * Imports the selected SAF document URIs and opens the first resulting
+     * book in the reader. Used by ConiReader's standalone file picker.
+     */
+    fun importAndOpenBooks(uris: List<Uri>) {
+        val importer = bookImporter
+        if (uris.isEmpty()) return
+        if (importer == null) {
+            _state.update { it.copy(importStatus = "导入器未初始化") }
+            return
+        }
+        viewModelScope.launch {
+            val outcome = runCatching { importer.importUris(uris) }
+            refreshNow()
+            outcome.onSuccess { report ->
+                val importedId = report.imported.firstOrNull()?.bookId
+                val targetId = importedId ?: report.skipped.firstNotNullOfOrNull { skipped ->
+                    val hash = skipped.contentHash ?: return@firstNotNullOfOrNull null
+                    withContext(ioDispatcher) {
+                        database.bookDao().getAllIncludingDeleted()
+                            .firstOrNull { it.contentHash == hash && !it.isDeleted }
+                            ?.bookId
+                    }
+                }
+                if (targetId != null) {
+                    openBookInReader(targetId.toULong())
+                } else {
+                    val reason = report.failed.firstOrNull()?.message
+                        ?: if (report.unsupportedCount > 0) "不支持的电子书格式" else "导入失败"
+                    _state.update { it.copy(importStatus = reason) }
+                }
+            }
+            outcome.onFailure { error ->
+                _state.update {
+                    it.copy(importStatus = "导入失败：${error.message ?: error.javaClass.simpleName}")
+                }
             }
         }
     }

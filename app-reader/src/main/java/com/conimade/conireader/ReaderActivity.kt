@@ -1,5 +1,6 @@
 package com.conimade.conireader
 
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -8,7 +9,9 @@ import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +74,7 @@ class ReaderActivity : ComponentActivity() {
     private var eventBus: LibraryEventBus? = null
     private var initialBookId by mutableStateOf<ULong?>(null)
     private var hostReady by mutableStateOf(false)
+    private var startupError by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -91,6 +96,16 @@ class ReaderActivity : ComponentActivity() {
                             initialBookId = initialBookId,
                             onProgressChanged = { state -> pushProgress(state) },
                         )
+                    } else if (startupError != null) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(text = "阅读器启动失败", style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(8.dp))
+                            Text(text = startupError ?: "", style = MaterialTheme.typography.bodySmall)
+                        }
                     } else {
                         Box(
                             modifier = Modifier.fillMaxSize(),
@@ -103,35 +118,50 @@ class ReaderActivity : ComponentActivity() {
             }
         }
         lifecycleScope.launch {
-            val prepared = withContext(Dispatchers.IO) {
-                val database = sharedDatabase(applicationContext)
-                val bus = sharedEventBus()
-                val contentStore = sharedContentStore(applicationContext)
-                val runtime = sharedRuntime(applicationContext, bus)
-                val importer = sharedImporter(applicationContext, database, runtime)
-                val bookId = prepareSharedBook(intent, database, contentStore, importer)
-                PreparedDependencies(database, bus, contentStore, runtime, importer, bookId)
-            }
-            val factory = object : ViewModelProvider.Factory {
-                @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    require(modelClass.isAssignableFrom(LibraryViewModel::class.java)) {
-                        "Unknown ViewModel class: ${modelClass.name}"
-                    }
-                    return LibraryViewModel(
-                        database = prepared.database,
-                        runtime = prepared.runtime,
-                        eventBus = prepared.eventBus,
-                        bookImporter = prepared.importer,
-                        contentStore = prepared.contentStore,
-                        readerCacheDir = File(applicationContext.cacheDir, "reader"),
-                    ) as T
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val database = sharedDatabase(applicationContext)
+                    val bus = sharedEventBus()
+                    val contentStore = sharedContentStore(applicationContext)
+                    val runtime = sharedRuntime(applicationContext, bus)
+                    val importer = sharedImporter(applicationContext, database, runtime)
+                    val bookId = prepareSharedBook(intent, database, contentStore, importer)
+                    PreparedDependencies(database, bus, contentStore, runtime, importer, bookId)
                 }
             }
-            eventBus = prepared.eventBus
-            initialBookId = prepared.initialBookId
-            viewModel = ViewModelProvider(this@ReaderActivity, factory)[LibraryViewModel::class.java]
-            hostReady = true
+            result.fold(
+                onSuccess = { prepared ->
+                    runCatching {
+                        val factory = object : ViewModelProvider.Factory {
+                            @Suppress("UNCHECKED_CAST")
+                            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                                require(modelClass.isAssignableFrom(LibraryViewModel::class.java)) {
+                                    "Unknown ViewModel class: ${modelClass.name}"
+                                }
+                                return LibraryViewModel(
+                                    database = prepared.database,
+                                    runtime = prepared.runtime,
+                                    eventBus = prepared.eventBus,
+                                    bookImporter = prepared.importer,
+                                    contentStore = prepared.contentStore,
+                                    readerCacheDir = File(applicationContext.cacheDir, "reader"),
+                                ) as T
+                            }
+                        }
+                        eventBus = prepared.eventBus
+                        initialBookId = prepared.initialBookId
+                        viewModel = ViewModelProvider(this@ReaderActivity, factory)[LibraryViewModel::class.java]
+                        hostReady = true
+                    }.onFailure { error ->
+                        Log.e("ConiReader", "reader host setup failed", error)
+                        startupError = error.message ?: error.javaClass.simpleName
+                    }
+                },
+                onFailure = { error ->
+                    Log.e("ConiReader", "reader startup failed", error)
+                    startupError = error.message ?: error.javaClass.simpleName
+                },
+            )
         }
     }
 
@@ -366,6 +396,17 @@ private fun ReaderOnlyHost(
     onProgressChanged: (LibraryViewModelState) -> Unit,
 ) {
     val state by viewModel.state.collectAsState()
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uris = BookImporter.extractUris(result.data)
+            if (uris.isNotEmpty()) viewModel.importAndOpenBooks(uris)
+        }
+    }
+    val pickLocalBook: () -> Unit = remember(filePicker) {
+        { filePicker.launch(BookImporter.createImportFilesIntent()) }
+    }
     LaunchedEffect(viewModel) { viewModel.refreshNow() }
     // Open the requested book immediately instead of waiting for the full
     // library refresh; the reader shows its parchment loading state right away.
@@ -373,15 +414,6 @@ private fun ReaderOnlyHost(
         val target = initialBookId?.takeIf { it != 0uL }
         if (target != null && viewModel.state.value.readerSession == null) {
             viewModel.openBookInReader(target)
-        }
-    }
-    LaunchedEffect(state.books, initialBookId) {
-        if (initialBookId == null && state.readerSession == null) {
-            val recent = state.books
-                .filter { it.status == "READING" || it.status == "FINISHED" || it.progress > 0.0 }
-                .sortedByDescending { it.progress }
-            val target = recent.firstOrNull()?.id
-            if (target != null) viewModel.openBookInReader(target)
         }
     }
     val session = state.readerSession
@@ -432,26 +464,62 @@ private fun ReaderOnlyHost(
             },
         )
     } else {
+        val recent = remember(state.books) {
+            state.books
+                .filter {
+                    it.status == "READING" || it.status == "FINISHED" || it.progress > 0.0
+                }
+                .sortedWith(
+                    compareByDescending<com.vplib.ui.library3d.LibraryBook> { it.updatedAt }
+                        .thenByDescending { it.id },
+                )
+                .take(20)
+        }
         Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
             Text(text = "ConiReader 最近阅读", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(12.dp))
-            if (state.books.isEmpty()) {
-                Text(text = "书库为空。请先从 ConiLibrary 打开书籍，或将电子书导入图书库。")
-            }
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                items(state.books, key = { it.id }) { book ->
-                    TextButton(
-                        onClick = { viewModel.openBookInReader(book.id) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(horizontalAlignment = Alignment.Start) {
-                            Text(text = book.title, style = MaterialTheme.typography.bodyLarge)
-                            Text(
-                                text = "${(book.progress.coerceIn(0.0, 1.0) * 100).toInt()}% · ${book.status}",
-                                style = MaterialTheme.typography.labelSmall,
-                            )
+            if (recent.isEmpty()) {
+                Text(
+                    text = "暂无最近阅读记录",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(12.dp))
+                TextButton(
+                    onClick = pickLocalBook,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(text = "请直接点开一本书进行阅读")
+                }
+            } else {
+                Text(
+                    text = "最近阅读（最多 20 本）",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Spacer(Modifier.height(4.dp))
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(recent, key = { it.id.toString() }) { book ->
+                        TextButton(
+                            onClick = { viewModel.openBookInReader(book.id) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(horizontalAlignment = Alignment.Start) {
+                                Text(text = book.title, style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    text = "${(book.progress.coerceIn(0.0, 1.0) * 100).toInt()}% · ${book.status}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
                         }
                     }
+                }
+                TextButton(
+                    onClick = pickLocalBook,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(text = "打开本地电子书…")
                 }
             }
         }

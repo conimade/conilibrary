@@ -62,6 +62,7 @@ data class LibraryBook(
     val chapterIndex: Int = 0,
     val charOffset: Int = 0,
     val contentHash: String = "",
+    val updatedAt: Long = 0L,
 ) {
     val hasSpineRibbon: Boolean
         get() = ribbonFlags() != 0
