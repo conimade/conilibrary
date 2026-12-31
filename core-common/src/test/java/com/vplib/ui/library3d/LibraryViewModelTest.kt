@@ -20,6 +20,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.vplib.data.db.AppDatabase
 import com.vplib.data.db.BookEntity
 import com.vplib.data.parser.CategoryClassifier
+import com.vplib.data.parser.ReaderPage
 import com.vplib.ui.reader.ReaderHandle
 import com.vplib.ui.reader.ReaderNoteStyle
 import com.vplib.ui.reader.ReaderRect
@@ -477,6 +478,69 @@ class LibraryViewModelTest {
         assertTrue(101uL in viewModel.state.value.pinnedBookIds)
         assertEquals(setOf(101uL), viewModel.state.value.ribbonBookIds)
     }
+
+    @Test
+    fun freshOpenSkipsLeadingBlankPagesAndLandsOnFirstReadablePage() {
+        val pages = listOf(
+            blankPage(chapterIndex = 0),
+            blankPage(chapterIndex = 1),
+            textPage(chapterIndex = 2, text = "封面", blocks = listOf(readerBlock("image"))),
+            textPage(chapterIndex = 3, text = "第一章"),
+        )
+
+        assertEquals(2, findReadableReaderPageIndex(pages, 0))
+    }
+
+    @Test
+    fun savedPositionOnReadablePageIsPreserved() {
+        val pages = listOf(
+            blankPage(chapterIndex = 0),
+            textPage(chapterIndex = 1, text = "第一章"),
+            textPage(chapterIndex = 2, text = "第二章"),
+        )
+
+        assertEquals(2, findReadableReaderPageIndex(pages, 2))
+    }
+
+    @Test
+    fun blankSavedPageFallsBackToPreviousReadablePageWhenNoNextExists() {
+        val pages = listOf(
+            textPage(chapterIndex = 0, text = "最后一章正文"),
+            ReaderPage(
+                chapterIndex = 1,
+                startCharOffset = 0,
+                chapterTitle = "空页",
+                text = "",
+                blocks = listOf(readerBlock("divider")),
+            ),
+        )
+
+        assertEquals(0, findReadableReaderPageIndex(pages, 1))
+    }
+
+    private fun blankPage(chapterIndex: Int) = ReaderPage(
+        chapterIndex = chapterIndex,
+        startCharOffset = 0,
+        chapterTitle = "空白",
+        text = "",
+        blocks = emptyList(),
+    )
+
+    private fun textPage(chapterIndex: Int, text: String, blocks: List<com.vplib.data.parser.ReaderBlock> = emptyList()) =
+        ReaderPage(
+            chapterIndex = chapterIndex,
+            startCharOffset = 0,
+            chapterTitle = "第${chapterIndex + 1}章",
+            text = text,
+            blocks = blocks,
+        )
+
+    private fun readerBlock(kind: String) = com.vplib.data.parser.ReaderBlock(
+        kind = kind,
+        spans = if (kind == "divider") emptyList() else listOf(
+            com.vplib.data.parser.ReaderInlineSpan(text = "封面图"),
+        ),
+    )
 
     private fun decodeMap(bytes: ByteArray): Map<String, Any?> {
         MessagePack.newDefaultUnpacker(bytes).use { unpacker ->

@@ -83,6 +83,39 @@ fun normalizeReadingProgress(progress: Double): Double {
 }
 
 /**
+ * True when a page carries at least one visible text, code, table or image
+ * block. Empty cover/titlepage spine items paginate to contentless pages.
+ */
+internal fun ReaderPage.hasReadableContent(): Boolean {
+    if (blocks.isEmpty()) return text.isNotBlank()
+    return blocks.any { block ->
+        when (block.kind) {
+            "image" -> true
+            "divider" -> false
+            else -> block.text.isNotBlank() || block.spans.any { it.text.isNotBlank() }
+        }
+    }
+}
+
+/**
+ * Resolves the page to show when opening a book: keeps [preferredIndex] when
+ * it has readable content, otherwise prefers the next readable page, then the
+ * previous one, so blank leading pages never trap a fresh open.
+ */
+internal fun findReadableReaderPageIndex(pages: List<ReaderPage>, preferredIndex: Int): Int {
+    if (pages.isEmpty()) return 0
+    val start = preferredIndex.coerceIn(0, pages.lastIndex)
+    if (pages[start].hasReadableContent()) return start
+    for (index in start + 1 until pages.size) {
+        if (pages[index].hasReadableContent()) return index
+    }
+    for (index in start - 1 downTo 0) {
+        if (pages[index].hasReadableContent()) return index
+    }
+    return start
+}
+
+/**
  * Resolves the status written when leaving the reader. Leaving L3 always means
  * the book is at least READING; reaching 100% (or explicit finish) marks it
  * FINISHED so the spine switches to the gold ribbon/glow presentation.
@@ -516,11 +549,16 @@ class LibraryViewModel(
                 onSuccess = { layout ->
                     val document = layout.document
                     val pages = layout.pages
-                    val pageIndex = findReaderPageIndex(
+                    val preferredPageIndex = findReaderPageIndex(
                         pages = pages,
                         chapterIndex = session.chapterIndex,
                         charOffset = session.charOffset,
                     )
+                    // Many EPUBs start with empty cover/titlepage spine items
+                    // that paginate to contentless pages. On a fresh open (or
+                    // whenever the saved anchor lands on a blank page) jump
+                    // forward, then backward, to the first readable page.
+                    val pageIndex = findReadableReaderPageIndex(pages, preferredPageIndex)
                     val page = pages.getOrNull(pageIndex)
                     current.copy(
                         readerDocument = document,
