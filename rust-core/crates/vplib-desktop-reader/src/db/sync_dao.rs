@@ -895,6 +895,31 @@ impl Database {
         Ok(books)
     }
 
+    /// Streams the most recently read active books (at most `limit`) using a
+    /// single indexed SQL query. Rows are yielded in recency order without
+    /// loading the whole library into memory.
+    pub fn load_recent_books_streaming<F>(
+        &self,
+        limit: usize,
+        mut on_book: F,
+    ) -> Result<(), DbError>
+    where
+        F: FnMut(BookEntity),
+    {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM books \
+             WHERE is_deleted = 0 \
+               AND (status = 'READING' OR status = 'FINISHED' OR progress > 0.0) \
+             ORDER BY updated_at DESC, book_id ASC \
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], BookEntity::from_row)?;
+        for row in rows {
+            on_book(row?);
+        }
+        Ok(())
+    }
+
     /// Loads every book row including soft-deleted tombstones, used by the
     /// importer to guarantee duplicate content is never re-inserted.
     pub fn load_all_books_including_deleted(&self) -> Result<Vec<BookEntity>, DbError> {

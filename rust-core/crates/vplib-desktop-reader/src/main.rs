@@ -27,14 +27,16 @@ use egui::{Align2, Color32, Context, Frame, RichText};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use db::{BookEntity, Database};
 use gpu_host::GpuHost;
 use importer::{book_id_from_hash, managed_book_path, EbookFormat};
-use ui::reader_hud::{ReaderHud, ReaderSettingsStore};
+use ui::reader_hud::{
+    build_reader_session, ReaderError, ReaderHud, ReaderSession, ReaderSettingsStore,
+};
 use ui::{paths, persist_reading_progress, unix_time_ms};
 use vplib_common::BookOpenUri;
 use window_state::{
@@ -48,6 +50,21 @@ pub const WRITE_DEBOUNCE: Duration = Duration::from_secs(2);
 pub const RECENT_LIMIT: usize = 20;
 
 const READER_DEVICE_ID: &str = "conireader-desktop";
+
+/// Number of recent rows delivered per background batch so the window can
+/// repaint progressively while SQLite streams results.
+const RECENT_BATCH_SIZE: usize = 4;
+
+/// Background work results delivered to the winit event loop without ever
+/// blocking the UI thread.
+enum UserEvent {
+    /// A batch of recent books, streamed in recency order.
+    RecentBatch(Vec<BookEntity>),
+    /// The opened shared database (or an error message).
+    DatabaseReady(Result<Database, String>),
+    /// A book finished parsing and paginating on a worker thread.
+    BookReady(i64, Result<ReaderSession, ReaderError>),
+}
 
 /// Parsed command line request.
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +176,41 @@ fn atomic_copy(source: &Path, destination: &Path) -> Result<(), String> {
     })
 }
 
+/// Opens the shared database and streams the recent-reading rows on a
+/// background thread. Nothing in this function touches the UI thread.
+fn spawn_initial_load(proxy: EventLoopProxy<UserEvent>) {
+    std::thread::Builder::new()
+        .name("conireader-db-load".to_owned())
+        .spawn(move || {
+            let mut database = match Database::open_default() {
+                Ok(database) => database,
+                Err(error) => {
+                    eprintln!("[ConiReader] failed to open shared database: {error}");
+                    let _ = proxy.send_event(UserEvent::DatabaseReady(Err(error.to_string())));
+                    return;
+                }
+            };
+            // ConiReader queues bookmark mutations and flushes after 2 s.
+            database.begin_deferred_bookmark_writes();
+            let mut batch: Vec<BookEntity> = Vec::with_capacity(RECENT_BATCH_SIZE);
+            let result = database.load_recent_books_streaming(RECENT_LIMIT, |book| {
+                batch.push(book);
+                if batch.len() >= RECENT_BATCH_SIZE {
+                    let chunk = std::mem::take(&mut batch);
+                    let _ = proxy.send_event(UserEvent::RecentBatch(chunk));
+                }
+            });
+            if !batch.is_empty() {
+                let _ = proxy.send_event(UserEvent::RecentBatch(batch));
+            }
+            if let Err(error) = result {
+                eprintln!("[ConiReader] failed to stream recent books: {error}");
+            }
+            let _ = proxy.send_event(UserEvent::DatabaseReady(Ok(database)));
+        })
+        .ok();
+}
+
 struct ConiReaderApp {
     started: Instant,
     window: Option<Arc<Window>>,
@@ -169,7 +221,15 @@ struct ConiReaderApp {
     winit_state: Option<egui_winit::State>,
     renderer: Option<egui_wgpu::Renderer>,
     hud: ReaderHud,
-    database: Database,
+    /// Opened on a worker thread; `None` while startup is still loading.
+    database: Option<Database>,
+    /// Event-loop proxy used by background loaders to stream results back.
+    proxy: EventLoopProxy<UserEvent>,
+    /// True until the initial background database/recent load completes.
+    recent_loading: bool,
+    database_error: Option<String>,
+    /// True while a book is being parsed/paginated on a worker thread.
+    opening_book: bool,
     device_id: String,
     books_dir: PathBuf,
     pending_launch: Option<LaunchRequest>,
@@ -193,8 +253,8 @@ impl ConiReaderApp {
         store: WindowStateStore,
         launch: LaunchRequest,
         started: Instant,
+        proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self, Box<dyn Error>> {
-        let database = Database::open_default()?;
         let mut hud = ReaderHud::new()
             .with_reader_cache_dir(paths::default_reader_cache_dir());
         hud.attach_settings_store(ReaderSettingsStore::new(
@@ -202,14 +262,15 @@ impl ConiReaderApp {
         ));
         let context = Context::default();
         context.set_visuals(egui::Visuals::light());
-        let initial_font_family = hud.font_family().map(str::to_owned);
-        ui::reader_hud::install_reader_fonts(&context, initial_font_family.as_deref());
-        hud.mark_reader_fonts_installed(initial_font_family.as_deref());
+        // Load only a small system CJK face for the recent-reading UI first.
+        // The bundled WenJin reader fonts are installed lazily on the first
+        // book draw, so standalone startup does not read ~57 MB of fonts.
+        ui::reader_hud::install_startup_ui_fonts(&context);
         eprintln!(
-            "[ConiReader] CJK fonts ready in {} ms",
+            "[ConiReader] startup UI font ready in {} ms",
             started.elapsed().as_millis()
         );
-        let mut app = Self {
+        let app = Self {
             started,
             window: None,
             state: state.sanitized(),
@@ -219,7 +280,11 @@ impl ConiReaderApp {
             winit_state: None,
             renderer: None,
             hud,
-            database,
+            database: None,
+            proxy,
+            recent_loading: true,
+            database_error: None,
+            opening_book: false,
             device_id: READER_DEVICE_ID.to_owned(),
             books_dir: default_books_dir(),
             pending_launch: Some(launch),
@@ -235,9 +300,10 @@ impl ConiReaderApp {
             bookmark_dirty_since: None,
             first_frame_logged: false,
         };
-        // ConiReader queues bookmark mutations and flushes after 2 s.
-        app.database.begin_deferred_bookmark_writes();
-        app.reload_recent();
+        // Open SQLite and stream the recent list off the UI thread. The
+        // window appears immediately with a loading state, then fills in as
+        // batches arrive via the event-loop proxy.
+        spawn_initial_load(app.proxy.clone());
         Ok(app)
     }
 
@@ -245,7 +311,10 @@ impl ConiReaderApp {
         let mut attributes = Window::default_attributes()
             .with_title("ConiReader · 纯阅读软件")
             .with_inner_size(self.state.logical_size())
-            .with_min_inner_size(WindowState::minimum_logical_size());
+            .with_min_inner_size(WindowState::minimum_logical_size())
+            // Stay hidden until the first frame is rendered and presented so
+            // Windows never flashes a blank white client area on startup.
+            .with_visible(false);
         let saved_on_monitor = match (self.state.x, self.state.y) {
             (Some(x), Some(y)) => event_loop.available_monitors().any(|monitor| {
                 let pos = monitor.position();
@@ -304,24 +373,16 @@ impl ConiReaderApp {
     }
 
     /// Reloads the recent-reading list (active books with reading progress,
-    /// newest first, at most [`RECENT_LIMIT`]).
+    /// newest first, at most [`RECENT_LIMIT`]). Uses a single LIMIT query
+    /// instead of loading the whole library.
     fn reload_recent(&mut self) {
-        match self.database.load_books() {
-            Ok(mut books) => {
-                books.retain(|book| {
-                    !book.is_deleted
-                        && (book.status == "READING"
-                            || book.status == "FINISHED"
-                            || book.progress > 0.0)
-                });
-                books.sort_by(|a, b| {
-                    b.updated_at
-                        .cmp(&a.updated_at)
-                        .then_with(|| a.book_id.cmp(&b.book_id))
-                });
-                books.truncate(RECENT_LIMIT);
-                self.recent = books;
-            }
+        let Some(database) = self.database.as_ref() else {
+            self.recent.clear();
+            return;
+        };
+        let mut books = Vec::with_capacity(RECENT_LIMIT);
+        match database.load_recent_books_streaming(RECENT_LIMIT, |book| books.push(book)) {
+            Ok(()) => self.recent = books,
             Err(error) => {
                 eprintln!("[ConiReader] failed to load recent books: {error}");
                 self.recent.clear();
@@ -337,8 +398,11 @@ impl ConiReaderApp {
             return;
         };
         let now_ms = unix_time_ms();
+        let Some(database) = self.database.as_mut() else {
+            return;
+        };
         match persist_reading_progress(
-            &mut self.database,
+            database,
             &self.device_id,
             summary.book_id,
             summary.chapter_index.min(i32::MAX as usize) as i32,
@@ -370,8 +434,10 @@ impl ConiReaderApp {
 
     fn flush_bookmarks_now(&mut self) {
         self.bookmark_dirty_since = None;
-        if let Err(error) = self.database.flush_deferred_bookmark_writes() {
-            eprintln!("[ConiReader] warning: failed to flush bookmarks: {error}");
+        if let Some(database) = self.database.as_mut() {
+            if let Err(error) = database.flush_deferred_bookmark_writes() {
+                eprintln!("[ConiReader] warning: failed to flush bookmarks: {error}");
+            }
         }
     }
 
@@ -419,6 +485,10 @@ impl ConiReaderApp {
     /// shared database (only when missing) and copied into the managed books
     /// directory without modifying the source file.
     fn open_path(&mut self, file: &Path, requested_id: Option<i64>, notice: Option<String>) {
+        if self.opening_book {
+            self.notice = Some("正在打开书籍，请稍候…".to_owned());
+            return;
+        }
         if self.hud.is_active() {
             self.save_progress_now();
             self.flush_bookmarks_now();
@@ -446,12 +516,15 @@ impl ConiReaderApp {
             }
         };
         let now_ms = unix_time_ms();
+        let Some(database) = self.database.as_mut() else {
+            self.notice = Some("书库正在加载，请稍候…".to_owned());
+            return;
+        };
         let existing = match requested_id {
-            Some(id) if self.database.load_book(id).ok().flatten().is_some() => {
-                self.database.load_book(id).ok().flatten()
+            Some(id) if database.load_book(id).ok().flatten().is_some() => {
+                database.load_book(id).ok().flatten()
             }
-            _ => self
-                .database
+            _ => database
                 .load_books()
                 .unwrap_or_default()
                 .into_iter()
@@ -475,13 +548,13 @@ impl ConiReaderApp {
                     ..BookEntity::default()
                 };
                 // Avoid id collisions with an unrelated hash.
-                while let Ok(Some(conflict)) = self.database.load_book(book.book_id) {
+                while let Ok(Some(conflict)) = database.load_book(book.book_id) {
                     if conflict.content_hash == hash {
                         break;
                     }
                     book.book_id = book.book_id.wrapping_add(1).max(1);
                 }
-                if let Err(error) = self.database.upsert_book(&book, &self.device_id, now_ms) {
+                if let Err(error) = database.upsert_book(&book, &self.device_id, now_ms) {
                     let message = format!("登记外部书籍失败：{error}");
                     self.notice = Some(message.clone());
                     self.hud.report_error(message);
@@ -499,22 +572,57 @@ impl ConiReaderApp {
                 return;
             }
         }
-        if let Err(error) = self.hud.open_book(book.book_id, &self.books_dir, &self.database) {
+        let book_id = book.book_id;
+        let title = book.title.clone();
+        let context = match self.hud.begin_open_book(book_id, &self.books_dir, database) {
+            Ok(context) => context,
+            Err(error) => {
+                let message = format!("打开书籍失败：{error}");
+                eprintln!("[ConiReader] open failed: {message}");
+                self.notice = Some(message);
+                return;
+            }
+        };
+        // Parse, cache and paginate off the UI thread so the window stays
+        // responsive and keeps repainting while the book loads.
+        self.opening_book = true;
+        self.notice = Some(format!("正在打开《{title}》…"));
+        let proxy = self.proxy.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("conireader-book-open".to_owned())
+            .spawn(move || {
+                let result = build_reader_session(context);
+                let _ = proxy.send_event(UserEvent::BookReady(book_id, result));
+            });
+        if let Err(error) = spawn_result {
+            self.opening_book = false;
             let message = format!("打开书籍失败：{error}");
             eprintln!("[ConiReader] open failed: {message}");
             self.notice = Some(message);
-            return;
         }
-        self.last_anchor = self
-            .hud
-            .session_summary()
-            .map(|summary| (summary.book_id, summary.chapter_index, summary.char_offset));
-        self.progress_dirty_since = None;
-        self.notice = None;
+    }
+
+    /// Opens the native Windows file browser for local ebook selection.
+    fn pick_local_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("选择电子书")
+            .add_filter("电子书", &["epub", "txt", "pdf"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_path(&path, None, None);
     }
 
     fn open_book_by_id(&mut self, book_id: i64) {
-        let Some(book) = self.database.load_book(book_id).ok().flatten() else {
+        let book = match self.database.as_ref() {
+            Some(database) => database.load_book(book_id).ok().flatten(),
+            None => {
+                self.notice = Some("书库正在加载，请稍候…".to_owned());
+                return;
+            }
+        };
+        let Some(book) = book else {
             self.notice = Some(format!("未找到图书 {book_id}"));
             return;
         };
@@ -550,8 +658,10 @@ impl ConiReaderApp {
         if self.hud.take_exit_requested() {
             self.close_current_book();
         }
-        if let Some(book_id) = self.open_request.take() {
-            self.open_book_by_id(book_id);
+        if self.database.is_some() && !self.opening_book {
+            if let Some(book_id) = self.open_request.take() {
+                self.open_book_by_id(book_id);
+            }
         }
 
         let (Some(gpu), Some(renderer), Some(winit_state)) = (
@@ -563,18 +673,43 @@ impl ConiReaderApp {
         };
         let raw_input = winit_state.take_egui_input(window);
         let context = self.context.clone();
+        if self.hud.is_active() {
+            // Load bundled reader fonts lazily, before the egui pass starts.
+            self.hud.ensure_reader_fonts(&context);
+        }
         let recent = self.recent.clone();
         let notice = self.notice.clone();
-        let mut open_id: Option<i64> = None;
+        let recent_loading = self.recent_loading;
+        let database_error = self.database_error.clone();
+        let mut recent_action: Option<RecentAction> = None;
         let full_output = context.run(raw_input, |ui_ctx| {
             if self.hud.is_active() {
-                self.hud.draw(ui_ctx, &mut self.database, &self.device_id);
+                if let Some(database) = self.database.as_mut() {
+                    self.hud.draw(ui_ctx, database, &self.device_id);
+                } else {
+                    recent_action = draw_recent_card_ui(
+                        ui_ctx,
+                        &recent,
+                        notice.as_deref(),
+                        recent_loading,
+                        database_error.as_deref(),
+                    );
+                }
             } else {
-                open_id = draw_recent_card_ui(ui_ctx, &recent, notice.as_deref());
+                recent_action = draw_recent_card_ui(
+                    ui_ctx,
+                    &recent,
+                    notice.as_deref(),
+                    recent_loading,
+                    database_error.as_deref(),
+                );
             }
         });
-        if let Some(book_id) = open_id {
-            self.open_request = Some(book_id);
+        let mut pick_file_requested = false;
+        match recent_action {
+            Some(RecentAction::OpenBook(book_id)) => self.open_request = Some(book_id),
+            Some(RecentAction::PickFile) => pick_file_requested = true,
+            None => {}
         }
         if let Some(state) = self.winit_state.as_mut() {
             state.handle_platform_output(window, full_output.platform_output);
@@ -679,6 +814,11 @@ impl ConiReaderApp {
         }
         output_frame.present();
 
+        if pick_file_requested {
+            self.pick_local_file();
+            window.request_redraw();
+        }
+
         let now = Instant::now();
         let debounce_next = [self.progress_dirty_since, self.bookmark_dirty_since]
             .into_iter()
@@ -723,13 +863,12 @@ impl ConiReaderApp {
         if ctrl && matches!(&key, Key::Character(s) if s.eq_ignore_ascii_case("b")) {
             if !event.repeat {
                 let now_ms = unix_time_ms();
-                match self
-                    .hud
-                    .toggle_bookmark(&mut self.database, &self.device_id, now_ms)
-                {
-                    Ok(_) => self.bookmark_dirty_since = Some(Instant::now()),
-                    Err(error) => {
-                        eprintln!("[ConiReader] bookmark toggle failed: {error}");
+                if let Some(database) = self.database.as_mut() {
+                    match self.hud.toggle_bookmark(database, &self.device_id, now_ms) {
+                        Ok(_) => self.bookmark_dirty_since = Some(Instant::now()),
+                        Err(error) => {
+                            eprintln!("[ConiReader] bookmark toggle failed: {error}");
+                        }
                     }
                 }
                 window.request_redraw();
@@ -773,7 +912,62 @@ impl ConiReaderApp {
     }
 }
 
-impl ApplicationHandler<()> for ConiReaderApp {
+impl ApplicationHandler<UserEvent> for ConiReaderApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::RecentBatch(batch) => {
+                self.recent.extend(batch);
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+            }
+            UserEvent::DatabaseReady(result) => {
+                self.recent_loading = false;
+                match result {
+                    Ok(database) => {
+                        self.database = Some(database);
+                        self.database_error = None;
+                        // Apply any launch target now that the DB is available.
+                        self.process_pending_launch();
+                    }
+                    Err(error) => {
+                        self.database_error = Some(format!("书库加载失败：{error}"));
+                    }
+                }
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+            }
+            UserEvent::BookReady(book_id, result) => {
+                self.opening_book = false;
+                match self.hud.finish_open_book(result) {
+                    Ok(()) => {
+                        eprintln!(
+                            "[ConiReader] book {book_id} ready at {} ms",
+                            self.started.elapsed().as_millis()
+                        );
+                        self.last_anchor = self
+                            .hud
+                            .session_summary()
+                            .map(|summary| {
+                                (summary.book_id, summary.chapter_index, summary.char_offset)
+                            });
+                        self.progress_dirty_since = None;
+                        self.notice = None;
+                    }
+                    Err(error) => {
+                        let message = format!("打开书籍失败：{error}");
+                        eprintln!("[ConiReader] open failed: {message}");
+                        self.notice = Some(message);
+                    }
+                }
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -818,7 +1012,15 @@ impl ApplicationHandler<()> for ConiReaderApp {
                         self.winit_state = Some(winit_state);
                         self.renderer = Some(renderer);
                         self.window = Some(window.clone());
-                        self.process_pending_launch();
+                        // Show the loading/recent UI immediately; the
+                        // database and recent list stream in asynchronously
+                        // via `user_event` and trigger repaints.
+                        self.render_frame(event_loop, &window);
+                        window.set_visible(true);
+                        eprintln!(
+                            "[ConiReader] window shown at {} ms",
+                            self.started.elapsed().as_millis()
+                        );
                         window.request_redraw();
                     }
                     Err(error) => {
@@ -983,14 +1185,21 @@ impl ApplicationHandler<()> for ConiReaderApp {
     }
 }
 
-/// Draws the minimal recent-reading card and returns a clicked book id.
+/// User action emitted by the recent-reading card.
+enum RecentAction {
+    OpenBook(i64),
+    PickFile,
+}
+
+/// Draws the minimal recent-reading card and returns the clicked action.
 fn draw_recent_card_ui(
     ctx: &Context,
     recent: &[BookEntity],
     notice: Option<&str>,
-) -> Option<i64> {
-    let mut open_id: Option<i64> = None;
-    let mut open_now = false;
+    loading: bool,
+    database_error: Option<&str>,
+) -> Option<RecentAction> {
+    let mut action: Option<RecentAction> = None;
     egui::Window::new("最近阅读")
         .collapsible(false)
         .resizable(false)
@@ -1000,30 +1209,74 @@ fn draw_recent_card_ui(
             ui.set_min_width(420.0);
             ui.heading("最近阅读（最多 20 本）");
             ui.add_space(8.0);
-            if recent.is_empty() {
-                ui.label("暂无最近阅读记录。请从 ConiLibrary 触发阅读，或打开本地电子书文件。");
-            }
-            for book in recent {
-                let percent = (book.progress.clamp(0.0, 1.0) * 100.0).round() as i32;
-                let label = format!("{}  ·  {}%", book.title, percent);
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(label).size(15.0))
-                            .min_size(egui::vec2(400.0, 30.0)),
-                    )
-                    .clicked()
-                {
-                    open_id = Some(book.book_id);
+            if let Some(error) = database_error {
+                ui.label(RichText::new(error).color(Color32::from_rgb(180, 40, 40)));
+            } else if recent.is_empty() {
+                if loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在加载最近阅读…");
+                    });
+                } else {
+                    ui.label("暂无最近阅读记录");
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("请直接点开一本书进行阅读").size(16.0),
+                            )
+                            .min_size(egui::vec2(400.0, 36.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(RecentAction::PickFile);
+                    }
+                }
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(480.0)
+                    .show(ui, |ui| {
+                        for book in recent {
+                            let percent =
+                                (book.progress.clamp(0.0, 1.0) * 100.0).round() as i32;
+                            let label = format!("{}  ·  {}%", book.title, percent);
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(label).size(15.0))
+                                        .min_size(egui::vec2(400.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(RecentAction::OpenBook(book.book_id));
+                            }
+                        }
+                        if loading {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("正在加载…");
+                            });
+                        }
+                    });
+                if !loading {
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("打开本地电子书…").size(14.0))
+                                .min_size(egui::vec2(400.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(RecentAction::PickFile);
+                    }
                 }
             }
             if let Some(notice) = notice {
                 ui.add_space(8.0);
                 ui.label(RichText::new(notice).color(Color32::from_rgb(180, 40, 40)));
-                open_now = true;
             }
         });
-    let _ = open_now;
-    open_id
+    action
 }
 
 fn main() {
@@ -1045,8 +1298,9 @@ fn main() {
 fn run(launch: LaunchRequest, started: Instant) -> Result<(), Box<dyn Error>> {
     let store = WindowStateStore::new(default_state_path());
     let state = store.load();
-    let event_loop = EventLoop::<()>::with_user_event().build()?;
-    let mut app = ConiReaderApp::new(state, store, launch, started)?;
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let mut app = ConiReaderApp::new(state, store, launch, started, proxy)?;
     event_loop.run_app(&mut app)?;
     Ok(())
 }

@@ -148,6 +148,31 @@ fn resolve_reader_font(family: &str) -> Option<crate::platform::win_fonts::Syste
     crate::platform::win_fonts::SystemFontCatalog::load().select_family(family)
 }
 
+/// Installs a lightweight system CJK font for the startup/recent-reading UI.
+/// This avoids loading the ~57 MB bundled reader fonts until a book page is
+/// actually opened, cutting cold-start time and eliminating the white window.
+pub fn install_startup_ui_fonts(ctx: &Context) {
+    let mut definitions = FontDefinitions::default();
+    if let Some(font) = crate::load_fast_system_cjk_font(Instant::now())
+        .or_else(crate::platform::win_fonts::load_system_cjk_font)
+    {
+        let mut data = FontData::from_owned(font.data);
+        data.index = font.face_index;
+        let name = "conireader-startup-ui-cjk".to_owned();
+        definitions
+            .font_data
+            .insert(name.clone(), Arc::new(data));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            definitions
+                .families
+                .entry(family)
+                .or_default()
+                .push(name.clone());
+        }
+    }
+    ctx.set_fonts(definitions);
+}
+
 /// Installs bundled WenJin Mincho for egui chrome plus an optional installed
 /// system family as the dominant face of the dedicated reader page font
 /// family. Missing/corrupt selections fall back to bundled WenJin.
@@ -347,7 +372,7 @@ struct PagePanDrag {
     start_pan: Vec2,
 }
 
-struct ReaderSession {
+pub struct ReaderSession {
     book_id: i64,
     title: String,
     book: Arc<PaginatorBook>,
@@ -602,6 +627,139 @@ impl Default for ReaderHud {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Owned, `Send` inputs for background book parsing/pagination.
+pub struct ReaderOpenContext {
+    book_id: i64,
+    book: crate::db::BookEntity,
+    notes: Vec<NoteEntity>,
+    bookmarks: Vec<BookmarkEntity>,
+    books_dir: PathBuf,
+    reader_cache_dir: PathBuf,
+    viewport: [f32; 2],
+    settings: ReaderSettings,
+}
+
+/// Parses and paginates a book from a [`ReaderOpenContext`]. This is pure CPU
+/// and file I/O and is safe to run on a worker thread.
+pub fn build_reader_session(context: ReaderOpenContext) -> Result<ReaderSession, ReaderError> {
+    let ReaderOpenContext {
+        book_id,
+        book,
+        notes,
+        bookmarks,
+        books_dir,
+        reader_cache_dir,
+        viewport,
+        settings,
+    } = context;
+    let (path, format) = find_managed_book(&books_dir, &book.content_hash).ok_or_else(|| {
+        ReaderError::Message(format!(
+            "书库托管文件中未找到《{}》的正文（哈希 {}）",
+            book.title, book.content_hash
+        ))
+    })?;
+    if format == EbookFormat::Pdf {
+        return Err(ReaderError::Message(
+            "PDF 阅读视图正在 WinRT 栅格化桥接中，暂不支持文本批注排版".to_owned(),
+        ));
+    }
+    let loaded = load_book_cached(&path, &book.content_hash, &reader_cache_dir).map_err(|error| {
+        ReaderError::Message(match format {
+            EbookFormat::Epub => format!("EPUB 解析失败：{error}"),
+            _ => format!("正文解析失败：{error}"),
+        })
+    })?;
+    let mut image_sources = std::collections::HashMap::new();
+    let mut chapters = Vec::with_capacity(loaded.chapters.len());
+    for (chapter_index, chapter) in loaded.chapters.iter().enumerate() {
+        let mut chapter_image_sizes = std::collections::HashMap::new();
+        for block in &chapter.blocks {
+            let vplib_reader::SemanticBlock::Image { src, .. } = block else {
+                continue;
+            };
+            let archive_path = resolve_chapter_resource(&chapter.href, src);
+            if let Some(dimensions) = loaded.image_sizes.get(&archive_path) {
+                chapter_image_sizes.insert(src.clone(), *dimensions);
+            }
+            let key = image_texture_key(chapter_index, src);
+            if image_sources.contains_key(&key) {
+                continue;
+            }
+            if let Some(resource) = loaded.resources.get(&archive_path) {
+                image_sources.insert(key, resource.clone());
+            }
+        }
+        chapters.push(ChapterContent {
+            title: chapter.title.clone(),
+            blocks: chapter.blocks.clone(),
+            start_char_offset: chapter.start_char_offset,
+            end_char_offset: chapter.end_char_offset,
+            image_sizes: chapter_image_sizes,
+        });
+    }
+    let paginator_book = PaginatorBook::new(chapters);
+    if paginator_book.chapter_count() == 0 {
+        return Err(ReaderError::Message(format!(
+            "《{}》没有可排版的正文内容",
+            book.title
+        )));
+    }
+    let mut chapter_index = (book.chapter_index.max(0) as usize)
+        .min(paginator_book.chapter_count().saturating_sub(1));
+    // Many EPUBs start with an empty cover/titlepage spine item. Opening
+    // there shows a blank page that looks like the reader failed, so skip
+    // contentless chapters (preferring forward) before paginating.
+    if !chapter_has_readable_content(&paginator_book.chapters[chapter_index]) {
+        let forward = (chapter_index + 1..paginator_book.chapter_count())
+            .find(|index| chapter_has_readable_content(&paginator_book.chapters[*index]));
+        let backward = (0..chapter_index)
+            .rev()
+            .find(|index| chapter_has_readable_content(&paginator_book.chapters[*index]));
+        if let Some(target) = forward.or(backward) {
+            chapter_index = target;
+        }
+    }
+    let char_offset = if chapter_index == book.chapter_index.max(0) as usize {
+        book.char_offset.max(0) as u64
+    } else {
+        paginator_book.chapters[chapter_index].start_char_offset
+    };
+    let layout = AdaptiveSpreadLayout::new(viewport[0], viewport[1], DEFAULT_READER_FONT_SIZE)
+        .with_blank_lines(
+            settings.top_blank_lines,
+            settings.bottom_blank_lines,
+        );
+    let book_arc = Arc::new(paginator_book);
+    let measurer = settings
+        .font_family
+        .as_deref()
+        .and_then(resolve_reader_font)
+        .map(|font| TextMeasurer::with_custom_font(font.family, font.data))
+        .unwrap_or_else(TextMeasurer::shared);
+    let paginator = Paginator::open_with_measurer(
+        book_arc.clone(),
+        layout.layout_config().clone(),
+        ReadingAnchor::new(chapter_index, char_offset),
+        measurer,
+    );
+    Ok(ReaderSession {
+        book_id,
+        title: book.title,
+        book: book_arc,
+        paginator,
+        layout,
+        theme: ReaderTheme::parchment(),
+        notes,
+        bookmarks,
+        selection: None,
+        editing_note: None,
+        notice: None,
+        code_pan_x: 0.0,
+        code_pan_drag: None,
+        image_sources,
+    })
 }
 
 impl ReaderHud {
@@ -932,14 +1090,15 @@ impl ReaderHud {
         self.active_book_id() != Some(book_id) && self.last_open_book_id != Some(book_id)
     }
 
-    /// Opens a book from the managed library directory and restores reading
-    /// position, notes and bookmarks.
-    pub fn open_book(
+    /// Prepares all owned inputs needed to parse and paginate a book on a
+    /// background thread. Database reads happen here (fast), while the heavy
+    /// EPUB/TXT parsing and pagination happen in [`build_reader_session`].
+    pub fn begin_open_book(
         &mut self,
         book_id: i64,
         books_dir: &Path,
         database: &Database,
-    ) -> Result<(), ReaderError> {
+    ) -> Result<ReaderOpenContext, ReaderError> {
         self.last_open_book_id = Some(book_id);
         self.error = None;
         self.status = None;
@@ -951,7 +1110,46 @@ impl ReaderHud {
         self.menu_visible = false;
         self.settings_visible = false;
         self.reset_zoom_view();
-        match self.open_book_inner(book_id, books_dir, database) {
+        let result = (|| {
+            let book = database
+                .load_book(book_id)?
+                .ok_or_else(|| ReaderError::Message(format!("未找到图书 {book_id}")))?;
+            if book.is_deleted {
+                return Err(ReaderError::Message(format!("图书 {} 已删除", book.title)));
+            }
+            let notes: Vec<NoteEntity> = database
+                .load_notes()?
+                .into_iter()
+                .filter(|note| note.book_id == book_id && !note.is_deleted)
+                .collect();
+            let bookmarks: Vec<BookmarkEntity> = database
+                .load_bookmarks()?
+                .into_iter()
+                .filter(|bookmark| bookmark.book_id == book_id && !bookmark.is_deleted)
+                .collect();
+            Ok(ReaderOpenContext {
+                book_id,
+                book,
+                notes,
+                bookmarks,
+                books_dir: books_dir.to_path_buf(),
+                reader_cache_dir: self.reader_cache_dir.clone(),
+                viewport: self.viewport,
+                settings: self.settings.clone(),
+            })
+        })();
+        if let Err(error) = &result {
+            self.error = Some(error.to_string());
+        }
+        result
+    }
+
+    /// Installs a session built on a background thread.
+    pub fn finish_open_book(
+        &mut self,
+        result: Result<ReaderSession, ReaderError>,
+    ) -> Result<(), ReaderError> {
+        match result {
             Ok(mut session) => {
                 session.layout.set_code_layout(
                     &session.paginator,
@@ -969,140 +1167,17 @@ impl ReaderHud {
         }
     }
 
-    fn open_book_inner(
-        &self,
+    /// Opens a book from the managed library directory and restores reading
+    /// position, notes and bookmarks synchronously.
+    pub fn open_book(
+        &mut self,
         book_id: i64,
         books_dir: &Path,
         database: &Database,
-    ) -> Result<ReaderSession, ReaderError> {
-        let book = database
-            .load_book(book_id)?
-            .ok_or_else(|| ReaderError::Message(format!("未找到图书 {book_id}")))?;
-        if book.is_deleted {
-            return Err(ReaderError::Message(format!("图书 {} 已删除", book.title)));
-        }
-        let (path, format) = find_managed_book(books_dir, &book.content_hash).ok_or_else(|| {
-            ReaderError::Message(format!(
-                "书库托管文件中未找到《{}》的正文（哈希 {}）",
-                book.title, book.content_hash
-            ))
-        })?;
-        if format == EbookFormat::Pdf {
-            return Err(ReaderError::Message(
-                "PDF 阅读视图正在 WinRT 栅格化桥接中，暂不支持文本批注排版".to_owned(),
-            ));
-        }
-        let loaded = load_book_cached(&path, &book.content_hash, &self.reader_cache_dir)
-            .map_err(|error| {
-                ReaderError::Message(match format {
-                    EbookFormat::Epub => format!("EPUB 解析失败：{error}"),
-                    _ => format!("正文解析失败：{error}"),
-                })
-            })?;
-        let mut image_sources = std::collections::HashMap::new();
-        let mut chapters = Vec::with_capacity(loaded.chapters.len());
-        for (chapter_index, chapter) in loaded.chapters.iter().enumerate() {
-            let mut chapter_image_sizes = std::collections::HashMap::new();
-            for block in &chapter.blocks {
-                let vplib_reader::SemanticBlock::Image { src, .. } = block else {
-                    continue;
-                };
-                let archive_path = resolve_chapter_resource(&chapter.href, src);
-                if let Some(dimensions) = loaded.image_sizes.get(&archive_path) {
-                    chapter_image_sizes.insert(src.clone(), *dimensions);
-                }
-                let key = image_texture_key(chapter_index, src);
-                if image_sources.contains_key(&key) {
-                    continue;
-                }
-                if let Some(resource) = loaded.resources.get(&archive_path) {
-                    image_sources.insert(key, resource.clone());
-                }
-            }
-            chapters.push(ChapterContent {
-                title: chapter.title.clone(),
-                blocks: chapter.blocks.clone(),
-                start_char_offset: chapter.start_char_offset,
-                end_char_offset: chapter.end_char_offset,
-                image_sizes: chapter_image_sizes,
-            });
-        }
-        let paginator_book = PaginatorBook::new(chapters);
-        if paginator_book.chapter_count() == 0 {
-            return Err(ReaderError::Message(format!(
-                "《{}》没有可排版的正文内容",
-                book.title
-            )));
-        }
-        let mut chapter_index = (book.chapter_index.max(0) as usize)
-            .min(paginator_book.chapter_count().saturating_sub(1));
-        // Many EPUBs start with an empty cover/titlepage spine item. Opening
-        // there shows a blank page that looks like the reader failed, so skip
-        // contentless chapters (preferring forward) before paginating.
-        if !chapter_has_readable_content(&paginator_book.chapters[chapter_index]) {
-            let forward = (chapter_index + 1..paginator_book.chapter_count())
-                .find(|index| chapter_has_readable_content(&paginator_book.chapters[*index]));
-            let backward = (0..chapter_index)
-                .rev()
-                .find(|index| chapter_has_readable_content(&paginator_book.chapters[*index]));
-            if let Some(target) = forward.or(backward) {
-                chapter_index = target;
-            }
-        }
-        let char_offset = if chapter_index == book.chapter_index.max(0) as usize {
-            book.char_offset.max(0) as u64
-        } else {
-            paginator_book.chapters[chapter_index].start_char_offset
-        };
-        let layout = AdaptiveSpreadLayout::new(
-            self.viewport[0],
-            self.viewport[1],
-            DEFAULT_READER_FONT_SIZE,
-        )
-        .with_blank_lines(
-            self.settings.top_blank_lines,
-            self.settings.bottom_blank_lines,
-        );
-        let book_arc = Arc::new(paginator_book);
-        let measurer = self
-            .settings
-            .font_family
-            .as_deref()
-            .and_then(resolve_reader_font)
-            .map(|font| TextMeasurer::with_custom_font(font.family, font.data))
-            .unwrap_or_else(TextMeasurer::shared);
-        let paginator = Paginator::open_with_measurer(
-            book_arc.clone(),
-            layout.layout_config().clone(),
-            ReadingAnchor::new(chapter_index, char_offset),
-            measurer,
-        );
-        let notes: Vec<NoteEntity> = database
-            .load_notes()?
-            .into_iter()
-            .filter(|note| note.book_id == book_id && !note.is_deleted)
-            .collect();
-        let bookmarks: Vec<BookmarkEntity> = database
-            .load_bookmarks()?
-            .into_iter()
-            .filter(|bookmark| bookmark.book_id == book_id && !bookmark.is_deleted)
-            .collect();
-        Ok(ReaderSession {
-            book_id,
-            title: book.title,
-            book: book_arc,
-            paginator,
-            layout,
-            theme: ReaderTheme::parchment(),
-            notes,
-            bookmarks,
-            selection: None,
-            editing_note: None,
-            notice: None,
-            code_pan_x: 0.0,
-            code_pan_drag: None,
-            image_sources,
-        })
+    ) -> Result<(), ReaderError> {
+        let context = self.begin_open_book(book_id, books_dir, database)?;
+        let session = build_reader_session(context);
+        self.finish_open_book(session)
     }
 
     /// Drops the active session (called when leaving L3 or on fatal errors).
@@ -2573,13 +2648,19 @@ impl ReaderHud {
     /// Draws the complete L3 reading view (paper pages, annotations, selection
     /// overlay, top toolbar, floating selection toolbar and note editor).
     /// UI clicks are applied immediately against `database`.
-    pub fn draw(&mut self, ctx: &Context, database: &mut Database, device_id: &str) {
-        self.ui_regions.clear();
+    /// Installs the reader page fonts before egui begins a frame. Must be
+    /// called outside `Context::run`, because `set_fonts` takes effect on the
+    /// next pass and painting with an unbound family would panic.
+    pub fn ensure_reader_fonts(&mut self, ctx: &Context) {
         let font_key = self.settings.font_family.clone();
         if self.reader_ui_font_installed.as_ref() != Some(&font_key) {
             install_reader_fonts(ctx, font_key.as_deref());
             self.reader_ui_font_installed = Some(font_key);
         }
+    }
+
+    pub fn draw(&mut self, ctx: &Context, database: &mut Database, device_id: &str) {
+        self.ui_regions.clear();
         if let Some(text) = self.pending_clipboard.take() {
             ctx.copy_text(text);
         }

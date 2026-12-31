@@ -61,6 +61,7 @@ impl GpuHost {
     }
 
     fn try_new(window: Arc<Window>, backends: wgpu::Backends) -> Result<Self, GpuHostError> {
+        let t0 = std::time::Instant::now();
         let descriptor = wgpu::InstanceDescriptor {
             backends,
             flags: wgpu::InstanceFlags::default(),
@@ -68,12 +69,14 @@ impl GpuHost {
         };
         let instance = wgpu::Instance::new(&descriptor);
         let surface = instance.create_surface(window.clone())?;
+        let t1 = t0.elapsed();
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: Some(&surface),
         }))
         .ok_or(GpuHostError::NoAdapter(backends))?;
+        let t2 = t0.elapsed();
 
         let adapter_info = adapter.get_info();
         let device_descriptor = wgpu::DeviceDescriptor {
@@ -83,6 +86,7 @@ impl GpuHost {
             memory_hints: wgpu::MemoryHints::Performance,
         };
         let (device, queue) = block_on(adapter.request_device(&device_descriptor, None))?;
+        let t3 = t0.elapsed();
 
         let capabilities = surface.get_capabilities(&adapter);
         let format = choose_surface_format(&capabilities.formats)?;
@@ -105,6 +109,14 @@ impl GpuHost {
             view_formats: Vec::new(),
         };
         surface.configure(&device, &config);
+        eprintln!(
+            "[ConiReader] wgpu stages {:?}: init={:?} adapter={:?} device={:?} total={:?}",
+            backends,
+            t1,
+            t2 - t1,
+            t3 - t2,
+            t0.elapsed()
+        );
 
         Ok(Self {
             surface,
