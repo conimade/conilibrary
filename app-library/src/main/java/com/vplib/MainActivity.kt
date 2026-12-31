@@ -28,7 +28,9 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import com.vplib.data.db.AppDatabase
+import com.vplib.data.db.BookEntity
 import com.vplib.data.parser.BookContentStore
 import com.vplib.data.parser.BookImporter
 import com.vplib.ipc.ReadingSyncContract
@@ -36,6 +38,9 @@ import com.vplib.ui.library3d.LibraryEventBus
 import com.vplib.ui.library3d.LibraryViewModel
 import com.vplib.ui.library3d.LibraryViewModelHost
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.vplib.VplibRuntime
 
 class MainActivity : ComponentActivity() {
@@ -148,10 +153,32 @@ class MainActivity : ComponentActivity() {
         database: AppDatabase,
         contentStore: BookContentStore,
     ): Boolean {
-        val entity = database.bookDao().getById(bookId.toLong()) ?: return false
+        // Room forbids main-thread queries; resolve the book off the UI thread
+        // before building the ConiReader intent.
+        lifecycleScope.launch {
+            val entity = withContext(Dispatchers.IO) {
+                database.bookDao().getById(bookId.toLong())
+            }
+            if (entity == null) {
+                viewModel.openBookInReader(bookId)
+                return@launch
+            }
+            startConiReader(entity, contentStore)
+        }
+        return true
+    }
+
+    private fun startConiReader(
+        entity: BookEntity,
+        contentStore: BookContentStore,
+    ) {
+        val bookId = entity.bookId.toULong()
         val file = contentStore.locate(entity.contentHash)
         val intent = Intent(ReadingSyncContract.ACTION_OPEN_BOOK)
-            .setPackage("com.conimade.conireader")
+            .setClassName(
+                ReadingSyncContract.READER_PACKAGE,
+                ReadingSyncContract.READER_ACTIVITY,
+            )
             .putExtra(ReadingSyncContract.EXTRA_BOOK_ID, bookId.toLong())
             .putExtra(ReadingSyncContract.EXTRA_PROGRESS, entity.progress)
             .putExtra(ReadingSyncContract.EXTRA_TITLE, entity.title)
@@ -163,23 +190,24 @@ class MainActivity : ComponentActivity() {
                     ReadingSyncContract.FILE_PROVIDER_AUTHORITY,
                     file,
                 )
+                // ACTION_OPEN_BOOK's intent-filter only declares the content/file
+                // scheme (no MIME type). Both setType() and a raw clipData would
+                // supply an implicit MIME type (text/uri-list), which makes the
+                // explicit package intent unresolvable. FLAG_GRANT_READ_URI_PERMISSION
+                // already grants read access to intent.data, so no clipData is needed.
                 intent.data = uri
-                intent.type = mimeTypeForFile(file)
-                intent.clipData = ClipData.newRawUri("book", uri)
             }.onFailure { error ->
                 Log.w("MainActivity", "FileProvider uri failed: ${error.message}")
             }
         }
-        return try {
+        try {
             startActivity(intent)
-            true
         } catch (missing: ActivityNotFoundException) {
+            Log.w("MainActivity", "ConiReader not found: ${missing.message} intent=$intent")
             fallbackRequest = ReaderFallback(entity.bookId, entity.title, file)
-            true
         } catch (error: Throwable) {
             Log.w("MainActivity", "ConiReader launch failed: ${error.message}")
             fallbackRequest = ReaderFallback(entity.bookId, entity.title, file)
-            true
         }
     }
 

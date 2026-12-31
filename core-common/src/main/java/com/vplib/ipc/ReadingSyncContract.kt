@@ -10,6 +10,8 @@ import android.net.Uri
  */
 object ReadingSyncContract {
     const val ACTION_OPEN_BOOK = "com.conimade.conireader.ACTION_OPEN_BOOK"
+    const val READER_PACKAGE = "com.conimade.conireader"
+    const val READER_ACTIVITY = "com.conimade.conireader.ReaderActivity"
     const val EXTRA_BOOK_ID = "book_id"
     const val EXTRA_PROGRESS = "progress"
     const val EXTRA_TITLE = "book_title"
