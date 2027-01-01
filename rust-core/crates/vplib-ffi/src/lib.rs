@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "library")]
 pub mod android_jni;
 pub mod dto;
+pub mod reader_api;
 #[cfg(feature = "reader")]
 pub mod reader_bridge;
 #[cfg(feature = "reader")]
 pub mod reader_ffi;
 pub use dto::*;
+use vplib_common::config::ReaderAppearanceConfig;
 
 /// Derived material cache subdirectory under Android's `context.cacheDir`.
 pub const MATERIAL_CACHE_SUBDIR: &str = "tex_cache";
@@ -59,7 +61,9 @@ pub fn load_android_library_materials(
 pub struct VplibRuntime {
     next_callback_id: AtomicU64,
     callbacks: Mutex<HashMap<u64, Arc<dyn LibraryEventCallback>>>,
+    appearance_callbacks: Mutex<HashMap<u64, Arc<dyn AppearanceChangedCallback>>>,
     reader_theme: Mutex<ReaderThemeDto>,
+    reader_appearance: Mutex<ReaderAppearanceConfig>,
 }
 
 impl Default for VplibRuntime {
@@ -73,7 +77,114 @@ impl VplibRuntime {
         Self {
             next_callback_id: AtomicU64::new(0),
             callbacks: Mutex::new(HashMap::new()),
+            appearance_callbacks: Mutex::new(HashMap::new()),
             reader_theme: Mutex::new(ReaderThemeDto::parchment_default()),
+            reader_appearance: Mutex::new(ReaderAppearanceConfig::default()),
+        }
+    }
+
+    /// Current V2.2 reader appearance configuration.
+    pub fn get_reader_appearance(&self) -> ReaderAppearanceDto {
+        let config = self
+            .reader_appearance
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        reader_api::config_to_dto(&config)
+    }
+
+    /// Apply a local appearance edit (normalized, timestamp advanced) and
+    /// notify every registered appearance callback.
+    pub fn update_reader_appearance(&self, config: ReaderAppearanceDto) -> ReaderAppearanceDto {
+        let next = reader_api::dto_to_config(&config);
+        let updated = match self.reader_appearance.lock() {
+            Ok(mut current) => {
+                let updated = reader_api::apply_local_update(&current, next);
+                *current = updated.clone();
+                updated
+            }
+            Err(_) => next,
+        };
+        let dto = reader_api::config_to_dto(&updated);
+        self.emit_appearance_changed(dto.clone());
+        dto
+    }
+
+    /// Merge an appearance config received over LAN sync with Last-Write-Wins.
+    /// When the remote side is newer, the local state is replaced and host UI +
+    /// renderer callbacks are notified for a hot appearance update.
+    pub fn apply_remote_reader_appearance(
+        &self,
+        remote: ReaderAppearanceDto,
+    ) -> ReaderAppearanceDto {
+        let remote_config = reader_api::dto_to_config(&remote);
+        let (winner, applied_remote) = match self.reader_appearance.lock() {
+            Ok(mut current) => {
+                let (winner, applied) =
+                    reader_api::merge_remote_appearance(&current, &remote_config);
+                if applied {
+                    *current = winner.clone();
+                }
+                (winner, applied)
+            }
+            Err(_) => (remote_config, true),
+        };
+        let dto = reader_api::config_to_dto(&winner);
+        if applied_remote {
+            self.emit_appearance_changed(dto.clone());
+        }
+        dto
+    }
+
+    pub fn paper_color_presets(&self) -> Vec<PaperColorPresetDto> {
+        reader_api::paper_color_preset_dtos()
+    }
+
+    pub fn text_color_presets(&self) -> Vec<TextColorPresetDto> {
+        reader_api::text_color_preset_dtos()
+    }
+
+    pub fn quick_appearance_presets(&self) -> Vec<QuickAppearancePresetDto> {
+        reader_api::quick_appearance_preset_dtos()
+    }
+
+    pub fn check_appearance_contrast(
+        &self,
+        paper_hex: String,
+        text_hex: String,
+    ) -> AppearanceContrastReportDto {
+        reader_api::contrast_report(&paper_hex, &text_hex)
+    }
+
+    pub fn optimize_text_contrast(&self, paper_hex: String, text_hex: String) -> String {
+        reader_api::optimize_text_contrast(&paper_hex, &text_hex)
+    }
+
+    pub fn register_appearance_callback(
+        &self,
+        callback: Box<dyn AppearanceChangedCallback>,
+    ) -> u64 {
+        let handle = self.next_callback_id.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut callbacks) = self.appearance_callbacks.lock() {
+            callbacks.insert(handle, Arc::from(callback));
+        }
+        handle
+    }
+
+    pub fn unregister_appearance_callback(&self, handle: u64) {
+        if let Ok(mut callbacks) = self.appearance_callbacks.lock() {
+            callbacks.remove(&handle);
+        }
+    }
+
+    fn emit_appearance_changed(&self, config: ReaderAppearanceDto) {
+        let callbacks: Vec<Arc<dyn AppearanceChangedCallback>> =
+            match self.appearance_callbacks.lock() {
+                Ok(callbacks) => callbacks.values().cloned().collect(),
+                Err(_) => Vec::new(),
+            };
+        for callback in callbacks {
+            callback.on_appearance_changed(config.clone());
         }
     }
 

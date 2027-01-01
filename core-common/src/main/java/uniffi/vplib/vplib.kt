@@ -654,6 +654,9 @@ internal open class UniffiForeignFutureStructVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceAppearanceChangedCallbackMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceLibraryEventCallbackMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
@@ -668,6 +671,22 @@ internal interface UniffiCallbackInterfaceLibraryEventCallbackMethod3 : com.sun.
 }
 internal interface UniffiCallbackInterfaceLibraryEventCallbackMethod4 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`progress`: Double,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("onAppearanceChanged", "uniffiFree")
+internal open class UniffiVTableCallbackInterfaceAppearanceChangedCallback(
+    @JvmField internal var `onAppearanceChanged`: UniffiCallbackInterfaceAppearanceChangedCallbackMethod0? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `onAppearanceChanged`: UniffiCallbackInterfaceAppearanceChangedCallbackMethod0? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfaceAppearanceChangedCallback(`onAppearanceChanged`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceAppearanceChangedCallback) {
+        `onAppearanceChanged` = other.`onAppearanceChanged`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
 }
 @Structure.FieldOrder("onLibraryChanged", "onBookSelected", "onLandmarkClicked", "onTextSelected", "onSyncStateChanged", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceLibraryEventCallback(
@@ -789,6 +808,28 @@ internal open class UniffiVTableCallbackInterfaceLibraryEventCallback(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -799,6 +840,7 @@ internal interface UniffiLib : Library {
             .also { lib: UniffiLib ->
                 uniffiCheckContractApiVersion(lib)
                 uniffiCheckApiChecksums(lib)
+                uniffiCallbackInterfaceAppearanceChangedCallback.register(lib)
                 uniffiCallbackInterfaceLibraryEventCallback.register(lib)
                 }
         }
@@ -819,9 +861,15 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_vplib_ffi_fn_method_vplibruntime_apply_incremental_sync(`ptr`: Pointer,`bookIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_apply_remote_reader_appearance(`ptr`: Pointer,`remote`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_check_appearance_contrast(`ptr`: Pointer,`paperHex`: RustBuffer.ByValue,`textHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_vplib_ffi_fn_method_vplibruntime_classify_books_batch(`ptr`: Pointer,`inputs`: RustBuffer.ByValue,`modelDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_vplib_ffi_fn_method_vplibruntime_current_reader_theme(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_get_reader_appearance(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_vplib_ffi_fn_method_vplibruntime_load_reader_book(`ptr`: Pointer,`filePath`: RustBuffer.ByValue,`viewportWidth`: Double,`viewportHeight`: Double,`fontSize`: Double,`lineHeight`: Double,`codeBlockWrap`: Byte,`showCodeLineNumbers`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -831,13 +879,29 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_vplib_ffi_fn_method_vplibruntime_open_book_in_reader(`ptr`: Pointer,`bookId`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_optimize_text_contrast(`ptr`: Pointer,`paperHex`: RustBuffer.ByValue,`textHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_paper_color_presets(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_quick_appearance_presets(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_register_appearance_callback(`ptr`: Pointer,`callback`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
     fun uniffi_vplib_ffi_fn_method_vplibruntime_register_event_callback(`ptr`: Pointer,`callback`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     fun uniffi_vplib_ffi_fn_method_vplibruntime_set_reader_theme(`ptr`: Pointer,`theme`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_vplib_ffi_fn_method_vplibruntime_test_snapshot(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_text_color_presets(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_unregister_appearance_callback(`ptr`: Pointer,`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_vplib_ffi_fn_method_vplibruntime_unregister_event_callback(`ptr`: Pointer,`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_update_reader_appearance(`ptr`: Pointer,`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_init_callback_vtable_appearancechangedcallback(`vtable`: UniffiVTableCallbackInterfaceAppearanceChangedCallback,
     ): Unit
     fun uniffi_vplib_ffi_fn_init_callback_vtable_libraryeventcallback(`vtable`: UniffiVTableCallbackInterfaceLibraryEventCallback,
     ): Unit
@@ -957,9 +1021,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_apply_incremental_sync(
     ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_apply_remote_reader_appearance(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_check_appearance_contrast(
+    ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_classify_books_batch(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_current_reader_theme(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_get_reader_appearance(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_load_reader_book(
     ): Short
@@ -969,15 +1039,31 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_open_book_in_reader(
     ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_optimize_text_contrast(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_paper_color_presets(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_quick_appearance_presets(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_register_appearance_callback(
+    ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_register_event_callback(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_set_reader_theme(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_test_snapshot(
     ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_text_color_presets(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_unregister_appearance_callback(
+    ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_unregister_event_callback(
     ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_update_reader_appearance(
+    ): Short
     fun uniffi_vplib_ffi_checksum_constructor_vplibruntime_new(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_appearancechangedcallback_on_appearance_changed(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_libraryeventcallback_on_library_changed(
     ): Short
@@ -1012,10 +1098,19 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_apply_incremental_sync() != 56090.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_apply_remote_reader_appearance() != 22934.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_check_appearance_contrast() != 21861.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_classify_books_batch() != 58884.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_current_reader_theme() != 11419.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_get_reader_appearance() != 12419.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_load_reader_book() != 45618.toShort()) {
@@ -1030,6 +1125,18 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_open_book_in_reader() != 54848.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_optimize_text_contrast() != 14536.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_paper_color_presets() != 26959.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_quick_appearance_presets() != 64480.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_register_appearance_callback() != 38978.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_register_event_callback() != 57600.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1039,10 +1146,22 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_test_snapshot() != 43217.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_text_color_presets() != 57720.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_unregister_appearance_callback() != 12578.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_unregister_event_callback() != 49704.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_update_reader_appearance() != 54842.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_vplib_ffi_checksum_constructor_vplibruntime_new() != 21864.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_appearancechangedcallback_on_appearance_changed() != 279.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_vplib_ffi_checksum_method_libraryeventcallback_on_library_changed() != 16340.toShort()) {
@@ -1489,9 +1608,15 @@ public interface VplibRuntimeInterface {
     
     fun `applyIncrementalSync`(`bookIds`: List<kotlin.ULong>)
     
+    fun `applyRemoteReaderAppearance`(`remote`: ReaderAppearanceDto): ReaderAppearanceDto
+    
+    fun `checkAppearanceContrast`(`paperHex`: kotlin.String, `textHex`: kotlin.String): AppearanceContrastReportDto
+    
     fun `classifyBooksBatch`(`inputs`: List<BookClassificationInputDto>, `modelDir`: kotlin.String?): List<BookClassificationResultDto>
     
     fun `currentReaderTheme`(): ReaderThemeDto
+    
+    fun `getReaderAppearance`(): ReaderAppearanceDto
     
     fun `loadReaderBook`(`filePath`: kotlin.String, `viewportWidth`: kotlin.Double, `viewportHeight`: kotlin.Double, `fontSize`: kotlin.Double, `lineHeight`: kotlin.Double, `codeBlockWrap`: kotlin.Boolean, `showCodeLineNumbers`: kotlin.Boolean): ReaderBookDto
     
@@ -1501,13 +1626,27 @@ public interface VplibRuntimeInterface {
     
     fun `openBookInReader`(`bookId`: kotlin.ULong)
     
+    fun `optimizeTextContrast`(`paperHex`: kotlin.String, `textHex`: kotlin.String): kotlin.String
+    
+    fun `paperColorPresets`(): List<PaperColorPresetDto>
+    
+    fun `quickAppearancePresets`(): List<QuickAppearancePresetDto>
+    
+    fun `registerAppearanceCallback`(`callback`: AppearanceChangedCallback): kotlin.ULong
+    
     fun `registerEventCallback`(`callback`: LibraryEventCallback): kotlin.ULong
     
     fun `setReaderTheme`(`theme`: ReaderThemeDto)
     
     fun `testSnapshot`(): LibrarySnapshotDto
     
+    fun `textColorPresets`(): List<TextColorPresetDto>
+    
+    fun `unregisterAppearanceCallback`(`handle`: kotlin.ULong)
+    
     fun `unregisterEventCallback`(`handle`: kotlin.ULong)
+    
+    fun `updateReaderAppearance`(`config`: ReaderAppearanceDto): ReaderAppearanceDto
     
     companion object
 }
@@ -1623,6 +1762,30 @@ open class VplibRuntime: Disposable, AutoCloseable, VplibRuntimeInterface {
     
     
 
+    override fun `applyRemoteReaderAppearance`(`remote`: ReaderAppearanceDto): ReaderAppearanceDto {
+            return FfiConverterTypeReaderAppearanceDto.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_apply_remote_reader_appearance(
+        it, FfiConverterTypeReaderAppearanceDto.lower(`remote`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `checkAppearanceContrast`(`paperHex`: kotlin.String, `textHex`: kotlin.String): AppearanceContrastReportDto {
+            return FfiConverterTypeAppearanceContrastReportDto.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_check_appearance_contrast(
+        it, FfiConverterString.lower(`paperHex`),FfiConverterString.lower(`textHex`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `classifyBooksBatch`(`inputs`: List<BookClassificationInputDto>, `modelDir`: kotlin.String?): List<BookClassificationResultDto> {
             return FfiConverterSequenceTypeBookClassificationResultDto.lift(
     callWithPointer {
@@ -1640,6 +1803,18 @@ open class VplibRuntime: Disposable, AutoCloseable, VplibRuntimeInterface {
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_current_reader_theme(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `getReaderAppearance`(): ReaderAppearanceDto {
+            return FfiConverterTypeReaderAppearanceDto.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_get_reader_appearance(
         it, _status)
 }
     }
@@ -1693,6 +1868,54 @@ open class VplibRuntime: Disposable, AutoCloseable, VplibRuntimeInterface {
     
     
 
+    override fun `optimizeTextContrast`(`paperHex`: kotlin.String, `textHex`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_optimize_text_contrast(
+        it, FfiConverterString.lower(`paperHex`),FfiConverterString.lower(`textHex`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `paperColorPresets`(): List<PaperColorPresetDto> {
+            return FfiConverterSequenceTypePaperColorPresetDto.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_paper_color_presets(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `quickAppearancePresets`(): List<QuickAppearancePresetDto> {
+            return FfiConverterSequenceTypeQuickAppearancePresetDto.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_quick_appearance_presets(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `registerAppearanceCallback`(`callback`: AppearanceChangedCallback): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_register_appearance_callback(
+        it, FfiConverterTypeAppearanceChangedCallback.lower(`callback`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `registerEventCallback`(`callback`: LibraryEventCallback): kotlin.ULong {
             return FfiConverterULong.lift(
     callWithPointer {
@@ -1728,6 +1951,29 @@ open class VplibRuntime: Disposable, AutoCloseable, VplibRuntimeInterface {
     }
     
 
+    override fun `textColorPresets`(): List<TextColorPresetDto> {
+            return FfiConverterSequenceTypeTextColorPresetDto.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_text_color_presets(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `unregisterAppearanceCallback`(`handle`: kotlin.ULong)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_unregister_appearance_callback(
+        it, FfiConverterULong.lower(`handle`),_status)
+}
+    }
+    
+    
+
     override fun `unregisterEventCallback`(`handle`: kotlin.ULong)
         = 
     callWithPointer {
@@ -1737,6 +1983,18 @@ open class VplibRuntime: Disposable, AutoCloseable, VplibRuntimeInterface {
 }
     }
     
+    
+
+    override fun `updateReaderAppearance`(`config`: ReaderAppearanceDto): ReaderAppearanceDto {
+            return FfiConverterTypeReaderAppearanceDto.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_update_reader_appearance(
+        it, FfiConverterTypeReaderAppearanceDto.lower(`config`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -1772,6 +2030,54 @@ public object FfiConverterTypeVplibRuntime: FfiConverter<VplibRuntime, Pointer> 
         // The Rust code always expects pointers written as 8 bytes,
         // and will fail to compile if they don't fit.
         buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+
+data class AppearanceContrastReportDto (
+    var `paperHex`: kotlin.String, 
+    var `textHex`: kotlin.String, 
+    var `ratio`: kotlin.Double, 
+    var `isLowContrast`: kotlin.Boolean, 
+    var `meetsAa`: kotlin.Boolean, 
+    var `suggestedTextHex`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAppearanceContrastReportDto: FfiConverterRustBuffer<AppearanceContrastReportDto> {
+    override fun read(buf: ByteBuffer): AppearanceContrastReportDto {
+        return AppearanceContrastReportDto(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AppearanceContrastReportDto) = (
+            FfiConverterString.allocationSize(value.`paperHex`) +
+            FfiConverterString.allocationSize(value.`textHex`) +
+            FfiConverterDouble.allocationSize(value.`ratio`) +
+            FfiConverterBoolean.allocationSize(value.`isLowContrast`) +
+            FfiConverterBoolean.allocationSize(value.`meetsAa`) +
+            FfiConverterString.allocationSize(value.`suggestedTextHex`)
+    )
+
+    override fun write(value: AppearanceContrastReportDto, buf: ByteBuffer) {
+            FfiConverterString.write(value.`paperHex`, buf)
+            FfiConverterString.write(value.`textHex`, buf)
+            FfiConverterDouble.write(value.`ratio`, buf)
+            FfiConverterBoolean.write(value.`isLowContrast`, buf)
+            FfiConverterBoolean.write(value.`meetsAa`, buf)
+            FfiConverterString.write(value.`suggestedTextHex`, buf)
     }
 }
 
@@ -2084,6 +2390,166 @@ public object FfiConverterTypeLibrarySnapshotDto: FfiConverterRustBuffer<Library
             FfiConverterSequenceTypeCategoryDto.write(value.`categories`, buf)
             FfiConverterSequenceTypeShelfDto.write(value.`shelves`, buf)
             FfiConverterSequenceTypeBookSpineDto.write(value.`pinnedBooks`, buf)
+    }
+}
+
+
+
+data class PaperColorPresetDto (
+    var `id`: kotlin.String, 
+    var `nameZh`: kotlin.String, 
+    var `hex`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePaperColorPresetDto: FfiConverterRustBuffer<PaperColorPresetDto> {
+    override fun read(buf: ByteBuffer): PaperColorPresetDto {
+        return PaperColorPresetDto(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PaperColorPresetDto) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`nameZh`) +
+            FfiConverterString.allocationSize(value.`hex`)
+    )
+
+    override fun write(value: PaperColorPresetDto, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`nameZh`, buf)
+            FfiConverterString.write(value.`hex`, buf)
+    }
+}
+
+
+
+data class QuickAppearancePresetDto (
+    var `id`: kotlin.String, 
+    var `nameZh`: kotlin.String, 
+    var `paperColorPreset`: kotlin.String, 
+    var `paperColorHex`: kotlin.String, 
+    var `textColorPreset`: kotlin.String, 
+    var `textColorHex`: kotlin.String, 
+    var `paperTextureId`: kotlin.String, 
+    var `textureIntensity`: kotlin.Double, 
+    var `textureScale`: kotlin.Double
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeQuickAppearancePresetDto: FfiConverterRustBuffer<QuickAppearancePresetDto> {
+    override fun read(buf: ByteBuffer): QuickAppearancePresetDto {
+        return QuickAppearancePresetDto(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: QuickAppearancePresetDto) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`nameZh`) +
+            FfiConverterString.allocationSize(value.`paperColorPreset`) +
+            FfiConverterString.allocationSize(value.`paperColorHex`) +
+            FfiConverterString.allocationSize(value.`textColorPreset`) +
+            FfiConverterString.allocationSize(value.`textColorHex`) +
+            FfiConverterString.allocationSize(value.`paperTextureId`) +
+            FfiConverterDouble.allocationSize(value.`textureIntensity`) +
+            FfiConverterDouble.allocationSize(value.`textureScale`)
+    )
+
+    override fun write(value: QuickAppearancePresetDto, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`nameZh`, buf)
+            FfiConverterString.write(value.`paperColorPreset`, buf)
+            FfiConverterString.write(value.`paperColorHex`, buf)
+            FfiConverterString.write(value.`textColorPreset`, buf)
+            FfiConverterString.write(value.`textColorHex`, buf)
+            FfiConverterString.write(value.`paperTextureId`, buf)
+            FfiConverterDouble.write(value.`textureIntensity`, buf)
+            FfiConverterDouble.write(value.`textureScale`, buf)
+    }
+}
+
+
+
+data class ReaderAppearanceDto (
+    var `paperColorPreset`: kotlin.String?, 
+    var `paperColorHex`: kotlin.String, 
+    var `customPaperHistory`: List<kotlin.String>, 
+    var `textColorPreset`: kotlin.String?, 
+    var `textColorHex`: kotlin.String, 
+    var `customTextHistory`: List<kotlin.String>, 
+    var `paperTextureId`: kotlin.String, 
+    var `textureIntensity`: kotlin.Double, 
+    var `textureScale`: kotlin.Double, 
+    var `updatedAtMs`: kotlin.Long
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeReaderAppearanceDto: FfiConverterRustBuffer<ReaderAppearanceDto> {
+    override fun read(buf: ByteBuffer): ReaderAppearanceDto {
+        return ReaderAppearanceDto(
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ReaderAppearanceDto) = (
+            FfiConverterOptionalString.allocationSize(value.`paperColorPreset`) +
+            FfiConverterString.allocationSize(value.`paperColorHex`) +
+            FfiConverterSequenceString.allocationSize(value.`customPaperHistory`) +
+            FfiConverterOptionalString.allocationSize(value.`textColorPreset`) +
+            FfiConverterString.allocationSize(value.`textColorHex`) +
+            FfiConverterSequenceString.allocationSize(value.`customTextHistory`) +
+            FfiConverterString.allocationSize(value.`paperTextureId`) +
+            FfiConverterDouble.allocationSize(value.`textureIntensity`) +
+            FfiConverterDouble.allocationSize(value.`textureScale`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`)
+    )
+
+    override fun write(value: ReaderAppearanceDto, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`paperColorPreset`, buf)
+            FfiConverterString.write(value.`paperColorHex`, buf)
+            FfiConverterSequenceString.write(value.`customPaperHistory`, buf)
+            FfiConverterOptionalString.write(value.`textColorPreset`, buf)
+            FfiConverterString.write(value.`textColorHex`, buf)
+            FfiConverterSequenceString.write(value.`customTextHistory`, buf)
+            FfiConverterString.write(value.`paperTextureId`, buf)
+            FfiConverterDouble.write(value.`textureIntensity`, buf)
+            FfiConverterDouble.write(value.`textureScale`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
     }
 }
 
@@ -2521,6 +2987,42 @@ public object FfiConverterTypeSyncConflictDto: FfiConverterRustBuffer<SyncConfli
 
 
 
+data class TextColorPresetDto (
+    var `id`: kotlin.String, 
+    var `nameZh`: kotlin.String, 
+    var `hex`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTextColorPresetDto: FfiConverterRustBuffer<TextColorPresetDto> {
+    override fun read(buf: ByteBuffer): TextColorPresetDto {
+        return TextColorPresetDto(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TextColorPresetDto) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`nameZh`) +
+            FfiConverterString.allocationSize(value.`hex`)
+    )
+
+    override fun write(value: TextColorPresetDto, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`nameZh`, buf)
+            FfiConverterString.write(value.`hex`, buf)
+    }
+}
+
+
+
 data class TextSelectionDto (
     var `bookId`: kotlin.ULong, 
     var `chapterIndex`: kotlin.UInt, 
@@ -2602,17 +3104,9 @@ public object FfiConverterTypeSyncPolicy: FfiConverterRustBuffer<SyncPolicy> {
 
 
 
-public interface LibraryEventCallback {
+public interface AppearanceChangedCallback {
     
-    fun `onLibraryChanged`()
-    
-    fun `onBookSelected`(`bookId`: kotlin.ULong)
-    
-    fun `onLandmarkClicked`(`landmarkId`: kotlin.String)
-    
-    fun `onTextSelected`(`selection`: TextSelectionDto)
-    
-    fun `onSyncStateChanged`(`state`: kotlin.String, `progress`: kotlin.Double)
+    fun `onAppearanceChanged`(`config`: ReaderAppearanceDto)
     
     companion object
 }
@@ -2649,6 +3143,67 @@ public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: Ffi
         buf.putLong(lower(value))
     }
 }
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceAppearanceChangedCallback {
+    internal object `onAppearanceChanged`: UniffiCallbackInterfaceAppearanceChangedCallbackMethod0 {
+        override fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeAppearanceChangedCallback.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onAppearanceChanged`(
+                    FfiConverterTypeReaderAppearanceDto.lift(`config`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeAppearanceChangedCallback.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceAppearanceChangedCallback.UniffiByValue(
+        `onAppearanceChanged`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_vplib_ffi_fn_init_callback_vtable_appearancechangedcallback(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeAppearanceChangedCallback: FfiConverterCallbackInterface<AppearanceChangedCallback>()
+
+
+
+
+
+public interface LibraryEventCallback {
+    
+    fun `onLibraryChanged`()
+    
+    fun `onBookSelected`(`bookId`: kotlin.ULong)
+    
+    fun `onLandmarkClicked`(`landmarkId`: kotlin.String)
+    
+    fun `onTextSelected`(`selection`: TextSelectionDto)
+    
+    fun `onSyncStateChanged`(`state`: kotlin.String, `progress`: kotlin.Double)
+    
+    companion object
+}
+
+
 
 // Put the implementation in an object so we don't pollute the top-level namespace
 internal object uniffiCallbackInterfaceLibraryEventCallback {
@@ -2980,6 +3535,62 @@ public object FfiConverterSequenceTypeCategoryDto: FfiConverterRustBuffer<List<C
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypePaperColorPresetDto: FfiConverterRustBuffer<List<PaperColorPresetDto>> {
+    override fun read(buf: ByteBuffer): List<PaperColorPresetDto> {
+        val len = buf.getInt()
+        return List<PaperColorPresetDto>(len) {
+            FfiConverterTypePaperColorPresetDto.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<PaperColorPresetDto>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypePaperColorPresetDto.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<PaperColorPresetDto>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypePaperColorPresetDto.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeQuickAppearancePresetDto: FfiConverterRustBuffer<List<QuickAppearancePresetDto>> {
+    override fun read(buf: ByteBuffer): List<QuickAppearancePresetDto> {
+        val len = buf.getInt()
+        return List<QuickAppearancePresetDto>(len) {
+            FfiConverterTypeQuickAppearancePresetDto.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<QuickAppearancePresetDto>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeQuickAppearancePresetDto.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<QuickAppearancePresetDto>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeQuickAppearancePresetDto.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeReaderBlockDto: FfiConverterRustBuffer<List<ReaderBlockDto>> {
     override fun read(buf: ByteBuffer): List<ReaderBlockDto> {
         val len = buf.getInt()
@@ -3082,6 +3693,34 @@ public object FfiConverterSequenceTypeShelfDto: FfiConverterRustBuffer<List<Shel
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeShelfDto.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeTextColorPresetDto: FfiConverterRustBuffer<List<TextColorPresetDto>> {
+    override fun read(buf: ByteBuffer): List<TextColorPresetDto> {
+        val len = buf.getInt()
+        return List<TextColorPresetDto>(len) {
+            FfiConverterTypeTextColorPresetDto.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TextColorPresetDto>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTextColorPresetDto.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TextColorPresetDto>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTextColorPresetDto.write(it, buf)
         }
     }
 }

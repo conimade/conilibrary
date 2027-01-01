@@ -180,8 +180,62 @@ dictionary BookClassificationResultDto {
 };
 
 // ---------------------------------------------------------------------------
+// V2.2 reader appearance DTOs
+// ---------------------------------------------------------------------------
+
+dictionary ReaderAppearanceDto {
+    string? paper_color_preset;
+    string paper_color_hex;
+    sequence<string> custom_paper_history;
+    string? text_color_preset;
+    string text_color_hex;
+    sequence<string> custom_text_history;
+    string paper_texture_id;
+    double texture_intensity;
+    double texture_scale;
+    i64 updated_at_ms;
+};
+
+dictionary PaperColorPresetDto {
+    string id;
+    string name_zh;
+    string hex;
+};
+
+dictionary TextColorPresetDto {
+    string id;
+    string name_zh;
+    string hex;
+};
+
+dictionary QuickAppearancePresetDto {
+    string id;
+    string name_zh;
+    string paper_color_preset;
+    string paper_color_hex;
+    string text_color_preset;
+    string text_color_hex;
+    string paper_texture_id;
+    double texture_intensity;
+    double texture_scale;
+};
+
+dictionary AppearanceContrastReportDto {
+    string paper_hex;
+    string text_hex;
+    double ratio;
+    boolean is_low_contrast;
+    boolean meets_aa;
+    string suggested_text_hex;
+};
+
+// ---------------------------------------------------------------------------
 // Event callback interface (active calls from Rust -> Kotlin)
 // ---------------------------------------------------------------------------
+
+callback interface AppearanceChangedCallback {
+    void on_appearance_changed(ReaderAppearanceDto config);
+};
 
 callback interface LibraryEventCallback {
     void on_library_changed();
@@ -229,4 +283,14 @@ interface VplibRuntime {
         sequence<BookClassificationInputDto> inputs,
         string? model_dir
     );
+    ReaderAppearanceDto get_reader_appearance();
+    ReaderAppearanceDto update_reader_appearance(ReaderAppearanceDto config);
+    ReaderAppearanceDto apply_remote_reader_appearance(ReaderAppearanceDto remote);
+    sequence<PaperColorPresetDto> paper_color_presets();
+    sequence<TextColorPresetDto> text_color_presets();
+    sequence<QuickAppearancePresetDto> quick_appearance_presets();
+    AppearanceContrastReportDto check_appearance_contrast(string paper_hex, string text_hex);
+    string optimize_text_contrast(string paper_hex, string text_hex);
+    u64 register_appearance_callback(AppearanceChangedCallback callback);
+    void unregister_appearance_callback(u64 handle);
 };

@@ -207,6 +207,12 @@ pub struct BookClassificationResultDto {
 }
 
 /// Callback interface implemented on the Kotlin side and invoked by Rust.
+/// Callback stream fired when the appearance changes locally or arrives over
+/// LAN sync, so host UI and the renderer can hot-update.
+pub trait AppearanceChangedCallback: Send + Sync {
+    fn on_appearance_changed(&self, config: ReaderAppearanceDto);
+}
+
 pub trait LibraryEventCallback: Send + Sync {
     fn on_library_changed(&self);
     fn on_book_selected(&self, book_id: u64);
@@ -338,4 +344,64 @@ mod tests {
         ];
         assert_eq!(policies.len(), 3);
     }
+}
+
+// ---------------------------------------------------------------------------
+// V2.2 reader appearance DTOs (three-way decoupled paper/text/texture)
+// ---------------------------------------------------------------------------
+
+/// Three-way decoupled reader appearance configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReaderAppearanceDto {
+    pub paper_color_preset: Option<String>,
+    pub paper_color_hex: String,
+    pub custom_paper_history: Vec<String>,
+    pub text_color_preset: Option<String>,
+    pub text_color_hex: String,
+    pub custom_text_history: Vec<String>,
+    pub paper_texture_id: String,
+    pub texture_intensity: f64,
+    pub texture_scale: f64,
+    pub updated_at_ms: i64,
+}
+
+/// Built-in paper color preset swatch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaperColorPresetDto {
+    pub id: String,
+    pub name_zh: String,
+    pub hex: String,
+}
+
+/// Built-in text color preset swatch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextColorPresetDto {
+    pub id: String,
+    pub name_zh: String,
+    pub hex: String,
+}
+
+/// Quick combination preset filling all three dimensions at once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuickAppearancePresetDto {
+    pub id: String,
+    pub name_zh: String,
+    pub paper_color_preset: String,
+    pub paper_color_hex: String,
+    pub text_color_preset: String,
+    pub text_color_hex: String,
+    pub paper_texture_id: String,
+    pub texture_intensity: f64,
+    pub texture_scale: f64,
+}
+
+/// WCAG contrast check report with one-click text color suggestion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppearanceContrastReportDto {
+    pub paper_hex: String,
+    pub text_hex: String,
+    pub ratio: f64,
+    pub is_low_contrast: bool,
+    pub meets_aa: bool,
+    pub suggested_text_hex: String,
 }

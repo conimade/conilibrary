@@ -19,13 +19,6 @@
 
 ## 阶段三：跨平台 FFI 桥接与桌面/移动端 UI 交互
 
-- [ ] **T-2207：暴露 `vplib-ffi`（UniFFI）与 `vplib-desktop-reader` 外观状态接口**
-  - **目标文件**：`rust-core/crates/vplib-ffi/src/reader_api.rs`、`core-common/src/main/java/.../ReaderAppearanceBridge.kt`
-  - **实现细节**：
-    - 在 `vplib-ffi` 中暴露读取/更新 `ReaderAppearanceConfig`、获取预设列表、查询 WCAG 对比度及调用“一键优化字色亮度”的 UniFFI 接口。
-    - 实现外观变更回调流，确保局域网同步到达时通知宿主 UI 与 `wgpu` 渲染线程热更新。
-  - **验收标准**：`cargo build -p vplib-ffi --features reader` 编译通过，Kotlin 生成绑定代码无类型错误。
-
 - [ ] **T-2208：Windows 桌面端（`vplib-desktop-reader` / `egui`）外观设置面板实现**
   - **目标文件**：`rust-core/crates/vplib-desktop-reader/src/ui/appearance_panel.rs`
   - **实现细节**：

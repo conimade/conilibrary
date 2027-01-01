@@ -1026,3 +1026,8 @@
   - **目标文件**：`rust-core/crates/vplib-reader/shaders/page_curl.wgsl`、`rust-core/crates/vplib-reader/src/render_pass.rs`（实际路径）
   - **实现**：`page_curl.wgsl` 新增 group(1) 纸纹绑定与逻辑页面局部 UV（含 `texture_scale`/宽高比、双页左右独立平铺），零均值高度偏置、深色纸限幅、微法线扰动卷曲曲面法线；重写 `PAPER_WGSL` 为纸纹采样 + 零均值线性偏置 + 微法线光照 + 双页独立平铺与中缝阴影叠乘；`ReaderRenderPass` 接入 `PaperTextureManager`（页面与翻页管线共享绑定组）并新增 `set_appearance`；新增 `ReaderTheme::from_appearance` 同步 glyphon 文本色与批注高亮色。
   - **验证**：`cargo test -p vplib-reader render_pass::` 18 项通过（含 naga 校验 `PAGE_CURL_WGSL`/`PAPER_WGSL`、新外观→主题颜色/高亮 alpha、Uniform 64 字节）；`cargo check -p vplib-reader --tests` 通过（新代码无警告）。
+
+- [x] **T-2207：暴露 `vplib-ffi`（UniFFI）与 `vplib-desktop-reader` 外观状态接口**
+  - **目标文件**：`rust-core/crates/vplib-ffi/src/reader_api.rs`、`core-common/src/main/java/com/vplib/reader/ReaderAppearanceBridge.kt`
+  - **实现**：新增 `reader_api` 模块与 UDL 契约（`ReaderAppearanceDto`、预设 DTO、对比度报告 DTO、`AppearanceChangedCallback`）；`VplibRuntime` 新增 `get/update/apply_remote_reader_appearance`、`paper/text/quick_*_presets`、`check_appearance_contrast`、`optimize_text_contrast`、`register/unregister_appearance_callback`（LWW 远端合并仅在采纳时派发回调）；Kotlin 新增 `ReaderAppearanceBridge` 封装上述接口与 ULong 回调句柄。
+  - **验证**：`cargo build -p vplib-ffi --features reader` 通过；`cargo test -p vplib-ffi --features reader` 28 项通过；uniffi-bindgen 重新生成 `vplib.kt` 并核对方法名/`ULong` 回调句柄与 `ReaderAppearanceBridge.kt` 一致（未修改 gitignore 的生成文件）。

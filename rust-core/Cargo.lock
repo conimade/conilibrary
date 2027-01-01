@@ -5941,6 +5941,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "uniffi",
+ "vplib-common",
  "vplib-reader",
  "vplib-renderer",
  "vplib-scene",
