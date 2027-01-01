@@ -11,13 +11,6 @@
 
 ## 阶段一：`vplib-common` 数据模型、派生色与持久化（共享基座）
 
-- [ ] **T-2203：SQLite 配置表迁移与 `vplib-sync` 跨设备外观同步适配**
-  - **目标文件**：`rust-core/crates/vplib-common/src/db/settings.rs`、`rust-core/crates/vplib-sync/src/sync_payload.rs`
-  - **实现细节**：
-    - 为本地 SQLite（WAL）设置表增加向后兼容的外观字段读写与 LRU 自定义色板更新方法。
-    - 将 `ReaderAppearanceConfig`（含最新时间戳 `updated_at_ms`）接入 `vplib-sync` 状态同步载荷，采用 LWW（Last-Write-Wins）冲突合并策略。
-  - **验收标准**：双节点模拟同步单元测试验证修改纸色/字色/纸纹后可正确合并并覆盖旧时间戳配置。
-
 ---
 
 ## 阶段二：`vplib-reader` 程序化纸纹烘焙与 `wgpu` 渲染管线

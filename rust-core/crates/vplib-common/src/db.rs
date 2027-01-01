@@ -1,5 +1,7 @@
 //! Multi-process SQLite access layer (WAL) and lossless V1.x -> V2.0 migration.
 
+pub mod settings;
+
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};

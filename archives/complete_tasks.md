@@ -1003,3 +1003,11 @@
   - **验收标准**：单元测试覆盖纯白/纯黑边界（对比度 21.0）、低对比度警告阈值（`< 3.0`）及一键亮度修复输出。
   - **实现**：新增 `config::color_math` 并在 `config/mod.rs` 导出；实现容错 HEX 解析与 `#RRGGBB` 规范化、sRGB/线性互转、相对亮度与 WCAG 对比度、`is_low_contrast`/`meets_wcag_aa`/`check_contrast` 报告、HSL 往返与 `suggest_readable_text_hex`（保持色相饱和度、16 步二分并针对 8-bit 量化回退校验至 `>= 4.5`）、`ResolvedAppearancePalette`（正文/页眉页脚 `mix 0.50`/分割线 `mix 0.22`/深浅纸批注高亮 RGBA `0.28` vs `0.22`/中缝阴影深纸衰减 `0.35`/浅深底色判定阈值 `0.18`）。
   - **验证**：`cargo test -p vplib-common` 36 项通过（含黑白对比度 21.0、`< 3.0` 低对比告警、一键修复保持色相并达 `>= 4.5`、非法 HEX 容错、线性 mix 派生色与深色纸高亮/中缝衰减）；`cargo check --workspace` 通过（仅存量无关警告）。
+
+- [x] **T-2203：SQLite 配置表迁移与 `vplib-sync` 跨设备外观同步适配**
+  - **目标文件**：`rust-core/crates/vplib-common/src/db/settings.rs`、`rust-core/crates/vplib-sync/src/sync_payload.rs`
+  - **实现细节**：
+    - 新增 `db::settings` 模块：`reader_preferences` 表幂等建表与 `ALTER TABLE ADD COLUMN` 增量迁移、旧 `theme_mode` 一次性映射、外观配置原子读写与 4 格 LRU 自定义色板更新方法。
+    - 新增 `vplib-sync::sync_payload` 模块：`SyncPayload::Preferences` 携带 `ReaderAppearanceConfig`（含 `updated_at_ms`），支持 MessagePack 编解码与 LWW 合并（同时间戳确定性收敛）。
+  - **实现**：`ensure_reader_preferences_schema`/`load_reader_appearance`/`save_reader_appearance`/`record_custom_paper_color`/`record_custom_text_color`；`merge_appearance_lww` 按 `updated_at_ms` 取新并在相等时用规范化 JSON 字典序收敛。
+  - **验证**：`cargo test -p vplib-common -p vplib-sync` 全绿（vplib-common 40 项、vplib-sync 33 项，含双节点 SQLite 模拟同步 LWW 覆盖、同时间戳双向收敛、旧表 `theme_mode` 迁移幂等）；`cargo check --workspace` 通过（仅存量无关警告）。
