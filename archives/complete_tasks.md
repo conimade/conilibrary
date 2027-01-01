@@ -1055,3 +1055,8 @@
   - **根因**：分类铭牌已烘焙并绘制，但宽度按书架 AABB 推导（约 2.2–3.1m）、高度再由文字宽高比除回（约 0.6–0.8m），竖直牌面又被 58° 俯视相机按 cos58°≈0.53 压扁，手机概览下文字仅约 5–7px 高，肉眼不可读。
   - **修复**：`l1_labels.rs` 将书架铭牌放大到统一上限（宽 8.0m / 高 2.4m，按文字宽高比自适应），并沿固定俯视相机 up 轴后仰，使牌面垂直于默认概览视线，消除纵向透视压缩；同步重建 Android `libvplib_library.so` 与 Debug APK。
   - **验证**：`cargo check --workspace` 与 `cargo test --workspace` 全绿；`scripts/build-rust.ps1 -Component library` 与 `./gradlew :app-library:assembleDebug` 成功；GM1910 真机启动 ConiLibrary 日志显示 `L1 shelf category labels ready: shelves=21 vertices=198`，截图确认 21 个分类名清晰可读。详见 problems/20270101-android-l1-shelf-category-labels-unreadable.md。
+
+- [x] **Windows Library app / Reader app 软件没有 icon**
+  - **根因**：两个桌面端二进制均未嵌入 Windows ICON 资源，也未给 winit 窗口设置图标；NSIS 快捷方式与协议/文件关联均引用 exe 图标索引 0，因此桌面、任务栏与标题栏只能显示系统默认空白图标。
+  - **修复**：依据 Android 端书架/展开书本视觉生成多尺寸 `.ico` 与 256px `.png`（`rust-core/assets/icons/`），用 `rc.exe` 预编译 `.res` 并通过两个 crate 的 `build.rs` 在 Windows 目标链接进 `ConiLibrary.exe` / `ConiReader.exe`；同时在 `build_window_attributes` 中通过 `with_window_icon` 显式设置窗口/任务栏图标。
+  - **验证**：`cargo check --workspace --offline` 与 `cargo build -p vplib-desktop-lib -p vplib-desktop-reader --offline` 通过；`ExtractIconEx` 确认两个 exe 均成功提取大/小图标句柄。详见 problems/20270101-windows-desktop-app-icons.md。

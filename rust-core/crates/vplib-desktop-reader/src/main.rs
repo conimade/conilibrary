@@ -31,7 +31,14 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
+use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId};
+
+fn window_icon() -> Option<Icon> {
+    let bytes = include_bytes!("../../../assets/icons/reader.png");
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    Icon::from_rgba(image.into_raw(), width, height).ok()
+}
 
 use db::{BookEntity, Database};
 use gpu_host::GpuHost;
@@ -466,6 +473,7 @@ impl ConiReaderApp {
             .with_title("ConiReader · 纯阅读软件")
             .with_inner_size(self.state.logical_size())
             .with_min_inner_size(WindowState::minimum_logical_size())
+            .with_window_icon(window_icon())
             // Stay hidden until the first frame is rendered and presented so
             // Windows never flashes a blank white client area on startup.
             .with_visible(false);
