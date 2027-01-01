@@ -677,23 +677,7 @@ fun LibraryScreen(
                 categories = resolvedCategories,
                 books = effectiveBooks,
                 onDismiss = { showCategoryIndex = false },
-                onBookSelected = { book ->
-                    showCategoryIndex = false
-                    navigateToBook(book)
-                },
-                onCategorySelected = { categoryId ->
-                    if (categoryId != null) {
-                        android.util.Log.i(
-                            "VplibScene",
-                            "category region highlight shelf=$categoryId",
-                        )
-                    } else {
-                        android.util.Log.i(
-                            "VplibScene",
-                            "category region highlight cleared",
-                        )
-                    }
-                },
+                onCategorySelected = { categoryId -> openShelfCategory(categoryId) },
             )
         }
 

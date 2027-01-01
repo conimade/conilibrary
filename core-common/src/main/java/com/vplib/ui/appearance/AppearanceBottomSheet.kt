@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -144,15 +145,16 @@ fun AppearanceBottomSheet(
     val textColor = parseHex(config.textColorHex) ?: Color(0xFF181818)
 
     Column(modifier.fillMaxSize().background(Color(0xFFF3E7D3))) {
-        // Live preview area: reserved >= 55% of the screen height.
+        // Compact live preview: the appearance controls below need the
+        // remaining ~74% of the panel so all presets/textures/sliders fit.
         Box(
-            modifier = Modifier.fillMaxWidth().weight(0.56f),
+            modifier = Modifier.fillMaxWidth().weight(0.26f).testTag("appearance_preview"),
             contentAlignment = Alignment.Center,
         ) {
             previewContent()
         }
         Surface(
-            modifier = Modifier.fillMaxWidth().weight(0.44f),
+            modifier = Modifier.fillMaxWidth().weight(0.74f).testTag("appearance_controls"),
             color = Color(0xFFFBF3E4),
             shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
         ) {

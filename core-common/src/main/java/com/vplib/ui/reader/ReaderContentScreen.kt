@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -281,9 +282,12 @@ fun ReaderContentScreen(
             }
         }
     }
-    LaunchedEffect(showMenu, readerActivity, view) {
+    LaunchedEffect(showMenu, showSettingsPage, readerActivity, view) {
         if (readerActivity != null) {
-            setReaderStatusBarVisible(readerActivity, view, showMenu)
+            // Keep system bars hidden for the full-screen settings page so the
+            // header is never covered by the status bar; the index sheet keeps
+            // them visible and pads for the navigation bar.
+            setReaderStatusBarVisible(readerActivity, view, showMenu && !showSettingsPage)
         }
     }
     var showSettingsPage by remember { mutableStateOf(false) }
@@ -934,8 +938,12 @@ fun ReaderContentScreen(
                     .then(
                         if (showSettingsPage) {
                             // Reading settings page spans the full visible
-                            // viewport height (top to bottom).
-                            Modifier.fillMaxHeight()
+                            // viewport height (top to bottom); inset padding
+                            // protects the header if transient bars appear.
+                            Modifier
+                                .fillMaxHeight()
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
                         } else {
                             Modifier
                                 .navigationBarsPadding()
@@ -947,7 +955,13 @@ fun ReaderContentScreen(
                         shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
                     )
                     .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 18.dp)
-                    .verticalScroll(rememberScrollState())
+                    .then(
+                        if (showSettingsPage) {
+                            Modifier
+                        } else {
+                            Modifier.verticalScroll(rememberScrollState())
+                        },
+                    )
                     .testTag("reader_settings_menu"),
             ) {
                 if (!showSettingsPage) {
@@ -1094,6 +1108,13 @@ fun ReaderContentScreen(
 
                 when (settingsPage) {
                     ReaderSettingsPage.TYPOGRAPHY -> {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .testTag("reader_settings_page_typography"),
+                        ) {
                         // Font size controls.
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1238,56 +1259,63 @@ fun ReaderContentScreen(
                                 Text("+", color = Color(0xFF7A5230), fontSize = 17.sp, fontWeight = FontWeight.Bold)
                             }
                         }
+                        }
                     }
 
                     ReaderSettingsPage.FONT -> {
-                        Text(
-                            text = "字体",
-                            color = inkColor,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(4.dp))
-
                         Column(
                             modifier = Modifier
+                                .weight(1f)
                                 .fillMaxWidth()
-                                .heightIn(max = 260.dp)
-                                .verticalScroll(rememberScrollState())
-                                .testTag("reader_font_list"),
+                                .testTag("reader_settings_page_font"),
                         ) {
-                            fonts.forEach { option ->
-                                key(option.id) {
-                                    val selected = option.id == selectedFontId
-                                    val previewFamily = remember(option.id, fonts, assetManager) {
-                                        resolveReaderFontFamily(option.id, fonts, assetManager)
-                                    }
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { selectFont(option) }
-                                            .background(
-                                                if (selected) Color(0xFFEAD9BC) else Color.Transparent,
-                                                RoundedCornerShape(10.dp),
-                                            )
-                                            .padding(horizontal = 10.dp, vertical = 10.dp)
-                                            .testTag("reader_font_option_${option.id}"),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                    ) {
-                                        Text(
-                                            text = option.label,
-                                            color = inkColor,
-                                            fontFamily = previewFamily,
-                                            fontSize = 17.sp,
-                                        )
-                                        if (selected) {
+                            Text(
+                                text = "字体",
+                                color = inkColor,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .verticalScroll(rememberScrollState())
+                                    .testTag("reader_font_list"),
+                            ) {
+                                fonts.forEach { option ->
+                                    key(option.id) {
+                                        val selected = option.id == selectedFontId
+                                        val previewFamily = remember(option.id, fonts, assetManager) {
+                                            resolveReaderFontFamily(option.id, fonts, assetManager)
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { selectFont(option) }
+                                                .background(
+                                                    if (selected) Color(0xFFEAD9BC) else Color.Transparent,
+                                                    RoundedCornerShape(10.dp),
+                                                )
+                                                .padding(horizontal = 10.dp, vertical = 10.dp)
+                                                .testTag("reader_font_option_${option.id}"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
                                             Text(
-                                                text = "当前",
-                                                color = Color(0xFF7A5230),
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
+                                                text = option.label,
+                                                color = inkColor,
+                                                fontFamily = previewFamily,
+                                                fontSize = 17.sp,
                                             )
+                                            if (selected) {
+                                                Text(
+                                                    text = "当前",
+                                                    color = Color(0xFF7A5230),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1296,6 +1324,13 @@ fun ReaderContentScreen(
                     }
 
                     ReaderSettingsPage.IMPORT_FONT -> {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .testTag("reader_settings_page_import_font"),
+                        ) {
                         Text(
                             text = "导入字体",
                             color = inkColor,
@@ -1341,9 +1376,17 @@ fun ReaderContentScreen(
                                 modifier = Modifier.testTag("reader_font_import_status"),
                             )
                         }
+                        }
                     }
 
                     ReaderSettingsPage.CODE -> {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .testTag("reader_settings_page_code"),
+                        ) {
                         Text(
                             text = "代码显示",
                             color = inkColor,
@@ -1409,19 +1452,21 @@ fun ReaderContentScreen(
                                 modifier = Modifier.testTag("reader_code_line_numbers_switch"),
                             )
                         }
+                        }
                     }
 
                     ReaderSettingsPage.APPEARANCE -> {
                         Box(
                             modifier = Modifier
+                                .weight(1f)
                                 .fillMaxWidth()
-                                .height(520.dp)
                                 .testTag("reader_appearance_panel"),
                         ) {
                             AppearanceBottomSheet(
                                 config = appearance,
                                 onConfigChange = { updated -> updateAppearance(updated) },
                                 onDismissRequest = {},
+                                modifier = Modifier.fillMaxSize(),
                                 previewContent = {
                                     Column(
                                         modifier = Modifier

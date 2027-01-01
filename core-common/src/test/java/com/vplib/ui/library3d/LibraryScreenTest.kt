@@ -216,8 +216,9 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun categoryIndexShows21StatsFiltersBooksAndNavigates() {
+    fun categoryIndexShows21StatsAndJumpsToCategoryShelf() {
         val navigations = ArrayList<Pair<ULong, ULong?>>()
+        val shelfChanges = ArrayList<Int?>()
         val books = listOf(
             LibraryBook(id = 201uL, title = "Kotlin 实战", author = "Dmitry", categoryId = 13),
             LibraryBook(id = 202uL, title = "算法导论", author = "Cormen", categoryId = 13),
@@ -232,6 +233,7 @@ class LibraryScreenTest {
                     navigator = LibraryNavigator { shelfId, bookId ->
                         navigations.add(shelfId to bookId)
                     },
+                    onShelfCategoryChanged = { shelfChanges.add(it) },
                     debounceMillis = 0L,
                     surfaceContent = { modifier -> Box(modifier) },
                 )
@@ -253,19 +255,11 @@ class LibraryScreenTest {
         composeRule.onNodeWithTag("category_row_13")
             .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("category_filtered_card").assertIsDisplayed()
-        composeRule.onNodeWithTag("category_filtered_title", useUnmergedTree = true)
-            .assertTextContains("已筛选：计算机与互联网")
-        composeRule.onNodeWithTag("category_book_201").assertIsDisplayed()
-        composeRule.onNodeWithTag("category_book_202").assertIsDisplayed()
-        composeRule.onNodeWithTag("category_book_203").assertDoesNotExist()
-        composeRule.onNodeWithTag("category_book_204").assertDoesNotExist()
-
-        composeRule.onNodeWithTag("category_book_201")
-            .performSemanticsAction(SemanticsActions.OnClick)
-        composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("category_index_sheet").assertCountEquals(0)
-        assertEquals(listOf(13uL to 201uL), navigations.toList())
+        composeRule.onNodeWithTag("l2_category_title")
+            .assertTextContains("计算机与互联网", substring = true)
+        assertEquals(listOf<Int?>(13), shelfChanges.toList())
+        assertTrue(navigations.isEmpty())
     }
 
     @Test

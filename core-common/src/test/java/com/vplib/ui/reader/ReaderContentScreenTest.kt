@@ -404,6 +404,56 @@ class ReaderContentScreenTest {
     }
 
     @Test
+    fun settingsSubPagesFillFullSettingsPanelHeight() {
+        composeRule.setContent {
+            MaterialTheme {
+                ReaderContentScreen(
+                    bookTitle = "测试书",
+                    pages = samplePages,
+                    pageIndex = 0,
+                    loading = false,
+                    error = null,
+                    onPageChange = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+            click(Offset(width * 0.5f, height * 0.5f))
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag("reader_settings_gear").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("reader_settings_gear").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag("reader_settings_title").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        val menuBounds = composeRule.onNodeWithTag("reader_settings_menu").fetchSemanticsNode().boundsInRoot
+        val density = composeRule.density.density
+        val pages = listOf(
+            "typography" to "reader_settings_page_typography",
+            "font" to "reader_settings_page_font",
+            "import_font" to "reader_settings_page_import_font",
+            "code" to "reader_settings_page_code",
+            "appearance" to "reader_appearance_panel",
+        )
+        for ((tab, tag) in pages) {
+            composeRule.onNodeWithTag("reader_settings_tab_$tab").performClick()
+            composeRule.waitForIdle()
+            val bounds = composeRule.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+            assertTrue(
+                "settings sub-page $tag must stretch to fill the panel (pageHeight=${bounds.height}, panelHeight=${menuBounds.height})",
+                bounds.height >= menuBounds.height * 0.5f,
+            )
+            val bottomGap = menuBounds.bottom - bounds.bottom
+            assertTrue(
+                "settings sub-page $tag must reach the bottom padding of the panel (gap=$bottomGap px)",
+                bottomGap >= 0f && bottomGap <= 26f * density,
+            )
+        }
+    }
+
+    @Test
     fun globalTypographySettingsReloadWhenSwitchingToNewBook() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)
