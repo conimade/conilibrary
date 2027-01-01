@@ -962,10 +962,11 @@ impl WorkspaceController {
     }
 
     /// Persists a manual L2 spine drag result into `books.shelf_slot` and
-    /// reflows the shelves. When another book of the same category occupies
-    /// `target_slot`, the two books swap slots so no book is lost. Both
-    /// mutations increment `sync_version` and append a `book` UPSERT row to
-    /// `sync_log` via `Database::upsert_book`.
+    /// reflows the shelves. A bay cell holds multiple spines side by side, so
+    /// dropping onto an occupied cell appends the dragged book there instead
+    /// of evicting/swapping the existing books. Only the dragged book is
+    /// mutated; it increments `sync_version` and appends a `book` UPSERT row
+    /// to `sync_log` via `Database::upsert_book`.
     #[allow(clippy::too_many_arguments)]
     pub fn move_book_to_slot(
         &mut self,
@@ -1004,62 +1005,7 @@ impl WorkspaceController {
             ));
             return Ok(());
         }
-        if current_slot == Some(target_slot) {
-            // Book was auto-placed into this very cell: pin it explicitly.
-            entity.shelf_slot = Some(target_slot);
-            entity.updated_at = now_ms;
-            entity.sync_version = entity.sync_version.max(1).saturating_add(1);
-            database.upsert_book(&entity, device_id, now_ms)?;
-            self.catalog.reload_from_database(database)?;
-            self.reload_deck()?;
-            overlay.status_message = Some(format!(
-                "《{}》已固定在第 {} 层第 {} 列",
-                entity.title,
-                target_slot / L2_SHELF_COLUMNS as i32 + 1,
-                target_slot % L2_SHELF_COLUMNS as i32 + 1
-            ));
-            return Ok(());
-        }
 
-        let all_books = database.load_books()?;
-        let occupant = all_books
-            .iter()
-            .find(|book| {
-                !book.is_deleted
-                    && book.book_id != book_id
-                    && book.category_id == entity.category_id
-                    && book.shelf_slot == Some(target_slot)
-            })
-            .cloned();
-
-        if let Some(mut occupant) = occupant {
-            let occupied: HashSet<i32> = all_books
-                .iter()
-                .filter(|book| {
-                    !book.is_deleted
-                        && book.category_id == entity.category_id
-                        && book.book_id != occupant.book_id
-                        && book.book_id != book_id
-                })
-                .filter_map(|book| book.shelf_slot)
-                .collect();
-            let fallback = current_slot
-                .filter(|slot| *slot != target_slot && !occupied.contains(slot))
-                .or_else(|| {
-                    (0..CANONICAL_SHELF_SLOTS)
-                        .find(|slot| *slot != target_slot && !occupied.contains(slot))
-                });
-            if let Some(slot) = fallback {
-                occupant.shelf_slot = Some(slot);
-            } else {
-                // Bay is completely full: move the dragged book and let the
-                // occupant fall back to automatic placement.
-                occupant.shelf_slot = None;
-            }
-            occupant.updated_at = now_ms;
-            occupant.sync_version = occupant.sync_version.max(1).saturating_add(1);
-            database.upsert_book(&occupant, device_id, now_ms)?;
-        }
         entity.shelf_slot = Some(target_slot);
         entity.updated_at = now_ms;
         entity.sync_version = entity.sync_version.max(1).saturating_add(1);
@@ -2294,7 +2240,7 @@ mod tests {
     }
 
     #[test]
-    fn move_book_to_slot_swaps_occupant_persists_shelf_slot_and_sync_log() {
+    fn move_book_to_slot_appends_into_occupied_cell_without_displacing_existing_books() {
         let (_dir, mut database) = open_temp_db();
         let mut first = test_book(201, "拖拽书一", "甲", 1, "A", "#D97706", "UNREAD", 10);
         first.shelf_slot = Some(2);
@@ -2302,47 +2248,67 @@ mod tests {
         second.shelf_slot = Some(7);
         database.upsert_book(&first, "desktop-test", 10).unwrap();
         database.upsert_book(&second, "desktop-test", 20).unwrap();
+        let mut others = Vec::new();
+        for index in 0..4_i64 {
+            let mut book = test_book(
+                203 + index,
+                &format!("拖拽书{}", index + 3),
+                "丙",
+                1,
+                "A",
+                "#D97706",
+                "UNREAD",
+                30 + index,
+            );
+            book.shelf_slot = Some(index as i32);
+            database.upsert_book(&book, "desktop-test", 30 + index).unwrap();
+            others.push(book);
+        }
         let catalog = LibraryCatalog::from_database(&database).unwrap();
         let mut controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
         let mut overlay = OverlayState::default();
         let shelf_id = controller.topology.shelf_for_category(1).unwrap().id;
-        assert_eq!(
-            controller
-                .deck
-                .shelf_layout(shelf_id)
-                .unwrap()
-                .slot_of_book(201),
-            Some(2)
-        );
-        assert_eq!(
-            controller
-                .deck
-                .shelf_layout(shelf_id)
-                .unwrap()
-                .slot_of_book(202),
-            Some(7)
-        );
 
-        // Dragging book 201 onto book 202's cell swaps the two books.
+        // Dragging 201 and then four more books onto book 202's cell keeps all
+        // of them in that cell side by side; existing occupants never move.
+        for (offset, book) in others.iter().enumerate() {
+            let now = 500 + offset as i64;
+            controller
+                .move_book_to_slot(
+                    &mut database,
+                    "desktop-test",
+                    book.book_id,
+                    7,
+                    now,
+                    &mut overlay,
+                )
+                .unwrap();
+            let stored = database.load_book(book.book_id).unwrap().unwrap();
+            assert_eq!(stored.shelf_slot, Some(7));
+            assert!(stored.sync_version > book.sync_version);
+            assert_eq!(stored.chapter_index, book.chapter_index);
+            assert_eq!(stored.char_offset, book.char_offset);
+            assert_eq!(stored.content_hash, book.content_hash);
+        }
         controller
-            .move_book_to_slot(&mut database, "desktop-test", 201, 7, 500, &mut overlay)
+            .move_book_to_slot(&mut database, "desktop-test", 201, 7, 600, &mut overlay)
             .unwrap();
         let stored_first = database.load_book(201).unwrap().unwrap();
         let stored_second = database.load_book(202).unwrap().unwrap();
         assert_eq!(stored_first.shelf_slot, Some(7));
-        assert_eq!(stored_second.shelf_slot, Some(2));
+        assert_eq!(stored_second.shelf_slot, Some(7));
+        assert_eq!(stored_second.sync_version, second.sync_version);
         assert!(stored_first.sync_version > first.sync_version);
-        assert!(stored_second.sync_version > second.sync_version);
-        // Non-slot user data is preserved by the swap.
-        assert_eq!(stored_first.chapter_index, first.chapter_index);
-        assert_eq!(stored_first.char_offset, first.char_offset);
-        assert_eq!(stored_first.content_hash, first.content_hash);
-        assert_eq!(stored_second.title, second.title);
-        assert_eq!(stored_second.content_hash, second.content_hash);
 
         let layout = controller.deck.shelf_layout(shelf_id).unwrap();
-        assert_eq!(layout.slot_of_book(201), Some(7));
-        assert_eq!(layout.slot_of_book(202), Some(2));
+        for book_id in [201_u64, 202, 203, 204, 205, 206] {
+            assert_eq!(layout.slot_of_book(book_id), Some(7));
+        }
+        assert!(overlay
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("移动到第 2 层第 3 列"));
 
         // Out-of-range slot is rejected without touching the database.
         let invalid = controller.move_book_to_slot(

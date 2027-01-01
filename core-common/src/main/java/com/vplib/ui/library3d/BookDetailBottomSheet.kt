@@ -60,12 +60,13 @@ data class ShelfBookSlot(
 /** All spine slots belonging to one of the 21 category shelves. */
 data class CategoryShelfState(
     val category: CategoryRule,
-    val slots: Map<Int, ShelfBookSlot>,
+    /** Books packed into each tier-major bay cell; a cell holds many spines. */
+    val slots: Map<Int, List<ShelfBookSlot>>,
 ) {
     val spines: List<ShelfBookSlot>
-        get() = slots.toSortedMap().values.toList()
+        get() = slots.toSortedMap().values.flatten()
 
-    fun isSlotOccupied(slotIndex: Int): Boolean = slots.containsKey(slotIndex)
+    fun isSlotOccupied(slotIndex: Int): Boolean = !slots[slotIndex].isNullOrEmpty()
 }
 
 /**
@@ -85,16 +86,19 @@ data class LibraryShelfLayout(
     fun placementOf(bookId: ULong): ShelfBookSlot? =
         shelves.values.asSequence()
             .flatMap { it.slots.values.asSequence() }
+            .flatten()
             .firstOrNull { it.book.id == bookId }
 
     fun isSlotOccupied(categoryId: Int, slotIndex: Int): Boolean =
-        shelves[categoryId]?.slots?.containsKey(slotIndex) == true
+        shelves[categoryId]?.isSlotOccupied(slotIndex) == true
 
     fun updateBook(book: LibraryBook): LibraryShelfLayout {
         val current = placementOf(book.id) ?: return this
         val shelf = shelves[current.categoryId] ?: return this
         val updatedSlots = shelf.slots.toMutableMap()
-        updatedSlots[current.slotIndex] = current.copy(book = book)
+        updatedSlots[current.slotIndex] = updatedSlots[current.slotIndex]
+            .orEmpty()
+            .map { if (it.book.id == book.id) it.copy(book = book) else it }
         return copy(
             shelves = shelves + (current.categoryId to shelf.copy(slots = updatedSlots.toMap())),
         )
@@ -116,7 +120,7 @@ data class LibraryShelfLayout(
             targetSlotIndex = current.slotIndex
         } else {
             targetSlotIndex = (0 until slotCapacity)
-                .firstOrNull { !existingTargetSlots.containsKey(it) }
+                .firstOrNull { existingTargetSlots[it].isNullOrEmpty() }
                 ?: return this
         }
 
@@ -125,7 +129,7 @@ data class LibraryShelfLayout(
             shelfId = newCategoryId.toULong(),
         )
         val targetSlots = existingTargetSlots.toMutableMap()
-        targetSlots[targetSlotIndex] = ShelfBookSlot(
+        targetSlots[targetSlotIndex] = targetSlots[targetSlotIndex].orEmpty() + ShelfBookSlot(
             slotIndex = targetSlotIndex,
             book = updatedBook,
             categoryId = targetRule.id,
@@ -143,7 +147,14 @@ data class LibraryShelfLayout(
             val sourceShelf = shelves[sourceCategoryId]
             if (sourceShelf != null) {
                 val sourceSlots = sourceShelf.slots.toMutableMap()
-                sourceSlots.remove(current.slotIndex)
+                val remaining = sourceSlots[current.slotIndex]
+                    .orEmpty()
+                    .filterNot { it.book.id == book.id }
+                if (remaining.isEmpty()) {
+                    sourceSlots.remove(current.slotIndex)
+                } else {
+                    sourceSlots[current.slotIndex] = remaining
+                }
                 updatedShelves[sourceCategoryId] = sourceShelf.copy(slots = sourceSlots.toMap())
             }
         }
@@ -153,10 +164,10 @@ data class LibraryShelfLayout(
 
     /**
      * Moves [book] to an explicit tier-major bay slot [targetSlotIndex]
-     * (0..slotCapacity-1), preserving its category. If another book occupies
-     * the target slot it is swapped back into the dragged book's old slot (or
-     * the first free slot when the dragged book had none). Invalid indices or
-     * unknown books are no-ops.
+     * (0..slotCapacity-1), preserving its category. A bay cell packs multiple
+     * spines side by side, so any books already in the target cell stay there
+     * and the dragged book is appended after them. Invalid indices or unknown
+     * books are no-ops.
      */
     fun moveBookToSlot(book: LibraryBook, targetSlotIndex: Int): LibraryShelfLayout {
         if (targetSlotIndex !in 0 until slotCapacity) return this
@@ -165,28 +176,20 @@ data class LibraryShelfLayout(
         if (current.slotIndex == targetSlotIndex) return this
 
         val updatedSlots = shelf.slots.toMutableMap()
-        val occupant = updatedSlots[targetSlotIndex]
-        updatedSlots.remove(current.slotIndex)
-        updatedSlots[targetSlotIndex] = ShelfBookSlot(
+        val source = updatedSlots[current.slotIndex].orEmpty()
+        val remaining = source.filterNot { it.book.id == book.id }
+        if (remaining.isEmpty()) {
+            updatedSlots.remove(current.slotIndex)
+        } else {
+            updatedSlots[current.slotIndex] = remaining
+        }
+        updatedSlots[targetSlotIndex] = updatedSlots[targetSlotIndex].orEmpty() + ShelfBookSlot(
             slotIndex = targetSlotIndex,
             book = book.copy(shelfSlot = targetSlotIndex),
             categoryId = shelf.category.id,
             zone = shelf.category.zone,
             colorHex = shelf.category.colorHex,
         )
-        if (occupant != null && occupant.book.id != book.id) {
-            val fallback = if (!updatedSlots.containsKey(current.slotIndex)) {
-                current.slotIndex
-            } else {
-                (0 until slotCapacity).firstOrNull { !updatedSlots.containsKey(it) }
-            }
-            if (fallback != null) {
-                updatedSlots[fallback] = occupant.copy(
-                    slotIndex = fallback,
-                    book = occupant.book.copy(shelfSlot = fallback),
-                )
-            }
-        }
         return copy(
             shelves = shelves + (
                 current.categoryId to shelf.copy(slots = updatedSlots.toMap())
@@ -205,31 +208,34 @@ data class LibraryShelfLayout(
             val orderedCategories = categories.sortedBy { it.id }
             val rulesById = orderedCategories.associateBy { it.id }
             val slotsByCategory = orderedCategories.associate { category ->
-                category.id to sortedMapOf<Int, ShelfBookSlot>()
+                category.id to sortedMapOf<Int, MutableList<ShelfBookSlot>>()
             }.toMutableMap()
 
             for (book in books) {
                 val rule = rulesById[book.categoryId] ?: continue
                 val slots = slotsByCategory.getValue(rule.id)
-                if (slots.values.any { it.book.id == book.id }) continue
+                if (slots.values.any { placed -> placed.any { it.book.id == book.id } }) continue
                 val preferred = book.shelfSlot
-                    ?.takeIf { it in 0 until slotCapacity && !slots.containsKey(it) }
+                    ?.takeIf { it in 0 until slotCapacity }
                 val targetSlot = preferred
-                    ?: (0 until slotCapacity).firstOrNull { !slots.containsKey(it) }
+                    ?: (0 until slotCapacity).firstOrNull { slots[it].isNullOrEmpty() }
                     ?: continue
-                slots[targetSlot] = ShelfBookSlot(
-                    slotIndex = targetSlot,
-                    book = book,
-                    categoryId = rule.id,
-                    zone = rule.zone,
-                    colorHex = rule.colorHex,
+                slots.getOrPut(targetSlot) { mutableListOf() }.add(
+                    ShelfBookSlot(
+                        slotIndex = targetSlot,
+                        book = book,
+                        categoryId = rule.id,
+                        zone = rule.zone,
+                        colorHex = rule.colorHex,
+                    ),
                 )
             }
 
             val shelves = orderedCategories.associate { rule ->
                 rule.id to CategoryShelfState(
                     category = rule,
-                    slots = slotsByCategory.getValue(rule.id).toMap(),
+                    slots = slotsByCategory.getValue(rule.id)
+                        .mapValues { (_, placed) -> placed.toList() },
                 )
             }
             return LibraryShelfLayout(shelves = shelves, slotCapacity = slotCapacity)

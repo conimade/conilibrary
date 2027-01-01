@@ -334,16 +334,6 @@ fun LibraryScreen(
         val nextLayout = shelfLayout.moveBookToSlot(updated, clamped)
         val nextOverrides = slotOverrides.toMutableMap()
         nextOverrides[book.id] = clamped
-        // Keep a swapped occupant's local override in sync with the layout so
-        // the L2 spine grid places it in its new bay immediately.
-        nextLayout.shelf(updated.categoryId)?.slots?.values?.forEach { slot ->
-            if (slot.book.id == book.id) return@forEach
-            val persisted = books.firstOrNull { it.id == slot.book.id }?.shelfSlot
-            val previous = slotOverrides[slot.book.id] ?: persisted
-            if (previous != slot.slotIndex) {
-                nextOverrides[slot.book.id] = slot.slotIndex
-            }
-        }
         slotOverrides = nextOverrides
         shelfLayout = nextLayout
         onBookShelfSlotChanged?.invoke(updated, clamped)

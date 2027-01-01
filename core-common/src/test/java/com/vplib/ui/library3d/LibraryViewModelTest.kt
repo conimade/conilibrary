@@ -593,7 +593,7 @@ class LibraryViewModelTest {
     }
 
     @Test
-    fun updateBookShelfSlotSwapsOccupantPersistsAndWritesSyncLog() = runBlocking {
+    fun updateBookShelfSlotPacksIntoOccupiedCellWithoutMovingExistingBooks() = runBlocking {
         val books = db.bookDao()
         val logs = db.syncLogDao()
         fun entity(id: Long, title: String, slot: Int) = BookEntity(
@@ -630,45 +630,45 @@ class LibraryViewModelTest {
 
         assertTrue(viewModel.updateBookShelfSlot(201uL, 7))
 
-        // Persistence runs on the IO dispatcher; wait for the swap to land.
+        // Persistence runs on the IO dispatcher; wait for the move to land.
         var moved = books.getById(201L)!!
-        var displaced = books.getById(202L)!!
+        var existing = books.getById(202L)!!
         repeat(100) {
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             moved = books.getById(201L)!!
-            displaced = books.getById(202L)!!
-            if (moved.shelfSlot == 7 && displaced.shelfSlot == 2) return@repeat
+            existing = books.getById(202L)!!
+            if (moved.shelfSlot == 7) return@repeat
             Thread.sleep(20)
         }
         assertEquals(7, moved.shelfSlot)
-        assertEquals(2, displaced.shelfSlot)
-        // Non-slot user data is preserved by the swap.
+        // The existing book in the target cell stays in that cell.
+        assertEquals(7, existing.shelfSlot)
+        assertTrue(moved.syncVersion > 1L)
+        assertEquals(1L, existing.syncVersion)
+        // Non-slot user data is preserved.
         assertEquals(42.0, moved.progress, 0.0)
         assertEquals(3, moved.chapterIndex)
         assertEquals(1024, moved.charOffset)
-        assertEquals("拖拽书二", displaced.title)
-        assertTrue(moved.syncVersion > 1L)
-        assertTrue(displaced.syncVersion > 1L)
+        assertEquals("拖拽书二", existing.title)
 
-        // Both swapped rows appended MessagePack UPSERT rows with shelf_slot.
+        // Only the dragged row appended a MessagePack UPSERT with shelf_slot.
         val moveRecord = decodeMap(logs.getForEntity("book", "201").last().payloadMsgpack).record()
         assertEquals(7L, moveRecord["shelf_slot"])
-        val displacedRecord = decodeMap(logs.getForEntity("book", "202").last().payloadMsgpack).record()
-        assertEquals(2L, displacedRecord["shelf_slot"])
+        val existingRecord = decodeMap(logs.getForEntity("book", "202").last().payloadMsgpack).record()
+        assertEquals(7L, existingRecord["shelf_slot"])
+        assertEquals(1, logs.getForEntity("book", "202").size)
 
-        // In-memory state exposes the new slot for both rows.
+        // In-memory state exposes the target slot for both books.
         repeat(100) {
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             val state = viewModel.state.value.books
-            if (state.first { it.id == 201uL }.shelfSlot == 7 &&
-                state.first { it.id == 202uL }.shelfSlot == 2
-            ) return@repeat
+            if (state.first { it.id == 201uL }.shelfSlot == 7) return@repeat
             Thread.sleep(20)
         }
         val state = viewModel.state.value.books
         assertEquals(7, state.first { it.id == 201uL }.shelfSlot)
-        assertEquals(2, state.first { it.id == 202uL }.shelfSlot)
-        assertEquals(setOf(201uL, 202uL), runtime.incrementalCalls.last().toSet())
+        assertEquals(7, state.first { it.id == 202uL }.shelfSlot)
+        assertEquals(listOf(201uL), runtime.incrementalCalls.last().toList())
 
         // Out-of-range slot is normalized to automatic placement (null).
         assertTrue(viewModel.updateBookShelfSlot(201uL, 999))
@@ -678,6 +678,7 @@ class LibraryViewModelTest {
             Thread.sleep(20)
         }
         assertEquals(null, books.getById(201L)!!.shelfSlot)
+        assertEquals(7, books.getById(202L)!!.shelfSlot)
     }
 
     private fun blankPage(chapterIndex: Int) = ReaderPage(

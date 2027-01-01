@@ -258,7 +258,7 @@ class BookDetailBottomSheetTest {
     }
 
     @Test
-    fun shelfLayoutHonorsExplicitShelfSlotAndSwapMovesOccupantToOldSlot() {
+    fun shelfLayoutHonorsExplicitShelfSlotAndPacksMovedBookIntoOccupiedCell() {
         val allCategories = categories()
         val positioned = listOf(
             sampleBooks[0].copy(shelfSlot = 17),
@@ -269,18 +269,20 @@ class BookDetailBottomSheetTest {
         assertEquals(7, layout.placementOf(102uL)!!.slotIndex)
 
         val dragged = positioned[0]
-        val swapped = layout.moveBookToSlot(dragged, 7)
-        val moved = swapped.placementOf(101uL)!!
+        val movedLayout = layout.moveBookToSlot(dragged, 7)
+        val moved = movedLayout.placementOf(101uL)!!
         assertEquals(7, moved.slotIndex)
         assertEquals(7, moved.book.shelfSlot)
-        val occupant = swapped.placementOf(102uL)!!
-        assertEquals(17, occupant.slotIndex)
-        assertEquals(17, occupant.book.shelfSlot)
+        val occupant = movedLayout.placementOf(102uL)!!
+        assertEquals(7, occupant.slotIndex)
+        assertEquals(7, occupant.book.shelfSlot)
+        assertEquals(2, movedLayout.shelf(13)!!.slots[7]!!.size)
+        assertFalse(movedLayout.isSlotOccupied(13, 17))
 
         // Out-of-range or unknown moves are no-ops.
-        assertEquals(swapped, swapped.moveBookToSlot(dragged, 30))
-        assertEquals(swapped, swapped.moveBookToSlot(dragged, -1))
-        assertEquals(swapped, swapped.moveBookToSlot(dragged.copy(id = 999uL), 7))
+        assertEquals(movedLayout, movedLayout.moveBookToSlot(dragged, 30))
+        assertEquals(movedLayout, movedLayout.moveBookToSlot(dragged, -1))
+        assertEquals(movedLayout, movedLayout.moveBookToSlot(dragged.copy(id = 999uL), 7))
 
         // An out-of-range stored slot falls back to automatic placement.
         val fallback = LibraryShelfLayout.build(

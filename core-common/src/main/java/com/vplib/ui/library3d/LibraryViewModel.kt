@@ -332,40 +332,38 @@ class LibraryViewModel(
      * in the same transaction so the new position syncs to other devices.
      * [shelfSlot] must be a tier-major bay index in 0..29; null restores
      * automatic layout. Returns the updated book (or null when not found).
+     *
+     * A shelf bay cell packs multiple spines side by side, so dropping a book
+     * onto an occupied cell only moves the dragged book; existing books in
+     * that cell stay put and are shown alongside it.
      */
     fun updateBookShelfSlot(bookId: ULong, shelfSlot: Int?): Boolean {
         val normalized = shelfSlot?.takeIf { it in 0 until LibraryShelfLayout.SHELF_SLOT_CAPACITY }
         viewModelScope.launch {
             val saved = withContext(ioDispatcher) {
                 val existing = database.bookDao().getById(bookId.toLong())
-                    ?: return@withContext emptyList()
-                if (existing.isDeleted) return@withContext emptyList()
+                    ?: return@withContext null
+                if (existing.isDeleted) return@withContext null
                 if (existing.shelfSlot == normalized) {
-                    val activeOccupant = normalized?.let { target ->
-                        database.bookDao().getActiveBooks().firstOrNull {
-                            it.bookId != existing.bookId &&
-                                it.categoryId == existing.categoryId &&
-                                it.shelfSlot == target
-                        }
-                    }
-                    if (activeOccupant == null) {
-                        listOf(existing)
-                    } else {
-                        persistShelfSlotSwap(existing, normalized)
-                    }
+                    existing
                 } else {
-                    persistShelfSlotSwap(existing, normalized)
+                    val updated = existing.copy(shelfSlot = normalized)
+                    database.bookDao().update(updated, deviceId, clock())
+                    updated
                 }
             }
-            if (saved.isEmpty()) return@launch
-            val libraryBooks = saved.map { it.toLibraryBook() }
+            if (saved == null) return@launch
+            val libraryBook = saved.toLibraryBook()
             _state.update { current ->
-                val byId = libraryBooks.associateBy { it.id }
-                current.copy(books = current.books.map { byId[it.id] ?: it })
+                current.copy(
+                    books = current.books.map {
+                        if (it.id == libraryBook.id) libraryBook else it
+                    },
+                )
             }
             eventBus?.emit(LibraryUiEvent.LibraryChanged)
             try {
-                runtime?.applyIncrementalSync(libraryBooks.map { it.id })
+                runtime?.applyIncrementalSync(listOf(libraryBook.id))
             } catch (error: Throwable) {
                 android.util.Log.w(
                     "VplibRuntime",
@@ -374,49 +372,6 @@ class LibraryViewModel(
             }
         }
         return true
-    }
-
-    /**
-     * Writes [existing]'s new `shelf_slot` and, when another active book of the
-     * same category occupies the target bay, swaps that occupant into the
-     * dragged book's previous slot (or the first free bay) in one transaction.
-     * Every changed row appends its own MessagePack UPSERT sync_log entry.
-     */
-    private suspend fun persistShelfSlotSwap(
-        existing: BookEntity,
-        normalized: Int?,
-    ): List<BookEntity> = database.withTransaction {
-        val now = clock()
-        val active = database.bookDao().getActiveBooks()
-        val occupant = normalized?.let { target ->
-            active.firstOrNull {
-                it.bookId != existing.bookId &&
-                    it.categoryId == existing.categoryId &&
-                    it.shelfSlot == target
-            }
-        }
-        val previousSlot = existing.shelfSlot
-        if (occupant != null) {
-            val occupied = active.asSequence()
-                .filter {
-                    it.bookId != existing.bookId &&
-                        it.bookId != occupant.bookId &&
-                        it.categoryId == existing.categoryId
-                }
-                .mapNotNull { it.shelfSlot }
-                .toSet()
-            val fallback = previousSlot?.takeIf { it != normalized && it !in occupied }
-                ?: (0 until LibraryShelfLayout.SHELF_SLOT_CAPACITY)
-                    .firstOrNull { it != normalized && it !in occupied }
-            val movedOccupant = occupant.copy(shelfSlot = fallback)
-            database.bookDao().update(movedOccupant, deviceId, now)
-        }
-        val updated = existing.copy(shelfSlot = normalized)
-        database.bookDao().update(updated, deviceId, now)
-        active.map { it.bookId }
-            .plus(existing.bookId)
-            .distinct()
-            .mapNotNull { database.bookDao().getById(it) }
     }
 
     /** Imports SAF document URIs on the IO dispatcher and refreshes Room. */
