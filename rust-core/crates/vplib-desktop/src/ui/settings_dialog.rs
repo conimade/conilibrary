@@ -109,26 +109,24 @@ pub fn draw(
             ui.add_space(8.0);
             ui.label(RichText::new("界面字体").strong());
             let current_label = ui_font_family.unwrap_or(BUNDLED_UI_FONT_LABEL);
-            egui::ComboBox::from_id_salt("conilibrary_ui_font")
-                .width(280.0)
-                .selected_text(current_label)
-                .show_ui(ui, |ui| {
+            ui.label(format!("当前字体：{current_label}"));
+            egui::ScrollArea::vertical()
+                .id_salt("conilibrary_ui_font_list")
+                .max_height(180.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                     if ui
-                        .selectable_label(ui_font_family.is_none(), BUNDLED_UI_FONT_LABEL)
+                        .radio(ui_font_family.is_none(), BUNDLED_UI_FONT_LABEL)
                         .clicked()
                     {
                         outcome.ui_font_family = Some(None);
                     }
-                    egui::ScrollArea::vertical()
-                        .max_height(240.0)
-                        .show(ui, |ui| {
-                            for family in available_fonts {
-                                let selected = ui_font_family == Some(family.as_str());
-                                if ui.selectable_label(selected, family).clicked() {
-                                    outcome.ui_font_family = Some(Some(family.clone()));
-                                }
-                            }
-                        });
+                    for family in available_fonts {
+                        let selected = ui_font_family == Some(family.as_str());
+                        if ui.radio(selected, family).clicked() {
+                            outcome.ui_font_family = Some(Some(family.clone()));
+                        }
+                    }
                 });
             ui.label(
                 RichText::new("选择已安装的 Windows 字体作为界面字体；不可用时自动回退内置文津宋体。")

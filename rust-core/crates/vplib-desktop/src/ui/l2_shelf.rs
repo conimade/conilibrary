@@ -492,7 +492,12 @@ fn paint_spine_text(painter: &Painter, spine: Rect, key: SpineTextKey, entry: &S
     } else {
         let font_size = key.font_size_px as f32;
         let start_y = spine.top() + font_size * 0.9 - entry.row_height * 0.5;
-        let pos = Pos2::new(spine.center().x - entry.galley.size().x * 0.5, start_y);
+        // `LayoutJob::halign = Center` lays the stacked glyph rows out around
+        // local x = 0, so the galley's mesh bounds are centered on zero rather
+        // than starting at zero. Offset by the mesh centre to keep the glyphs
+        // centered on the spine.
+        let local_center_x = entry.galley.mesh_bounds.center().x;
+        let pos = Pos2::new(spine.center().x - local_center_x, start_y);
         painter.with_clip_rect(clip).add(egui::Shape::Text(TextShape::new(
             pos,
             entry.galley.clone(),
@@ -945,6 +950,46 @@ mod tests {
             },
         );
         assert_eq!(count_text_shapes(&output.shapes), 1);
+    }
+
+    #[test]
+    fn stacked_cjk_spine_title_is_horizontally_centered_on_spine() {
+        let ctx = Context::default();
+        let spine = Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(18.0, 300.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1360.0, 910.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::new("stacked_spine_center_test"),
+                ));
+                let font_size = spine_font_size(spine.width());
+                let row_height = spine_line_height(font_size);
+                let (key, row_height) =
+                    spine_text_key(1, "黑暗物质三部曲", spine, font_size, row_height)
+                        .expect("title key");
+                let entry = SpineTextEntry {
+                    galley: layout_spine_galley(&painter, "黑暗物质三部曲", key),
+                    row_height,
+                };
+                paint_spine_text(&painter, spine, key, &entry);
+            },
+        );
+        let mut found = false;
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                let bounds = text.visual_bounding_rect();
+                assert!(
+                    (bounds.center().x - spine.center().x).abs() < 0.01,
+                    "spine title {bounds:?} should be centered on spine {spine:?}"
+                );
+                found = true;
+            }
+        }
+        assert!(found, "expected one spine title text shape");
     }
 
     #[test]

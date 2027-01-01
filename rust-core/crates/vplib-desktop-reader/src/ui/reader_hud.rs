@@ -3362,12 +3362,22 @@ impl ReaderHud {
                                                 .unwrap_or_else(|| font_display_label(id))
                                         })
                                         .unwrap_or_else(|| BUNDLED_READER_FONT_LABEL.to_owned());
-                                    egui::ComboBox::from_id_salt("conireader_reader_font")
-                                        .width(panel_width)
-                                        .selected_text(current_font_label)
-                                        .show_ui(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "当前字体：{current_font_label}"
+                                        ))
+                                        .small()
+                                        .color(Color32::from_rgb(122, 82, 48)),
+                                    );
+                                    ui.add_space(4.0);
+                                    let list_height = (panel_height - 190.0).max(180.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("conireader_reader_font_list")
+                                        .max_height(list_height)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
                                             if ui
-                                                .selectable_label(
+                                                .radio(
                                                     snapshot.font_family.is_none(),
                                                     BUNDLED_READER_FONT_LABEL,
                                                 )
@@ -3376,26 +3386,19 @@ impl ReaderHud {
                                                 panel_actions
                                                     .push(ReaderPanelAction::SelectFont(None));
                                             }
-                                            egui::ScrollArea::vertical()
-                                                .max_height(220.0)
-                                                .show(ui, |ui| {
-                                                    for choice in &snapshot.available_fonts {
-                                                        let selected = snapshot
-                                                            .font_family
-                                                            .as_deref()
-                                                            == Some(choice.id.as_str());
-                                                        if ui
-                                                            .selectable_label(selected, &choice.label)
-                                                            .clicked()
-                                                        {
-                                                            panel_actions.push(
-                                                                ReaderPanelAction::SelectFont(Some(
-                                                                    choice.id.clone(),
-                                                                )),
-                                                            );
-                                                        }
-                                                    }
-                                                });
+                                            for choice in &snapshot.available_fonts {
+                                                let selected = snapshot
+                                                    .font_family
+                                                    .as_deref()
+                                                    == Some(choice.id.as_str());
+                                                if ui.radio(selected, &choice.label).clicked() {
+                                                    panel_actions.push(
+                                                        ReaderPanelAction::SelectFont(Some(
+                                                            choice.id.clone(),
+                                                        )),
+                                                    );
+                                                }
+                                            }
                                         });
                                 }
                                 ReaderSettingsPage::ImportFont => {
