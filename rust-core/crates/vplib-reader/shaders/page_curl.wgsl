@@ -43,6 +43,19 @@ struct PageCurlUniform {
 @group(0) @binding(2) var tex_next: texture_2d<f32>;
 @group(0) @binding(3) var tex_sampler: sampler;
 
+// V2.2 paper appearance (matches PaperAppearanceUniform, 64 bytes).
+struct PaperAppearance {
+    paper_color: vec4<f32>,
+    text_color: vec4<f32>,
+    secondary_text_color: vec4<f32>,
+    // x: texture_intensity, y: texture_scale, z: page_aspect_ratio, w: is_dark_paper
+    texture_params: vec4<f32>,
+};
+
+@group(1) @binding(0) var paper_tex: texture_2d<f32>;
+@group(1) @binding(1) var paper_sampler: sampler;
+@group(1) @binding(2) var<uniform> paper: PaperAppearance;
+
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -72,6 +85,41 @@ fn encode_srgb(c: vec3<f32>) -> vec3<f32> {
     let lo = x * 12.92;
     let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055;
     return select(hi, lo, x <= vec3<f32>(0.0031308));
+}
+
+// Logical page-local texture UV. The paper texture is bound to page geometry,
+// never to screen pixels, so it deforms with the curling mesh. In dual-page
+// spread mode the left and right pages tile independently.
+fn paper_uv_for_page(uv: vec2<f32>) -> vec2<f32> {
+    let scale = max(paper.texture_params.y, 0.1);
+    let base_tiling = 4.0 / scale;
+    if (params.mode == 3u) {
+        let left = uv.x < 0.5;
+        let local_x = select((uv.x - 0.5) * 2.0, uv.x * 2.0, left);
+        let page_aspect = max(paper.texture_params.z * 0.5, 0.1);
+        return vec2<f32>(local_x * page_aspect * base_tiling, uv.y * base_tiling);
+    }
+    let page_aspect = max(paper.texture_params.z, 0.1);
+    return vec2<f32>(uv.x * page_aspect * base_tiling, uv.y * base_tiling);
+}
+
+struct PaperTap {
+    grain: f32,
+    micro_normal: vec2<f32>,
+};
+
+fn sample_paper(uv: vec2<f32>) -> PaperTap {
+    let intensity = clamp(paper.texture_params.x, 0.0, 1.0);
+    if (intensity <= 0.001) {
+        return PaperTap(0.0, vec2<f32>(0.0, 0.0));
+    }
+    let texel = textureSampleLevel(paper_tex, paper_sampler, paper_uv_for_page(uv), 0.0);
+    let signed_height = (texel.r - 0.5) * 2.0;
+    let dark = paper.texture_params.w > 0.5;
+    let grain_amp = select(0.08, 0.004, dark);
+    let grain = signed_height * intensity * grain_amp;
+    let micro = (texel.gb * 2.0 - 1.0) * intensity * 0.35;
+    return PaperTap(grain, micro);
 }
 
 fn mode_curl(uv: vec2<f32>) -> vec3<f32> {
@@ -122,11 +170,15 @@ fn mode_curl(uv: vec2<f32>) -> vec3<f32> {
     // Backside of the sheet shows through past the half-turn.
     let half_turn = 0.5 * 3.14159265;
     let back = smoothstep(half_turn - 0.16, half_turn + 0.16, alpha);
-    let backside_color = mix(sheet, params.paper_tint.rgb, 0.78);
+    let paper_tap = sample_paper(uv);
+    let back_paper = clamp(params.paper_tint.rgb + vec3<f32>(paper_tap.grain), vec3<f32>(0.0), vec3<f32>(1.0));
+    let backside_color = mix(sheet, back_paper, 0.78);
     var color = mix(sheet, backside_color, back);
 
-    // Simple directional lighting across the bent sheet.
-    let surface_normal = vec3<f32>(normal.x * cos_alpha, normal.y * cos_alpha, sin_alpha);
+    // Simple directional lighting across the bent sheet. The paper micro normal
+    // perturbs the curling surface normal for diffuse and specular response.
+    let surface_normal = normalize(vec3<f32>(normal.x * cos_alpha, normal.y * cos_alpha, sin_alpha)
+        + vec3<f32>(paper_tap.micro_normal.x, paper_tap.micro_normal.y, 0.0));
     let light_dir = normalize(vec3<f32>(-0.35, -0.55, 0.76));
     let diffuse = clamp(dot(surface_normal, light_dir), 0.0, 1.0);
     let curved = smoothstep(0.0, 0.28, sin_alpha);

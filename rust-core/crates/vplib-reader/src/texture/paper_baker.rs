@@ -618,7 +618,6 @@ mod tests {
             let g_min = data.pixels.chunks_exact(4).map(|p| p[1]).min().unwrap();
             let g_max = data.pixels.chunks_exact(4).map(|p| p[1]).max().unwrap();
             assert!(g_min < 128 && g_max > 128, "{id:?} normals collapsed");
-            assert!(g_min >= 0 && g_max <= 255);
         }
     }
 

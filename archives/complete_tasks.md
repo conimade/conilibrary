@@ -1021,3 +1021,8 @@
   - **目标文件**：`rust-core/crates/vplib-reader/src/texture/gpu_paper.rs`
   - **实现**：新增 `PaperTextureManager`（Repeat 采样 + 线性三线性 Mipmap、CPU 2×2 盒滤波 Mip 链上传、最多 2 张活跃纹理 LRU 缓存与淘汰释放）；`#[repr(C)] PaperAppearanceUniform`（64 字节：线性纸色/字色/派生次文字色 + 强度/缩放/宽高比/深色纸标记），`update_uniform`/`update_appearance` 仅 `queue.write_buffer` 原地更新 64 字节。
   - **验证**：`cargo test -p vplib-reader texture::` 12 项通过（Uniform 64 字节布局与线性派生色、深色纸标记与非法宽高比回退、原地更新地址不变、LRU 保留最近 2 张并淘汰最旧、512 含 Mip 显存 ~1.33MB ≤ 4MB、Mip 盒滤波尺寸与均值）；`cargo check --workspace` 通过（仅存量无关警告）。
+
+- [x] **T-2206：改造 `page_curl.wgsl` 与正文文本着色器实现物理级纸纹融合**
+  - **目标文件**：`rust-core/crates/vplib-reader/shaders/page_curl.wgsl`、`rust-core/crates/vplib-reader/src/render_pass.rs`（实际路径）
+  - **实现**：`page_curl.wgsl` 新增 group(1) 纸纹绑定与逻辑页面局部 UV（含 `texture_scale`/宽高比、双页左右独立平铺），零均值高度偏置、深色纸限幅、微法线扰动卷曲曲面法线；重写 `PAPER_WGSL` 为纸纹采样 + 零均值线性偏置 + 微法线光照 + 双页独立平铺与中缝阴影叠乘；`ReaderRenderPass` 接入 `PaperTextureManager`（页面与翻页管线共享绑定组）并新增 `set_appearance`；新增 `ReaderTheme::from_appearance` 同步 glyphon 文本色与批注高亮色。
+  - **验证**：`cargo test -p vplib-reader render_pass::` 18 项通过（含 naga 校验 `PAGE_CURL_WGSL`/`PAPER_WGSL`、新外观→主题颜色/高亮 alpha、Uniform 64 字节）；`cargo check -p vplib-reader --tests` 通过（新代码无警告）。

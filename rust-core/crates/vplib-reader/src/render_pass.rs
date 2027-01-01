@@ -22,7 +22,14 @@ use glyphon::{
 };
 use thiserror::Error;
 
+use vplib_common::config::color_math::{
+    linear_to_srgb, mix_linear, relative_luminance_linear, ResolvedAppearancePalette,
+    DARK_PAPER_LUMINANCE_THRESHOLD,
+};
+use vplib_common::config::ReaderAppearanceConfig;
+
 use crate::dual_page::{compose_spread_plan, SpreadPageContent};
+use crate::texture::gpu_paper::{PaperAppearanceUniform, PaperTextureManager};
 use crate::layout::{
     code_block_badge_label, code_block_badge_width, code_line_number_text_width,
     script_baseline_shift, LayoutGlyph, LayoutLine, LayoutLineKind, PageLayout,
@@ -322,6 +329,55 @@ impl ReaderTheme {
             1.6
         };
         Ok(theme)
+    }
+
+    /// Build a reader theme from the V2.2 three-way appearance config so
+    /// glyphon text colors and annotation highlights track paper/text colors.
+    pub fn from_appearance(config: &ReaderAppearanceConfig) -> Self {
+        let palette = ResolvedAppearancePalette::from_config(config);
+        let background = RgbaColor::from_hex(&config.paper_color_hex)
+            .unwrap_or(RgbaColor::opaque(0xFB, 0xF9, 0xF5))
+            .with_alpha(255);
+        let foreground = RgbaColor::from_hex(&config.text_color_hex)
+            .unwrap_or(RgbaColor::opaque(0x18, 0x18, 0x18))
+            .with_alpha(255);
+        let highlight_rgb = linear_to_srgb([
+            palette.highlight_rgba[0],
+            palette.highlight_rgba[1],
+            palette.highlight_rgba[2],
+        ]);
+        let highlight = RgbaColor::new(
+            highlight_rgb[0],
+            highlight_rgb[1],
+            highlight_rgb[2],
+            (palette.highlight_rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+        let style = if palette.is_dark_paper {
+            PaperStyle::Night
+        } else if background.g > background.r && background.g >= background.b {
+            PaperStyle::EyeCare
+        } else {
+            PaperStyle::Parchment
+        };
+        let mut theme = build_theme(
+            "appearance",
+            "自定义外观",
+            style,
+            background,
+            foreground,
+            highlight.with_alpha(255),
+            0.0,
+            0.0,
+        );
+        theme.highlight = highlight;
+        theme.underline = foreground;
+        theme.paper_back = RgbaColor::lerp(
+            background,
+            RgbaColor::opaque(255, 255, 255),
+            if style.is_pure_black() { 0.055 } else { 0.07 },
+        )
+        .with_alpha(255);
+        theme
     }
 
     pub fn is_pure_black_background(&self) -> bool {
@@ -1900,55 +1956,45 @@ fn build_image_vertices(placement: &ImagePlacement, page_size: [f32; 2]) -> [Ima
     ]
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-struct PaperUniform {
-    base_color: [f32; 4],
-    grain_color: [f32; 4],
-    accent: [f32; 4],
-    screen_size: [f32; 2],
-    paper_mode: f32,
-    vignette: f32,
-}
-
-fn paper_uniform_for_theme(theme: &ReaderTheme, width: f32, height: f32) -> PaperUniform {
-    let base_color = theme.background.to_linear();
-    let grain_rgb = match theme.style {
-        PaperStyle::Parchment => RgbaColor::lerp(theme.foreground, theme.background, 0.55),
-        PaperStyle::EyeCare => RgbaColor::lerp(theme.accent, theme.background, 0.6),
-        PaperStyle::Night => RgbaColor::opaque(0, 0, 0),
-    };
-    let linear = grain_rgb.to_linear();
-    let grain_alpha = if theme.style.is_pure_black() {
-        0.0
-    } else {
-        theme.grain_strength.max(0.0)
-    };
-    PaperUniform {
-        base_color,
-        grain_color: [linear[0], linear[1], linear[2], grain_alpha],
-        accent: theme.accent.to_linear(),
-        screen_size: [width.max(1.0), height.max(1.0)],
-        paper_mode: theme.style.shader_mode(),
-        vignette: if theme.style.is_pure_black() {
+/// Build the paper appearance uniform for a legacy theme-only path. The V2.2
+/// appearance path uses [`PaperAppearanceUniform::from_config`] directly.
+fn paper_uniform_for_theme(theme: &ReaderTheme, width: f32, height: f32) -> PaperAppearanceUniform {
+    let paper_color = theme.background.to_linear();
+    let text_color = theme.foreground.to_linear();
+    let secondary = mix_linear(
+        [paper_color[0], paper_color[1], paper_color[2]],
+        [text_color[0], text_color[1], text_color[2]],
+        0.50,
+    );
+    let dark = relative_luminance_linear([paper_color[0], paper_color[1], paper_color[2]])
+        <= DARK_PAPER_LUMINANCE_THRESHOLD;
+    PaperAppearanceUniform {
+        paper_color,
+        text_color,
+        secondary_text_color: [secondary[0], secondary[1], secondary[2], 1.0],
+        texture_intensity: if theme.style.is_pure_black() {
             0.0
         } else {
-            theme.vignette_strength.max(0.0)
+            theme.grain_strength.max(0.0)
         },
+        texture_scale: 1.0,
+        page_aspect_ratio: width.max(1.0) / height.max(1.0),
+        is_dark_paper: if dark { 1.0 } else { 0.0 },
     }
 }
 
 const PAPER_WGSL: &str = r#"
-struct PaperUniform {
-    base_color: vec4<f32>,
-    grain_color: vec4<f32>,
-    accent: vec4<f32>,
-    screen_size: vec2<f32>,
-    paper_mode: f32,
-    vignette: f32,
+struct PaperAppearance {
+    paper_color: vec4<f32>,
+    text_color: vec4<f32>,
+    secondary_text_color: vec4<f32>,
+    // x: texture_intensity, y: texture_scale, z: page_aspect_ratio, w: is_dark_paper
+    texture_params: vec4<f32>,
 };
 
-@group(0) @binding(0) var<uniform> paper: PaperUniform;
+@group(0) @binding(0) var paper_tex: texture_2d<f32>;
+@group(0) @binding(1) var paper_sampler: sampler;
+@group(0) @binding(2) var<uniform> mat: PaperAppearance;
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -1969,54 +2015,51 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return out;
 }
 
-fn hash21(p: vec2<f32>) -> f32 {
-    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
-    p3 = p3 + dot(p3, vec3<f32>(p3.y, p3.z, p3.x) + vec3<f32>(33.33));
-    return fract((p3.x + p3.y) * p3.z);
-}
-
-fn value_noise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
-    let a = hash21(i);
-    let b = hash21(i + vec2<f32>(1.0, 0.0));
-    let c = hash21(i + vec2<f32>(0.0, 1.0));
-    let d = hash21(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+fn spine_gutter_shadow(uv: vec2<f32>) -> f32 {
+    let d = abs(uv.x - 0.5) / 0.022;
+    if (d >= 1.0) {
+        return 0.0;
+    }
+    let falloff = 1.0 - d;
+    return 0.72 * exp(-6.0 * d * d) + 0.28 * falloff * falloff;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let size = max(paper.screen_size, vec2<f32>(1.0));
-    let pixel = in.uv * size;
-    var color = paper.base_color.rgb;
+    let aspect = max(mat.texture_params.z, 0.1);
+    let spread = aspect >= 1.25;
+    let intensity = clamp(mat.texture_params.x, 0.0, 1.0);
+    let scale = max(mat.texture_params.y, 0.1);
+    let dark = mat.texture_params.w > 0.5;
 
-    if (paper.paper_mode < 0.5) {
-        // Parchment: warm mottled fibres plus a faint centered glow.
-        let broad = value_noise(pixel / 90.0);
-        let fine = value_noise(pixel / 14.0 + vec2<f32>(7.3, 2.1));
-        let streak = value_noise(vec2<f32>(pixel.x / 140.0, pixel.y / 6.0));
-        let grain = (broad * 0.55 + fine * 0.30 + streak * 0.15) - 0.5;
-        color = color + paper.grain_color.rgb * grain * paper.grain_color.a;
-        let center = smoothstep(0.9, 0.0, length(in.uv - vec2<f32>(0.5)));
-        color = color * (1.0 + 0.03 * center);
-        let edge = smoothstep(0.35, 1.0, length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.05, 1.12)));
-        color = color * (1.0 - paper.vignette * edge);
-    } else if (paper.paper_mode < 1.5) {
-        // Eye-care green: gentle vertical gradient with minimal grain.
-        let t = clamp(in.uv.y, 0.0, 1.0);
-        color = mix(color * 1.02, color * 0.97, t);
-        let noise = value_noise(pixel / 42.0) - 0.5;
-        color = color + paper.grain_color.rgb * noise * paper.grain_color.a;
-        let edge = smoothstep(0.4, 1.0, length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.05, 1.12)));
-        color = color * (1.0 - paper.vignette * edge);
-    } else {
-        // Pure black night: exact base color with no grain or vignette lift.
-        color = paper.base_color.rgb;
+    // Logical page-local UV: left/right spread pages tile independently.
+    let page_aspect = select(aspect, aspect * 0.5, spread);
+    let local_uv = select(in.uv, vec2<f32>(fract(in.uv.x * 2.0), in.uv.y), spread);
+    let base_tiling = 4.0 / scale;
+    let tiled_uv = vec2<f32>(local_uv.x * page_aspect * base_tiling, local_uv.y * base_tiling);
+
+    var color = mat.paper_color.rgb;
+    var micro = vec2<f32>(0.0, 0.0);
+    if (intensity > 0.001) {
+        let texel = textureSample(paper_tex, paper_sampler, tiled_uv);
+        let signed_height = (texel.r - 0.5) * 2.0;
+        let grain_amp = select(0.08, 0.004, dark);
+        color = clamp(color + vec3<f32>(signed_height * intensity * grain_amp), vec3<f32>(0.0), vec3<f32>(1.0));
+        micro = (texel.gb * 2.0 - 1.0) * intensity * 0.35;
     }
-    color = max(color, vec3<f32>(0.0));
-    return vec4<f32>(color, 1.0);
+
+    // Micro-normal modulation gives the paper grain a soft directional response.
+    let normal = normalize(vec3<f32>(micro.x, micro.y, 1.0));
+    let light_dir = normalize(vec3<f32>(-0.35, -0.55, 0.76));
+    let light = 0.86 + 0.14 * clamp(dot(normal, light_dir), 0.0, 1.0);
+    color = color * light;
+
+    if (spread) {
+        let gutter = spine_gutter_shadow(in.uv);
+        let dark_strength = select(1.0, 0.35, dark);
+        color = color * (1.0 - 0.16 * 0.85 * gutter * dark_strength);
+    }
+    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }
 "#;
 
@@ -2164,8 +2207,7 @@ pub struct ReaderRenderPass {
     page_views: [wgpu::TextureView; 2],
 
     paper_pipeline: wgpu::RenderPipeline,
-    paper_bind_group: wgpu::BindGroup,
-    paper_uniform: wgpu::Buffer,
+    paper_textures: PaperTextureManager,
 
     overlay_pipeline: wgpu::RenderPipeline,
 
@@ -2208,27 +2250,19 @@ impl ReaderRenderPass {
         let width = width.max(1);
         let height = height.max(1);
 
-        // ---- Paper procedural background pipeline ----
+        // ---- Paper texture + appearance pipeline ----
+        let mut paper_textures = PaperTextureManager::new(device, queue);
+        paper_textures.update_uniform(
+            queue,
+            paper_uniform_for_theme(&theme, width as f32, height as f32),
+        );
         let paper_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vplib-reader-paper-shader"),
             source: wgpu::ShaderSource::Wgsl(PAPER_WGSL.into()),
         });
-        let paper_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("vplib-reader-paper-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
         let paper_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vplib-reader-paper-pipeline-layout"),
-            bind_group_layouts: &[&paper_bgl],
+            bind_group_layouts: &[paper_textures.bind_group_layout()],
             push_constant_ranges: &[],
         });
         let paper_pipeline = build_pipeline(
@@ -2240,22 +2274,6 @@ impl ReaderRenderPass {
             PAGE_TARGET_FORMAT,
             wgpu::BlendState::REPLACE,
         );
-        let paper_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vplib-reader-paper-uniform"),
-            size: size_of::<PaperUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let initial_paper = paper_uniform_for_theme(&theme, width as f32, height as f32);
-        queue.write_buffer(&paper_uniform, 0, bytemuck::bytes_of(&initial_paper));
-        let paper_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vplib-reader-paper-bind-group"),
-            layout: &paper_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: paper_uniform.as_entire_binding(),
-            }],
-        });
 
         // ---- Overlay (rects + wavy underlines) pipeline ----
         let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2431,7 +2449,7 @@ impl ReaderRenderPass {
         });
         let curl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vplib-reader-page-curl-pipeline-layout"),
-            bind_group_layouts: &[&curl_bind_group_layout],
+            bind_group_layouts: &[&curl_bind_group_layout, paper_textures.bind_group_layout()],
             push_constant_ranges: &[],
         });
         let curl_pipeline = build_pipeline(
@@ -2502,8 +2520,7 @@ impl ReaderRenderPass {
             page_textures,
             page_views,
             paper_pipeline,
-            paper_bind_group,
-            paper_uniform,
+            paper_textures,
             overlay_pipeline,
             quad_pipeline,
             quad_uniform,
@@ -2590,8 +2607,36 @@ impl ReaderRenderPass {
         self.theme = theme;
         let [width, height] = self.page_size;
         let uniform = paper_uniform_for_theme(&self.theme, width as f32, height as f32);
-        queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&uniform));
+        self.paper_textures.update_uniform(queue, uniform);
         self.rebuild_all_plans();
+    }
+
+    /// V2.2 live appearance update: paper color, text color, paper texture,
+    /// intensity and scale. Only uniforms are rewritten; glyphon re-renders
+    /// text/highlights with the new colors on the next frame.
+    pub fn set_appearance(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache_root: &std::path::Path,
+        config: &ReaderAppearanceConfig,
+    ) {
+        let theme = ReaderTheme::from_appearance(config);
+        self.set_theme(queue, theme);
+        let [width, height] = self.page_size;
+        self.paper_textures.update_appearance(
+            queue,
+            config,
+            width as f32 / height.max(1) as f32,
+        );
+        self.paper_textures
+            .set_paper_texture(device, queue, cache_root, config.paper_texture_id);
+        self.rebuild_all_plans();
+    }
+
+    /// Read access to the paper texture cache / appearance binding group.
+    pub fn paper_textures(&self) -> &PaperTextureManager {
+        &self.paper_textures
     }
 
     /// Recreates the offscreen page targets after a viewport size change.
@@ -2620,7 +2665,7 @@ impl ReaderRenderPass {
             },
         );
         let paper = paper_uniform_for_theme(&self.theme, width as f32, height as f32);
-        queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&paper));
+        self.paper_textures.update_uniform(queue, paper);
         let quad = QuadUniform {
             screen_size: [width as f32, height as f32],
             _padding: [0.0, 0.0],
@@ -3007,9 +3052,9 @@ impl ReaderRenderPass {
                 occlusion_query_set: None,
             });
 
-            // 1. Procedural paper background.
+            // 1. Paper background with procedural grain texture.
             pass.set_pipeline(&self.paper_pipeline);
-            pass.set_bind_group(0, &self.paper_bind_group, &[]);
+            pass.set_bind_group(0, self.paper_textures.bind_group(), &[]);
             pass.draw(0..3, 0..1);
 
             // 2. Decoration layer: instanced SDF rounded rectangles (code
@@ -3097,6 +3142,7 @@ impl ReaderRenderPass {
             let mut pass = _pass;
             pass.set_pipeline(&self.curl_pipeline);
             pass.set_bind_group(0, &self.curl_bind_group, &[]);
+            pass.set_bind_group(1, self.paper_textures.bind_group(), &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -3312,7 +3358,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PageCurlUniform, vertical_offset), 40);
         assert_eq!(std::mem::offset_of!(PageCurlUniform, encode_srgb), 44);
         assert_eq!(std::mem::offset_of!(PageCurlUniform, paper_tint), 64);
-        assert_eq!(size_of::<PaperUniform>(), 64);
+        assert_eq!(size_of::<PaperAppearanceUniform>(), 64);
     }
 
     #[test]
@@ -3777,17 +3823,39 @@ mod tests {
     fn paper_uniform_keeps_night_pure_black() {
         let night = ReaderTheme::night();
         let uniform = paper_uniform_for_theme(&night, 360.0, 640.0);
-        assert_eq!(uniform.paper_mode, 2.0);
-        assert_eq!(uniform.base_color[0], 0.0);
-        assert_eq!(uniform.base_color[1], 0.0);
-        assert_eq!(uniform.base_color[2], 0.0);
-        assert_eq!(uniform.grain_color[3], 0.0);
-        assert_eq!(uniform.vignette, 0.0);
+        assert_eq!(uniform.is_dark_paper, 1.0);
+        assert_eq!(uniform.paper_color[0], 0.0);
+        assert_eq!(uniform.paper_color[1], 0.0);
+        assert_eq!(uniform.paper_color[2], 0.0);
+        assert_eq!(uniform.texture_intensity, 0.0);
+        assert!((uniform.page_aspect_ratio - 360.0 / 640.0).abs() < 1e-6);
 
         let parchment = paper_uniform_for_theme(&ReaderTheme::parchment(), 360.0, 640.0);
-        assert_eq!(parchment.paper_mode, 0.0);
-        assert!(parchment.grain_color[3] > 0.0);
-        assert!(parchment.base_color[0] < 1.0 && parchment.base_color[0] > 0.8);
+        assert_eq!(parchment.is_dark_paper, 0.0);
+        assert!(parchment.texture_intensity > 0.0);
+        assert!(parchment.paper_color[0] < 1.0 && parchment.paper_color[0] > 0.8);
+    }
+
+    #[test]
+    fn appearance_theme_tracks_paper_text_and_highlight_colors() {
+        let mut config = ReaderAppearanceConfig::default();
+        config.set_paper_color("#1E2022");
+        config.set_text_color("#C8CCD0");
+        let dark = ReaderTheme::from_appearance(&config);
+        assert_eq!(dark.style, PaperStyle::Night);
+        assert_eq!(dark.background.to_hex(), "#1E2022");
+        assert_eq!(dark.foreground.to_hex(), "#C8CCD0");
+        // Dark paper: soft-light highlight alpha 0.22 (~56).
+        assert!(dark.highlight.a <= 60 && dark.highlight.a >= 50);
+
+        config.set_paper_color("#FBF9F5");
+        config.set_text_color("#181818");
+        let light = ReaderTheme::from_appearance(&config);
+        assert_eq!(light.style, PaperStyle::Parchment);
+        assert_eq!(light.background.to_hex(), "#FBF9F5");
+        assert_eq!(light.foreground.to_hex(), "#181818");
+        // Light paper: multiply tint alpha 0.28 (~71).
+        assert!(light.highlight.a >= 66 && light.highlight.a <= 76);
     }
 
     fn validate_wgsl(source: &str) {
@@ -3813,6 +3881,12 @@ mod tests {
         assert!(PAGE_CURL_WGSL.contains("mode_vertical_scroll"));
         assert!(PAGE_CURL_WGSL.contains("mode_spread_curl"));
         assert!(PAGE_CURL_WGSL.contains("spine_gutter_shadow"));
+        // V2.2 paper texture fusion hooks.
+        assert!(PAGE_CURL_WGSL.contains("paper_tex"));
+        assert!(PAGE_CURL_WGSL.contains("paper_uv_for_page"));
+        assert!(PAGE_CURL_WGSL.contains("micro_normal"));
+        assert!(PAPER_WGSL.contains("paper_tex"));
+        assert!(PAPER_WGSL.contains("spine_gutter_shadow"));
     }
 
     #[test]
