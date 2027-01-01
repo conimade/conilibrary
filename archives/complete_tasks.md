@@ -1031,3 +1031,8 @@
   - **目标文件**：`rust-core/crates/vplib-ffi/src/reader_api.rs`、`core-common/src/main/java/com/vplib/reader/ReaderAppearanceBridge.kt`
   - **实现**：新增 `reader_api` 模块与 UDL 契约（`ReaderAppearanceDto`、预设 DTO、对比度报告 DTO、`AppearanceChangedCallback`）；`VplibRuntime` 新增 `get/update/apply_remote_reader_appearance`、`paper/text/quick_*_presets`、`check_appearance_contrast`、`optimize_text_contrast`、`register/unregister_appearance_callback`（LWW 远端合并仅在采纳时派发回调）；Kotlin 新增 `ReaderAppearanceBridge` 封装上述接口与 ULong 回调句柄。
   - **验证**：`cargo build -p vplib-ffi --features reader` 通过；`cargo test -p vplib-ffi --features reader` 28 项通过；uniffi-bindgen 重新生成 `vplib.kt` 并核对方法名/`ULong` 回调句柄与 `ReaderAppearanceBridge.kt` 一致（未修改 gitignore 的生成文件）。
+
+- [x] **T-2208：Windows 桌面端（`vplib-desktop-reader` / `egui`）外观设置面板实现**
+  - **目标文件**：`rust-core/crates/vplib-desktop-reader/src/ui/appearance_panel.rs`
+  - **实现**：新增 `appearance_panel` 模块（快捷组合胶囊栏、三标签切换、HSV 网格色盘 + 色相条 + HEX 输入 + 4 格历史、文字色页 `A` 预览与低对比告警/一键优化、纸纹 2×3 预览卡片与强度/大小滑块）；接入 `reader_hud` 新增“纸张与色彩”设置页，配置从 SQLite `reader_preferences` 读取并原子保存。
+  - **验证**：`cargo check -p vplib-desktop-reader` 通过；`cargo test -p vplib-desktop-reader appearance_panel` 4 项通过（HSV 往返、三标签离屏绘制无 panic、低对比告警与修复达 AA、全部材质预览生成）。未进行窗口实操与帧率测量。

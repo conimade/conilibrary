@@ -635,6 +635,9 @@ pub struct ReaderHud {
     settings_visible: bool,
     /// Active sub-page of the multi-page reading-settings panel.
     settings_page: ReaderSettingsPage,
+    /// V2.2 three-way decoupled appearance config (persisted to SQLite).
+    appearance_config: vplib_common::config::ReaderAppearanceConfig,
+    appearance_panel_state: crate::ui::appearance_panel::AppearancePanelState,
     /// Page-canvas zoom (1.0 = normal page) and pan offset in logical
     /// viewport pixels: screen = content * zoom + pan.
     zoom: f32,
@@ -805,6 +808,8 @@ impl ReaderHud {
             menu_visible: false,
             settings_visible: false,
             settings_page: ReaderSettingsPage::Typography,
+            appearance_config: vplib_common::config::ReaderAppearanceConfig::default(),
+            appearance_panel_state: crate::ui::appearance_panel::AppearancePanelState::new(),
             zoom: MIN_READER_ZOOM,
             pan: Vec2::ZERO,
             pan_drag: None,
@@ -2533,17 +2538,25 @@ enum ReaderToolbarAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReaderSettingsPage {
     Typography,
+    Appearance,
     Font,
     ImportFont,
     Code,
 }
 
 impl ReaderSettingsPage {
-    const ALL: [Self; 4] = [Self::Typography, Self::Font, Self::ImportFont, Self::Code];
+    const ALL: [Self; 5] = [
+        Self::Typography,
+        Self::Appearance,
+        Self::Font,
+        Self::ImportFont,
+        Self::Code,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Typography => "排版",
+            Self::Appearance => "纸张与色彩",
             Self::Font => "字体",
             Self::ImportFont => "导入字体",
             Self::Code => "代码",
@@ -2561,6 +2574,7 @@ enum ReaderPanelAction {
     ImportFontFiles,
     ImportFontFolder,
     SetSettingsPage(ReaderSettingsPage),
+    ApplyAppearance(vplib_common::config::ReaderAppearanceConfig),
 }
 
 #[derive(Debug, Clone)]
@@ -2600,6 +2614,8 @@ struct ReaderFrameSnapshot {
     menu_visible: bool,
     settings_visible: bool,
     settings_page: ReaderSettingsPage,
+    appearance_config: vplib_common::config::ReaderAppearanceConfig,
+    appearance_panel_state: crate::ui::appearance_panel::AppearancePanelState,
     current_chapter: usize,
     toc_entries: Vec<TocEntry>,
     error: Option<String>,
@@ -2634,6 +2650,8 @@ impl ReaderHud {
             menu_visible: self.menu_visible,
             settings_visible: self.settings_visible,
             settings_page: self.settings_page,
+            appearance_config: self.appearance_config.clone(),
+            appearance_panel_state: self.appearance_panel_state.clone(),
             current_chapter: 0,
             toc_entries: Vec::new(),
             error: self.error.clone(),
@@ -2871,6 +2889,7 @@ impl ReaderHud {
         // default and are revealed only after tapping the central 30% band.
         let mut toolbar_actions: Vec<ReaderToolbarAction> = Vec::new();
         let mut panel_actions: Vec<ReaderPanelAction> = Vec::new();
+        let mut appearance_panel_state = self.appearance_panel_state.clone();
         let button_fill = Color32::from_rgba_unmultiplied(70, 48, 30, 210);
         if snapshot.menu_visible && snapshot.has_session {
             let toolbar_response = egui::Area::new(Id::new("conilibrary_reader_toolbar"))
@@ -3124,6 +3143,18 @@ impl ReaderHud {
                             });
                             ui.separator();
                             match snapshot.settings_page {
+                                ReaderSettingsPage::Appearance => {
+                                    let mut appearance = snapshot.appearance_config.clone();
+                                    if crate::ui::appearance_panel::show_appearance_panel(
+                                        ui,
+                                        &mut appearance_panel_state,
+                                        &mut appearance,
+                                    ) {
+                                        panel_actions.push(ReaderPanelAction::ApplyAppearance(
+                                            appearance,
+                                        ));
+                                    }
+                                }
                                 ReaderSettingsPage::Typography => {
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -3523,10 +3554,28 @@ impl ReaderHud {
                 ReaderPanelAction::OpenSettings => {
                     if self.session.is_some() {
                         self.ensure_available_fonts();
+                        self.appearance_config =
+                            vplib_common::db::settings::load_reader_appearance(
+                                database.connection(),
+                            )
+                            .unwrap_or_default();
                         self.menu_visible = true;
                         self.settings_visible = true;
                         self.settings_page = ReaderSettingsPage::Typography;
                     }
+                }
+                ReaderPanelAction::ApplyAppearance(config) => {
+                    let mut updated = config;
+                    updated.normalize();
+                    updated.updated_at_ms = crate::ui::unix_time_ms().max(updated.updated_at_ms);
+                    if let Err(error) = vplib_common::db::settings::save_reader_appearance(
+                        database.connection(),
+                        &updated,
+                    ) {
+                        eprintln!("ConiReader: failed to save appearance: {error}");
+                    }
+                    self.appearance_config = updated;
+                    self.appearance_panel_state = appearance_panel_state.clone();
                 }
                 ReaderPanelAction::CloseSettings => self.settings_visible = false,
                 ReaderPanelAction::SetSettingsPage(page) => {
@@ -3552,6 +3601,8 @@ impl ReaderHud {
                 }
             }
         }
+
+        self.appearance_panel_state = appearance_panel_state;
 
         // Status notice toast.
         if let Some(status) = self

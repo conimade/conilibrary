@@ -19,13 +19,6 @@
 
 ## 阶段三：跨平台 FFI 桥接与桌面/移动端 UI 交互
 
-- [ ] **T-2208：Windows 桌面端（`vplib-desktop-reader` / `egui`）外观设置面板实现**
-  - **目标文件**：`rust-core/crates/vplib-desktop-reader/src/ui/appearance_panel.rs`
-  - **实现细节**：
-    - 在 `egui` 阅读设置抽屉中实现“快捷组合胶囊栏”与“纸张颜色 / 文字颜色 / 纸张纹路”三段式切换页。
-    - 集成紧凑型 HSV 色盘 + HEX 输入框 + 4 格自定义历史色块；文字颜色页内置 `A` 字形对比预览与低对比度（`< 3.0`）警告/一键优化按钮；纸张纹路页提供 2×3 材质卡片与强度/大小双滑块。
-  - **验收标准**：`cargo build -p vplib-desktop-reader` 编译通过，拖动取色器与滑块时渲染保持 ≥ 60 FPS。
-
 - [ ] **T-2209：Android 移动端（`app-reader` / Jetpack Compose）外观设置面板实现**
   - **目标文件**：`app-reader/src/main/java/com/conimade/conireader/ui/settings/AppearanceBottomSheet.kt`
   - **实现细节**：

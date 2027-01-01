@@ -3,6 +3,7 @@
 //! V2.0 ConiReader hosts only the reader view; the 3D library workspace lives
 //! in `vplib-desktop-lib`.
 
+pub mod appearance_panel;
 pub mod paths;
 pub mod reader_hud;
 
