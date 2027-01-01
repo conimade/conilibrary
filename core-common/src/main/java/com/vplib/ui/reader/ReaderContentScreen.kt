@@ -71,7 +71,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
@@ -1415,7 +1414,14 @@ fun ReaderContentScreen(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .background(paperColor)
+                                            .drawBehind {
+                                                drawRect(paperColor)
+                                                drawPaperTexture(
+                                                    textureId,
+                                                    textureIntensity,
+                                                    textureScale,
+                                                )
+                                            }
                                             .padding(20.dp),
                                     ) {
                                         Text(
@@ -2079,62 +2085,5 @@ private fun readerColor(hex: String, fallback: Color): Color {
     return Color(0xFF000000L or value)
 }
 
-/**
- * Procedural paper-grain overlay for the Android reader page. Mirrors the
- * neutral grain texture baked on Windows (`PaperTextureId` + intensity + scale)
- * without shipping bitmap assets: a deterministic seeded pattern of faint
- * fibers/dots tiled across the page, blended over the paper color.
- */
-private fun DrawScope.drawPaperTexture(
-    textureId: String,
-    intensity: Float,
-    scale: Float,
-) {
-    if (intensity <= 0.001f || textureId == "none") return
-    val clampedIntensity = intensity.coerceIn(0f, 1f)
-    val clampedScale = scale.coerceIn(0.5f, 3f)
-    val tile = 96f * clampedScale
-    val cols = ((size.width + tile - 1f) / tile).toInt().coerceAtLeast(1).coerceAtMost(64)
-    val rows = ((size.height + tile - 1f) / tile).toInt().coerceAtLeast(1).coerceAtMost(96)
-    val seedBase = when (textureId) {
-        "linen" -> 131
-        "parchment" -> 733
-        "rice_paper", "rice" -> 977
-        "sand", "kraft" -> 1571
-        else -> 17
-    }
-    val lightAlpha = clampedIntensity * 0.10f
-    val darkAlpha = clampedIntensity * 0.08f
-    for (row in 0 until rows) {
-        for (col in 0 until cols) {
-            val h = (seedBase * 31 + row * 73856093 + col * 19349663) xor (row shl 16)
-            val jitterX = ((h ushr 3) and 0xFF) / 255f
-            val jitterY = ((h ushr 11) and 0xFF) / 255f
-            val tone = ((h ushr 19) and 0x1) == 1
-            val x = col * tile + jitterX * tile
-            val y = row * tile + jitterY * tile
-            val len = tile * (0.10f + (((h ushr 5) and 0xF) / 15f) * 0.16f)
-            val isFiber = ((h ushr 23) and 0x3) != 0
-            val color = if (tone) {
-                Color.White.copy(alpha = lightAlpha)
-            } else {
-                Color.Black.copy(alpha = darkAlpha)
-            }
-            if (isFiber) {
-                drawLine(
-                    color = color,
-                    start = Offset(x, y),
-                    end = Offset(x + len, y + len * 0.25f),
-                    strokeWidth = 1.2f,
-                )
-            } else {
-                drawCircle(
-                    color = color,
-                    radius = 1.4f,
-                    center = Offset(x, y),
-                )
-            }
-        }
-    }
-}
+
 

@@ -2838,8 +2838,12 @@ impl ReaderHud {
             }
             let mut rgba = vec![0u8; size * size * 4];
             for (index, px) in data.pixels.chunks_exact(4).enumerate() {
-                let delta = px[0] as f32 - 128.0;
-                let alpha = (delta.abs() / 127.0 * intensity * 0.45).clamp(0.0, 1.0);
+                let delta = (px[0] as f32 - 128.0) / 127.0;
+                // Gamma-boost the zero-mean height deviation so mid-frequency
+                // paper grain stays visible at the default 35% intensity while
+                // still scaling smoothly up to 100%.
+                let alpha =
+                    (delta.abs().powf(0.75) * intensity * 0.62).clamp(0.0, 0.85);
                 let value = if delta >= 0.0 { 255u8 } else { 0u8 };
                 let out = &mut rgba[index * 4..index * 4 + 4];
                 out[0] = value;
