@@ -928,8 +928,17 @@ fun ReaderContentScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 30.dp)
+                    .then(
+                        if (showSettingsPage) {
+                            // Reading settings page spans the full visible
+                            // viewport height (top to bottom).
+                            Modifier.fillMaxHeight()
+                        } else {
+                            Modifier
+                                .navigationBarsPadding()
+                                .padding(bottom = 30.dp)
+                        },
+                    )
                     .background(
                         color = Color(0xFFFBF3E4),
                         shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),

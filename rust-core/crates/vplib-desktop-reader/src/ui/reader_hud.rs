@@ -3058,8 +3058,15 @@ impl ReaderHud {
 
             // TOC panel (index page first, gear/"设置" opens reading settings),
             // mirroring the Android reader's bottom-sheet menu structure.
+            // The settings page spans the full visible viewport height (top to
+            // bottom); the index page stays a centered floating panel.
+            let (panel_anchor, panel_offset) = if snapshot.settings_visible {
+                (Align2::RIGHT_TOP, [-24.0, 0.0])
+            } else {
+                (Align2::RIGHT_CENTER, [-24.0, 16.0])
+            };
             let panel_response = egui::Area::new(Id::new("conilibrary_reader_toc"))
-                .anchor(Align2::RIGHT_CENTER, [-24.0, 16.0])
+                .anchor(panel_anchor, panel_offset)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     let frame = egui::Frame::window(&ctx.style())
@@ -3072,6 +3079,8 @@ impl ReaderHud {
                         .corner_radius(12.0);
                     ui.set_max_width((viewport[0] * 0.34).clamp(300.0, 430.0));
                     let panel_height = (viewport[1] * 0.62).max(240.0);
+                    // Frame inner vertical margin is 12px top + 12px bottom.
+                    let settings_height = (viewport[1] - 24.0).max(160.0);
                     frame.show(ui, |ui| {
                         let panel_width = ui.available_width();
                         if !snapshot.settings_visible {
@@ -3182,6 +3191,8 @@ impl ReaderHud {
                                     }
                                 });
                         } else {
+                            ui.set_min_height(settings_height);
+                            ui.set_max_height(settings_height);
                             ui.horizontal(|ui| {
                                 if ui
                                     .add(egui::Button::new("← 目录").fill(button_fill))
@@ -3370,7 +3381,7 @@ impl ReaderHud {
                                         .color(Color32::from_rgb(122, 82, 48)),
                                     );
                                     ui.add_space(4.0);
-                                    let list_height = (panel_height - 190.0).max(180.0);
+                                    let list_height = (settings_height - 190.0).max(180.0);
                                     egui::ScrollArea::vertical()
                                         .id_salt("conireader_reader_font_list")
                                         .max_height(list_height)
