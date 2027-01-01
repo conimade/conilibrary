@@ -343,16 +343,19 @@ pub fn spine_title_rotates(title: &str) -> bool {
         .any(|ch| ch.is_alphabetic() && !is_cjk_char(ch))
 }
 
-/// Fixed spine title size. The font size must not follow the wheel zoom: the
-/// shelf (and its spines) scale with zoom, but the title stays one constant
-/// size so it remains legible and the galley cache stays stable.
-fn spine_font_size() -> f32 {
-    8.0
+/// Spine title size scales linearly with the rendered spine width so the
+/// glyphs stay glued to the spine when the shelf is zoomed: at 8x zoom the
+/// spine dimensions grow 8x and so does the title. The result is rounded to a
+/// whole pixel and uses a small floor for readability; egui caches galleys by
+/// this integer point size so panning/redrawing stays cheap.
+fn spine_font_size(spine_width: f32) -> f32 {
+    if !spine_width.is_finite() || spine_width <= 0.0 {
+        return 8.0;
+    }
+    (spine_width * 0.58).round().clamp(6.0, 160.0)
 }
 
 const SPINE_TITLE_COLOR: Color32 = Color32::from_rgb(255, 250, 238);
-
-const SPINE_FONT_SIZES: [f32; 4] = [8.0, 10.0, 12.0, 14.0];
 
 /// Tight vertical advance for stacked CJK spine glyphs. Egui's default row
 /// height includes generous font leading, which spreads spine titles out
@@ -593,7 +596,7 @@ fn draw_spine_titles(
     {
         let shelf_cache = cache.shelf_mut(shelf_id, revision);
         for (index, spine) in spines.iter().enumerate() {
-            let font_size = spine_font_size();
+            let font_size = spine_font_size(spine.rect.width());
             let row_height = row_height_for(font_size);
             let Some((key, row_height)) =
                 spine_text_key(spine.book_id, spine.title, spine.rect, font_size, row_height)
@@ -735,15 +738,7 @@ fn draw_with_budget(
         SHELF_WOOD_DARK,
     );
 
-    let row_heights: [(f32, f32); 4] =
-        SPINE_FONT_SIZES.map(|size| (size, spine_line_height(size)));
-    let row_height_for = |size: f32| {
-        row_heights
-            .iter()
-            .find(|(candidate, _)| *candidate == size)
-            .map(|(_, height)| *height)
-            .unwrap_or(size * 1.2)
-    };
+    let row_height_for = |size: f32| spine_line_height(size);
 
     let highlighted = controller.highlighted_book_id.and_then(|id| u64::try_from(id).ok());
     let spine_drag = controller.l2_book_drag;
@@ -894,8 +889,18 @@ mod tests {
     }
 
     #[test]
-    fn spine_font_size_is_fixed() {
-        assert_eq!(spine_font_size(), 8.0);
+    fn spine_font_size_scales_with_zoom_but_stays_bounded() {
+        // Fixed-size titles looked tiny once the 8x zoom magnified the spine.
+        let at_1x = spine_font_size(15.0);
+        let at_8x = spine_font_size(15.0 * 8.0);
+        assert!(at_8x > 15.0, "zoomed-in title must grow: {at_8x}");
+        assert!(
+            (at_8x / at_1x - 8.0).abs() < 0.5,
+            "title must scale with spine: {at_1x} -> {at_8x}"
+        );
+        assert_eq!(spine_font_size(f32::NAN), 8.0);
+        assert_eq!(spine_font_size(0.0), 8.0);
+        assert!(spine_font_size(1.0) >= 6.0);
     }
 
     fn count_text_in_shape(shape: &egui::Shape) -> usize {
@@ -927,7 +932,7 @@ mod tests {
                     egui::Id::new("stacked_spine_test"),
                 ));
                 let spine = Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(18.0, 300.0));
-                let font_size = spine_font_size();
+                let font_size = spine_font_size(spine.width());
                 let row_height = spine_line_height(font_size);
                 let (key, row_height) =
                     spine_text_key(1, "黑暗物质三部曲", spine, font_size, row_height)
