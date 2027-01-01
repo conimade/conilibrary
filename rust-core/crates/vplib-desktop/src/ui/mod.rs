@@ -1297,6 +1297,7 @@ pub fn draw_overlays(
         &mut overlay.category_panel,
         &controller.catalog,
         actions,
+        controller.scene.state() == SceneState::OverviewL1,
     );
     book_detail::draw(
         ctx,
@@ -2327,5 +2328,48 @@ mod tests {
             database.load_book(201).unwrap().unwrap().shelf_slot,
             Some(7)
         );
+    }
+
+    #[test]
+    fn pinned_shelf_overlay_only_appears_in_library_overview() {
+        let catalog = LibraryCatalog::from_records(
+            vec![test_book(701, "常用书", "作者", 1, "A", "#D97706", "READING", 10)],
+            vec![],
+        );
+        let controller = WorkspaceController::new(1360.0, 910.0, catalog).unwrap();
+        let mut overlay = OverlayState::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1360.0, 910.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let pinned_id = egui::Id::new("conilibrary_pinned_books");
+        let legend_id = egui::Id::new("conilibrary_category_legend");
+
+        let l1_ctx = egui::Context::default();
+        let _ = l1_ctx.run(input(), |ctx| {
+            draw_overlays(ctx, &controller, &mut overlay, &mut Vec::new());
+        });
+        assert!(l1_ctx.memory(|m| m.area_rect(pinned_id)).is_some());
+        assert!(l1_ctx.memory(|m| m.area_rect(legend_id)).is_some());
+
+        let mut l2_controller = WorkspaceController::new(
+            1360.0,
+            910.0,
+            LibraryCatalog::from_records(
+                vec![test_book(702, "书架书", "作者", 1, "A", "#D97706", "READING", 11)],
+                vec![],
+            ),
+        )
+        .unwrap();
+        l2_controller.focus_category(1, &mut overlay).unwrap();
+        let l2_ctx = egui::Context::default();
+        let _ = l2_ctx.run(input(), |ctx| {
+            draw_overlays(ctx, &l2_controller, &mut overlay, &mut Vec::new());
+        });
+        assert!(l2_ctx.memory(|m| m.area_rect(pinned_id)).is_none());
+        assert!(l2_ctx.memory(|m| m.area_rect(legend_id)).is_some());
     }
 }

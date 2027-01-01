@@ -1523,10 +1523,19 @@ fn push_compass_rose(vertices: &mut Vec<L1Vertex>, target_is_srgb: bool) {
     push_disk_top(vertices, cx, cz, 0.36, 0.14, 20, gold);
 }
 
-/// Builds the detailed visual-only L1 library geometry.
-pub fn build_l1_art(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1Vertex> {
-    let mut vertices = Vec::with_capacity(48_000);
+/// Builds the first streaming stage: the wooden floor, parquet inlays and
+/// central medallion. This is the lightest geometry slice so it can be drawn
+/// immediately on the first presented frame.
+pub fn build_l1_floor_art(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1Vertex> {
+    let mut vertices = Vec::with_capacity(8_000);
     push_floor(&mut vertices, topology.bounds, target_is_srgb);
+    vertices
+}
+
+/// Builds the second streaming stage: walls, shelves, pinned ring, furniture
+/// and decorative landmarks (everything except the floor and text labels).
+pub fn build_l1_shelves_art(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1Vertex> {
+    let mut vertices = Vec::with_capacity(40_000);
     push_hall_walls(&mut vertices, topology.bounds, target_is_srgb);
     push_decorative_arcs(&mut vertices, topology, target_is_srgb);
     push_shelves(&mut vertices, topology, target_is_srgb);
@@ -1546,5 +1555,12 @@ pub fn build_l1_art(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1V
             }
         }
     }
+    vertices
+}
+
+/// Builds the complete detailed visual-only L1 library geometry.
+pub fn build_l1_art(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1Vertex> {
+    let mut vertices = build_l1_floor_art(topology, target_is_srgb);
+    vertices.extend(build_l1_shelves_art(topology, target_is_srgb));
     vertices
 }

@@ -5,6 +5,7 @@
 //! always spatially identical to the AABB picking topology used for taps.
 
 use std::mem::size_of;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -531,9 +532,22 @@ fn push_reading_area(vertices: &mut Vec<L1Vertex>, aabb: Aabb, target_is_srgb: b
     }
 }
 
-/// Builds the static L1 overview vertex buffer from the canonical topology.
+/// Builds the complete L1 overview vertex buffer from the canonical topology.
 pub fn build_l1_geometry(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1Vertex> {
     crate::l1_art::build_l1_art(topology, target_is_srgb)
+}
+
+/// Builds only the floor slice of the L1 overview geometry (streaming stage 1).
+pub fn build_l1_floor_geometry(topology: &LibraryTopology, target_is_srgb: bool) -> Vec<L1Vertex> {
+    crate::l1_art::build_l1_floor_art(topology, target_is_srgb)
+}
+
+/// Builds walls, shelves, landmarks and furniture (streaming stage 2).
+pub fn build_l1_shelves_geometry(
+    topology: &LibraryTopology,
+    target_is_srgb: bool,
+) -> Vec<L1Vertex> {
+    crate::l1_art::build_l1_shelves_art(topology, target_is_srgb)
 }
 
 fn push_aabb_outline(
@@ -698,21 +712,45 @@ pub fn screen_point_to_ray(
     Some(Ray::new(near, direction.normalize()))
 }
 
+/// CPU-side payload produced by the background label rasterizer.
+struct L1LabelsPayload {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    vertices: Vec<L1LabelVertex>,
+}
+
+/// Progressive streaming stages produced off the render thread.
+enum L1StreamMessage {
+    /// Stage 2: walls, shelves, landmarks and furniture.
+    Shelves(Vec<L1Vertex>),
+    /// Stage 3: baked category-label atlas and its world-space quads.
+    Labels(L1LabelsPayload),
+}
+
 /// GPU resources for the L1 overview pass (static geometry + gold highlight).
 pub struct L1Pass {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
-    vertex_buffer: wgpu::Buffer,
-    vertex_count: u32,
+    /// Stage 1: wooden floor drawn on the very first frame.
+    floor_buffer: wgpu::Buffer,
+    floor_vertex_count: u32,
+    /// Stage 2: shelves/furniture, uploaded after the first frame presents.
+    shelves_buffer: Option<wgpu::Buffer>,
+    shelves_vertex_count: u32,
     highlight_buffer: wgpu::Buffer,
     highlight_vertex_count: u32,
     label_pipeline: Option<wgpu::RenderPipeline>,
     label_bind_group: Option<wgpu::BindGroup>,
     label_vertex_buffer: Option<wgpu::Buffer>,
     label_vertex_count: u32,
+    /// Background streaming worker delivery channel (shelves, then labels).
+    stream_loader: Option<Receiver<L1StreamMessage>>,
     highlighted: Option<HitTarget>,
     target_is_srgb: bool,
+    target_format: wgpu::TextureFormat,
+    sample_count: u32,
     pbr: GpuPbrMaterials,
 }
 
@@ -743,12 +781,14 @@ impl L1Pass {
             _ => 1,
         };
         let target_is_srgb = target_format.is_srgb();
-        let static_vertices = build_l1_geometry(topology, target_is_srgb);
+        // Stage 1 only: the floor geometry is tiny and lets the first frame
+        // present immediately. Shelves and labels stream in on later frames.
+        let floor_vertices = build_l1_floor_geometry(topology, target_is_srgb);
         assert!(
-            !static_vertices.is_empty() && static_vertices.len() % 3 == 0,
+            !floor_vertices.is_empty() && floor_vertices.len() % 3 == 0,
             "L1 geometry must contain complete triangles"
         );
-        let vertex_count = static_vertices.len() as u32;
+        let floor_vertex_count = floor_vertices.len() as u32;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("l1-overview-shader"),
@@ -824,9 +864,9 @@ impl L1Pass {
             cache: None,
         });
 
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("l1-overview-vertices"),
-            contents: bytemuck::cast_slice(&static_vertices),
+        let floor_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("l1-floor-vertices"),
+            contents: bytemuck::cast_slice(&floor_vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let uniform_buffer = device.create_buffer(
@@ -854,185 +894,41 @@ impl L1Pass {
             },
         );
 
-        // Category-name labels on every shelf top face.
-        let mut label_pipeline = None;
-        let mut label_bind_group = None;
-        let mut label_vertex_buffer = None;
-        let mut label_vertex_count = 0_u32;
-        if let Some(atlas) = ShelfLabelAtlas::build(topology) {
-            let label_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("l1-label-shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    include_str!("../shaders/l1_label.wgsl").into(),
-                ),
+        // Progressive loading: the floor is ready synchronously, while
+        // shelves and category labels are generated on a background worker
+        // and uploaded as they become available on later frames.
+        let (tx, rx) = mpsc::channel();
+        let worker_topology = topology.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("l1-stream-loader".to_string())
+            .spawn(move || {
+                let shelves =
+                    build_l1_shelves_geometry(&worker_topology, target_is_srgb);
+                if tx.send(L1StreamMessage::Shelves(shelves)).is_err() {
+                    return;
+                }
+                if let Some(atlas) = ShelfLabelAtlas::build(&worker_topology) {
+                    let vertices = atlas.build_quad_vertices(&worker_topology);
+                    let payload = L1LabelsPayload {
+                        width: atlas.width,
+                        height: atlas.height,
+                        pixels: atlas.pixels,
+                        vertices,
+                    };
+                    let _ = tx.send(L1StreamMessage::Labels(payload));
+                }
             });
-            let label_bind_group_layout = device.create_bind_group_layout(
-                &wgpu::BindGroupLayoutDescriptor {
-                    label: Some("l1-label-bind-group-layout"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::VERTEX,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                    ],
-                },
-            );
-            let label_pipeline_layout = device.create_pipeline_layout(
-                &wgpu::PipelineLayoutDescriptor {
-                    label: Some("l1-label-pipeline-layout"),
-                    bind_group_layouts: &[&label_bind_group_layout],
-                    push_constant_ranges: &[],
-                },
-            );
-            let label_vertex_layouts = [L1LabelVertex::layout()];
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("l1-label-pipeline"),
-                layout: Some(&label_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &label_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &label_vertex_layouts,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &label_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview: None,
-                cache: None,
-            });
-            let label_texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("l1-label-atlas"),
-                size: wgpu::Extent3d {
-                    width: atlas.width,
-                    height: atlas.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &label_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &atlas.pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(atlas.width * 4),
-                    rows_per_image: Some(atlas.height),
-                },
-                wgpu::Extent3d {
-                    width: atlas.width,
-                    height: atlas.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let label_view = label_texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let label_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("l1-label-sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("l1-label-bind-group"),
-                layout: &label_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&label_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&label_sampler),
-                    },
-                ],
-            });
-            let label_vertices = atlas.build_quad_vertices(topology);
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("l1-label-vertices"),
-                contents: bytemuck::cast_slice(&label_vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            log::info!(
-                "L1 shelf category labels ready: shelves={} vertices={} atlas={}x{}",
-                topology.shelf_groups.len(),
-                label_vertices.len(),
-                atlas.width,
-                atlas.height
-            );
-            label_pipeline = Some(pipeline);
-            label_bind_group = Some(bind_group);
-            label_vertex_buffer = Some(buffer);
-            label_vertex_count = label_vertices.len() as u32;
-        }
+        let stream_loader = match spawn_result {
+            Ok(_) => Some(rx),
+            Err(err) => {
+                log::warn!("L1 streaming worker failed to start: {err}");
+                None
+            }
+        };
 
         log::info!(
-            "L1 overview pass ready: vertices={} highlight_capacity={} format={:?}",
-            vertex_count,
+            "L1 overview pass ready: floor_vertices={} highlight_capacity={} format={:?}",
+            floor_vertex_count,
             HIGHLIGHT_MAX_VERTICES,
             target_format
         );
@@ -1041,18 +937,240 @@ impl L1Pass {
             pipeline,
             bind_group,
             uniform_buffer,
-            vertex_buffer,
-            vertex_count,
+            floor_buffer,
+            floor_vertex_count,
+            shelves_buffer: None,
+            shelves_vertex_count: 0,
             highlight_buffer,
             highlight_vertex_count: 0,
-            label_pipeline,
-            label_bind_group,
-            label_vertex_buffer,
-            label_vertex_count,
+            label_pipeline: None,
+            label_bind_group: None,
+            label_vertex_buffer: None,
+            label_vertex_count: 0,
+            stream_loader,
             highlighted: None,
             target_is_srgb,
+            target_format,
+            sample_count,
             pbr,
         }
+    }
+
+    /// Picks up any shelf geometry or label atlas delivered by the background
+    /// streaming worker and uploads it to the GPU. Call once per frame before
+    /// [`Self::render`]; this is non-blocking.
+    pub fn poll_streaming(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(rx) = self.stream_loader.take() else {
+            return;
+        };
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(L1StreamMessage::Shelves(vertices)) => {
+                    if !vertices.is_empty() && vertices.len() % 3 == 0 {
+                        use wgpu::util::DeviceExt;
+                        let buffer =
+                            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("l1-shelves-vertices"),
+                                contents: bytemuck::cast_slice(&vertices),
+                                usage: wgpu::BufferUsages::VERTEX,
+                            });
+                        self.shelves_vertex_count = vertices.len() as u32;
+                        self.shelves_buffer = Some(buffer);
+                        log::info!(
+                            "L1 streaming stage 2 ready: shelf_vertices={}",
+                            self.shelves_vertex_count
+                        );
+                    }
+                }
+                Ok(L1StreamMessage::Labels(payload)) => {
+                    self.apply_labels(device, queue, payload);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if !disconnected {
+            self.stream_loader = Some(rx);
+        }
+    }
+
+    fn apply_labels(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        payload: L1LabelsPayload,
+    ) {
+        use wgpu::util::DeviceExt;
+
+        if payload.vertices.is_empty() {
+            return;
+        }
+        let label_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("l1-label-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/l1_label.wgsl").into()),
+        });
+        let label_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("l1-label-bind-group-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let label_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("l1-label-pipeline-layout"),
+                bind_group_layouts: &[&label_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let label_vertex_layouts = [L1LabelVertex::layout()];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("l1-label-pipeline"),
+            layout: Some(&label_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &label_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &label_vertex_layouts,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &label_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: self.sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
+        let label_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("l1-label-atlas"),
+            size: wgpu::Extent3d {
+                width: payload.width,
+                height: payload.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &label_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &payload.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(payload.width * 4),
+                rows_per_image: Some(payload.height),
+            },
+            wgpu::Extent3d {
+                width: payload.width,
+                height: payload.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let label_view = label_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let label_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("l1-label-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("l1-label-bind-group"),
+            layout: &label_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&label_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&label_sampler),
+                },
+            ],
+        });
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("l1-label-vertices"),
+            contents: bytemuck::cast_slice(&payload.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        log::info!(
+            "L1 streaming stage 3 ready: label_vertices={} atlas={}x{}",
+            payload.vertices.len(),
+            payload.width,
+            payload.height
+        );
+        self.label_vertex_count = payload.vertices.len() as u32;
+        self.label_pipeline = Some(pipeline);
+        self.label_bind_group = Some(bind_group);
+        self.label_vertex_buffer = Some(buffer);
     }
 
     /// Replaces the 1x1 fallback textures with the procedurally baked PBR
@@ -1116,7 +1234,7 @@ impl L1Pass {
     }
 
     pub fn static_vertex_count(&self) -> u32 {
-        self.vertex_count
+        self.floor_vertex_count + self.shelves_vertex_count
     }
 
     pub fn highlight_vertex_count(&self) -> u32 {
@@ -1127,8 +1245,14 @@ impl L1Pass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_bind_group(1, self.pbr.bind_group(), &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..self.vertex_count, 0..1);
+        pass.set_vertex_buffer(0, self.floor_buffer.slice(..));
+        pass.draw(0..self.floor_vertex_count, 0..1);
+        if let Some(shelves) = self.shelves_buffer.as_ref() {
+            if self.shelves_vertex_count > 0 {
+                pass.set_vertex_buffer(0, shelves.slice(..));
+                pass.draw(0..self.shelves_vertex_count, 0..1);
+            }
+        }
         if let (Some(pipeline), Some(bind_group), Some(buffer)) = (
             self.label_pipeline.as_ref(),
             self.label_bind_group.as_ref(),
@@ -1153,6 +1277,12 @@ impl L1Pass {
     /// Number of shelf category label vertices (0 when labels are unavailable).
     pub fn label_vertex_count(&self) -> u32 {
         self.label_vertex_count
+    }
+
+    /// True once the background streaming worker has delivered all stages
+    /// (shelves and, if available, category labels).
+    pub fn streaming_complete(&self) -> bool {
+        self.stream_loader.is_none()
     }
 }
 #[cfg(test)]
@@ -1186,6 +1316,20 @@ mod tests {
             assert!(vertex.position[1] <= bounds.max.y + 0.5);
         }
         assert_ne!(build_l1_geometry(&topology, false), vertices);
+    }
+
+    #[test]
+    fn streaming_floor_and_shelves_reassemble_full_geometry() {
+        let topology = LibraryTopology::generate_l1();
+        for srgb in [false, true] {
+            let full = build_l1_geometry(&topology, srgb);
+            let mut streamed = build_l1_floor_geometry(&topology, srgb);
+            assert!(!streamed.is_empty());
+            let shelves = build_l1_shelves_geometry(&topology, srgb);
+            assert!(!shelves.is_empty());
+            streamed.extend(shelves);
+            assert_eq!(streamed, full);
+        }
     }
 
     #[test]

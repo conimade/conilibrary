@@ -1061,7 +1061,8 @@ impl RendererContext {
         };
 
         let aspect = state.config.width as f32 / state.config.height.max(1) as f32;
-        if let Some(pass) = l1_pass.as_ref() {
+        if let Some(pass) = l1_pass.as_mut() {
+            pass.poll_streaming(&gpu.device, &gpu.queue);
             pass.update_view_projection(&gpu.queue, camera.view_projection(aspect));
         }
 

@@ -64,14 +64,18 @@ fn panel_frame(frame: Frame) -> Frame {
         .corner_radius(9.0)
 }
 
-/// Draws both the pinned-book quick list and the 21-category legend.
+/// Draws the 21-category legend, plus the pinned-book quick list when the
+/// library overview (home) scene is active.
 pub fn draw(
     ctx: &Context,
     state: &mut CategoryPanelState,
     catalog: &LibraryCatalog,
     actions: &mut Vec<WorkspaceAction>,
+    show_pinned_shelf: bool,
 ) {
-    draw_pinned_shelf(ctx, state, catalog, actions);
+    if show_pinned_shelf {
+        draw_pinned_shelf(ctx, state, catalog, actions);
+    }
     draw_category_legend(ctx, state, catalog, actions);
 }
 

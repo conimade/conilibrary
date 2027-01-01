@@ -952,6 +952,17 @@ impl DesktopApp {
                     }
                     _ => event_loop.set_control_flow(ControlFlow::Wait),
                 }
+                // Keep waking at ~30ms while shelves / labels stream in on the
+                // background worker so each stage appears as soon as it is ready.
+                if self
+                    .ui
+                    .as_ref()
+                    .is_some_and(|ui| !ui.scene_streaming_complete())
+                {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(30),
+                    ));
+                }
             }
             Err(ui_overlay::OverlayRenderError::Surface(error)) => match error {
                 wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {

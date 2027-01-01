@@ -16,6 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import com.vplib.ui.reader.ConiLibraryTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -24,7 +25,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -44,50 +47,63 @@ import kotlinx.coroutines.withContext
 import uniffi.vplib.VplibRuntime
 
 class MainActivity : ComponentActivity() {
-    private lateinit var viewModel: LibraryViewModel
+    private var viewModel: LibraryViewModel? = null
+    private var hostReady by mutableStateOf(false)
+    private var startupError by mutableStateOf<String?>(null)
     private var fallbackRequest by mutableStateOf<ReaderFallback?>(null)
     private var progressObserver: ContentObserver? = null
 
     internal data class ReaderFallback(val bookId: Long, val title: String, val file: File?)
 
+    private data class PreparedDependencies(
+        val database: AppDatabase,
+        val eventBus: com.vplib.ui.library3d.LibraryEventBus,
+        val contentStore: BookContentStore,
+        val runtime: VplibRuntime?,
+        val viewModel: LibraryViewModel,
+    )
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val database = sharedDatabase(applicationContext)
-        val eventBus = sharedEventBus()
-        val contentStore = sharedContentStore(applicationContext)
-        val importer = sharedImporter(applicationContext, database)
-        val runtime = sharedRuntime(applicationContext, eventBus)
-        val factory = object : ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                require(modelClass.isAssignableFrom(LibraryViewModel::class.java)) {
-                    "Unknown ViewModel class: ${modelClass.name}"
-                }
-                return LibraryViewModel(
-                    database = database,
-                    runtime = runtime,
-                    eventBus = eventBus,
-                    bookImporter = importer,
-                    contentStore = contentStore,
-                    readerCacheDir = File(applicationContext.cacheDir, "reader"),
-                ) as T
-            }
-        }
-        viewModel = ViewModelProvider(this, factory)[LibraryViewModel::class.java]
+        // Draw the warm library backdrop immediately; leave the first frame
+        // unblocked while the native runtime, database and importer initialize
+        // on a background thread.
         setContent {
             ConiLibraryTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = Color(0xFF24160D),
+                ) {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        LibraryViewModelHost(
-                            viewModel = viewModel,
-                            eventBus = eventBus,
-                            modifier = Modifier.fillMaxSize(),
-                            noteDao = database.noteDao(),
-                            runtime = runtime,
-                            readerLauncher = { bookId ->
-                                launchConiReader(bookId, database, contentStore)
-                            },
-                        )
+                        val vm = viewModel
+                        if (hostReady && vm != null) {
+                            val database = sharedDatabase(applicationContext)
+                            val contentStore = sharedContentStore(applicationContext)
+                            LibraryViewModelHost(
+                                viewModel = vm,
+                                eventBus = sharedEventBus(),
+                                modifier = Modifier.fillMaxSize(),
+                                noteDao = database.noteDao(),
+                                runtime = vm.runtime,
+                                readerLauncher = { bookId ->
+                                    launchConiReader(bookId, database, contentStore)
+                                },
+                            )
+                        } else if (startupError != null) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(text = "图书馆启动失败：${startupError ?: ""}")
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(color = Color(0xFFE8C98F))
+                            }
+                        }
                         fallbackRequest?.let { request ->
                             ReaderFallbackDialog(
                                 request = request,
@@ -102,7 +118,42 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        registerProgressObserver()
+        lifecycleScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val database = sharedDatabase(applicationContext)
+                    val eventBus = sharedEventBus()
+                    val contentStore = sharedContentStore(applicationContext)
+                    val importer = sharedImporter(applicationContext, database)
+                    val runtime = sharedRuntime(applicationContext, eventBus)
+                    PreparedDependencies(
+                        database = database,
+                        eventBus = eventBus,
+                        contentStore = contentStore,
+                        runtime = runtime,
+                        viewModel = LibraryViewModel(
+                            database = database,
+                            runtime = runtime,
+                            eventBus = eventBus,
+                            bookImporter = importer,
+                            contentStore = contentStore,
+                            readerCacheDir = File(applicationContext.cacheDir, "reader"),
+                        ),
+                    )
+                }
+            }
+            result.fold(
+                onSuccess = { prepared ->
+                    viewModel = prepared.viewModel
+                    hostReady = true
+                    registerProgressObserver()
+                },
+                onFailure = { error ->
+                    Log.e("MainActivity", "library startup failed", error)
+                    startupError = error.message ?: error.javaClass.simpleName
+                },
+            )
+        }
     }
 
     override fun onStop() {
@@ -123,11 +174,12 @@ class MainActivity : ComponentActivity() {
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
+                val current = viewModel ?: return
                 val bookId = uri?.lastPathSegment?.toULongOrNull()
                 if (bookId != null) {
-                    viewModel.applySyncResult(listOf(bookId))
+                    current.applySyncResult(listOf(bookId))
                 } else {
-                    viewModel.refresh()
+                    current.refresh()
                 }
             }
         }
@@ -160,7 +212,7 @@ class MainActivity : ComponentActivity() {
                 database.bookDao().getById(bookId.toLong())
             }
             if (entity == null) {
-                viewModel.openBookInReader(bookId)
+                viewModel?.openBookInReader(bookId)
                 return@launch
             }
             startConiReader(entity, contentStore)

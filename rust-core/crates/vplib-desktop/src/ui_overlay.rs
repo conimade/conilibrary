@@ -361,6 +361,11 @@ impl UiOverlay {
         }
     }
 
+    /// True once the progressive 3D scene stages have finished streaming.
+    pub fn scene_streaming_complete(&self) -> bool {
+        self.scene.streaming_complete()
+    }
+
     /// Routes native window events into egui.
     pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) {
         let _ = self.winit_state.on_window_event(window, event);
@@ -415,6 +420,7 @@ impl UiOverlay {
         );
         let config = gpu.config();
         self.scene.resize(gpu.device(), config.width, config.height);
+        self.scene.poll_streaming(gpu.device(), gpu.queue());
         let aspect = config.width as f32 / config.height.max(1) as f32;
         if draw_l1 {
             let highlight = controller

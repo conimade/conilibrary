@@ -70,6 +70,12 @@ impl ScenePass {
         self.l1.set_library_materials(device, queue, materials)
     }
 
+    /// Uploads any streamed shelf geometry / labels delivered since the last
+    /// frame. Non-blocking; safe to call every frame.
+    pub fn poll_streaming(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.l1.poll_streaming(device, queue);
+    }
+
     /// Updates the camera matrix and selected-shelf highlight for this frame.
     pub fn prepare(
         &mut self,
@@ -80,6 +86,11 @@ impl ScenePass {
     ) {
         self.l1.update_view_projection(queue, view_projection);
         self.l1.set_highlight(queue, topology, highlight);
+    }
+
+    /// True once all streamed scene stages (shelves + labels) are uploaded.
+    pub fn streaming_complete(&self) -> bool {
+        self.l1.streaming_complete()
     }
 
     /// Records the 3D scene draws into an active render pass that has the

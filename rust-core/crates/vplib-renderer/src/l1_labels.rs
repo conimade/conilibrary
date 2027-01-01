@@ -105,13 +105,16 @@ impl ShelfLabelAtlas {
         let mut cursor_x = LABEL_GAP;
         let mut cursor_y = LABEL_GAP;
         let mut row_height = 0_u32;
+        let mut glyph_cache: HashMap<(u32, u32), (fontdue::Metrics, Vec<u8>)> = HashMap::new();
 
         let mut pack = |key: Option<(&'static str, u64)>,
                         text: &str,
                         px: f32,
                         plated: bool|
          -> bool {
-            let Some((label_w, label_h, coverage)) = rasterize_label(&font, text, px) else {
+            let Some((label_w, label_h, coverage)) =
+                rasterize_label(&font, text, px, &mut glyph_cache)
+            else {
                 return true;
             };
             if cursor_x + label_w + LABEL_GAP > width {
@@ -431,8 +434,25 @@ impl ShelfLabelAtlas {
     }
 }
 
+fn cached_glyph<'a>(
+    font: &SpineFont,
+    cache: &'a mut HashMap<(u32, u32), (fontdue::Metrics, Vec<u8>)>,
+    ch: char,
+    px: f32,
+) -> &'a (fontdue::Metrics, Vec<u8>) {
+    let key = (ch as u32, px.to_bits());
+    cache
+        .entry(key)
+        .or_insert_with(|| font.rasterize_char(ch, px))
+}
+
 /// Renders one line of text into a tight RGBA coverage mask.
-fn rasterize_label(font: &SpineFont, text: &str, px: f32) -> Option<(u32, u32, Vec<u8>)> {
+fn rasterize_label(
+    font: &SpineFont,
+    text: &str,
+    px: f32,
+    glyph_cache: &mut HashMap<(u32, u32), (fontdue::Metrics, Vec<u8>)>,
+) -> Option<(u32, u32, Vec<u8>)> {
     if text.is_empty() {
         return None;
     }
@@ -440,7 +460,7 @@ fn rasterize_label(font: &SpineFont, text: &str, px: f32) -> Option<(u32, u32, V
     let mut ascent = 0_i32;
     let mut descent = 0_i32;
     for ch in text.chars() {
-        let metrics = font.metrics(ch, px);
+        let metrics = cached_glyph(font, glyph_cache, ch, px).0;
         advance += metrics.advance_width.max(0.0);
         ascent = ascent.max(metrics.height as i32 + metrics.ymin);
         descent = descent.min(metrics.ymin);
@@ -452,7 +472,8 @@ fn rasterize_label(font: &SpineFont, text: &str, px: f32) -> Option<(u32, u32, V
     let baseline = LABEL_PAD as i32 + ascent;
     let mut pen_x = LABEL_PAD as i32;
     for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize_char(ch, px);
+        let (metrics, bitmap) = cached_glyph(font, glyph_cache, ch, px);
+        let metrics = *metrics;
         let dst_x0 = pen_x + metrics.xmin;
         let dst_y0 = baseline - metrics.ymin - metrics.height as i32;
         for gy in 0..metrics.height {
