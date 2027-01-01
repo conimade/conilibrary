@@ -15,14 +15,6 @@
 
 ## 阶段二：`vplib-reader` 程序化纸纹烘焙与 `wgpu` 渲染管线
 
-- [ ] **T-2204：实现周期性（Seamless）程序化纸纹高度场与切线微法线烘焙器**
-  - **目标文件**：`rust-core/crates/vplib-reader/src/texture/paper_baker.rs`
-  - **实现细节**：
-    - 基于周期性梯度噪声（Tileable Perlin/Simplex）与环绕距离场，为 `Cotton`、`Xuan`（随机长短植物纤维弧线 + 云絮）、`Laid`（横向密纹 + 纵向链纹）、`Linen`（正交经纬编织）、`Kraft`（粗颗粒与长纤维）生成 **512×512 无缝平铺贴图**。
-    - 输出 `RGBA8Unorm` 纹理数据：`R` 通道为零均值灰度高度偏移（`128` 为中性零点，抑制直流分量避免整体偏暗），`G/B` 通道为切线空间微法线 `(nx, ny)`，`A` 通道为微观粗糙度权重。
-    - 实现本地磁盘二进制缓存（带版本号与确定性种子校验，如 `paper_tex_v1_<id>.bin`），冷启动直接读取耗时 `< 15ms`。
-  - **验收标准**：单元测试验证四边无缝拼接连续性（边界像素梯度无跳变）、零均值分布（均值在 `127.0..=129.0` 之间）及磁盘缓存读写一致性。
-
 - [ ] **T-2205：构建 `PaperTextureManager` GPU 纹理缓存与 Uniform 绑定组**
   - **目标文件**：`rust-core/crates/vplib-reader/src/texture/gpu_paper.rs`
   - **实现细节**：

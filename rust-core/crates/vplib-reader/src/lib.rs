@@ -16,6 +16,7 @@ pub mod render_pass;
 pub mod sanitizer;
 pub mod selection;
 pub mod style;
+pub mod texture;
 pub mod txt_loader;
 
 pub use assets::{
@@ -101,6 +102,13 @@ pub use selection::{
     ReaderTextSelection, SelectionController, SelectionHandle, SelectionRange, SelectionState,
     SelectionVisual, DEFAULT_DRAG_SLOP, DEFAULT_HANDLE_HIT_PADDING, DEFAULT_HANDLE_RADIUS,
     DEFAULT_HANDLE_TIP_LENGTH,
+};
+pub use texture::{
+    bake_paper_texture, bake_paper_texture_sized, decode_paper_texture_cache,
+    encode_paper_texture_cache, load_or_bake_paper_texture, load_paper_texture_cache,
+    paper_texture_cache_dir, paper_texture_cache_file, save_paper_texture_cache, texture_seed,
+    PaperTextureData, PAPER_TEXTURE_CACHE_DIR, PAPER_TEXTURE_CACHE_MAGIC,
+    PAPER_TEXTURE_CACHE_VERSION, PAPER_TEXTURE_SEED, PAPER_TEXTURE_SIZE,
 };
 pub use txt_loader::{decode_text, load_txt, TextEncoding, TxtBook, TxtChapter};
 

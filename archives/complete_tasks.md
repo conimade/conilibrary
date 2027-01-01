@@ -1011,3 +1011,8 @@
     - 新增 `vplib-sync::sync_payload` 模块：`SyncPayload::Preferences` 携带 `ReaderAppearanceConfig`（含 `updated_at_ms`），支持 MessagePack 编解码与 LWW 合并（同时间戳确定性收敛）。
   - **实现**：`ensure_reader_preferences_schema`/`load_reader_appearance`/`save_reader_appearance`/`record_custom_paper_color`/`record_custom_text_color`；`merge_appearance_lww` 按 `updated_at_ms` 取新并在相等时用规范化 JSON 字典序收敛。
   - **验证**：`cargo test -p vplib-common -p vplib-sync` 全绿（vplib-common 40 项、vplib-sync 33 项，含双节点 SQLite 模拟同步 LWW 覆盖、同时间戳双向收敛、旧表 `theme_mode` 迁移幂等）；`cargo check --workspace` 通过（仅存量无关警告）。
+
+- [x] **T-2204：实现周期性（Seamless）程序化纸纹高度场与切线微法线烘焙器**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/texture/paper_baker.rs`
+  - **实现**：新增 `texture::paper_baker` 模块（512×512 RGBA8Unorm）：周期性梯度噪声、周期 Worley 与环绕贝塞尔植物纤维；为 Cotton/Xuan/Laid/Linen/Kraft 生成零均值高度（R）、切线微法线（G/B）、粗糙度（A）；版本化二进制缓存 `paper_tex_v1_<id>.bin`（魔数+版本+确定性种子+BLAKE3 校验，`.tmp -> fsync -> rename` 原子写入）；`load_or_bake_paper_texture` 优先读缓存。
+  - **验证**：`cargo test -p vplib-reader texture::` 5 项通过（四边无缝梯度连续性、高度通道均值 127..129、None 中性贴图、缓存往返/损坏拒绝/种子不匹配拒绝/无残留临时文件、load_or_bake 缓存命中）；`cargo check --workspace` 通过（仅存量无关警告）。
