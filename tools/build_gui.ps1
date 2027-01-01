@@ -1431,6 +1431,8 @@ function Get-ExpectedArtifacts {
         } elseif ($job.Id -eq 'android') {
             $artifacts += (Join-Path $script:Root 'app-library\build\outputs\apk\debug\app-library-debug.apk')
             $artifacts += (Join-Path $script:Root 'app-reader\build\outputs\apk\debug\app-reader-debug.apk')
+            $artifacts += (Join-Path $script:Root 'dist\app-library-debug.apk')
+            $artifacts += (Join-Path $script:Root 'dist\app-reader-debug.apk')
             $artifacts += (Join-Path $script:Root 'app-library\src\main\jniLibs\arm64-v8a\libvplib_library.so')
             $artifacts += (Join-Path $script:Root 'app-reader\src\main\jniLibs\arm64-v8a\libvplib_reader.so')
         }
@@ -1487,6 +1489,8 @@ function Get-BuildTargetFolders {
             $apkReaderDir = Join-Path $script:Root 'app-reader\build\outputs\apk\debug'
             if (Test-Path -LiteralPath $apkLibraryDir) { $folders += $apkLibraryDir }
             if (Test-Path -LiteralPath $apkReaderDir) { $folders += $apkReaderDir }
+            $distDir = Join-Path $script:Root 'dist'
+            if (Test-Path -LiteralPath $distDir) { $folders += $distDir }
             $jniLibraryDir = Join-Path $script:Root 'app-library\src\main\jniLibs\arm64-v8a'
             $jniReaderDir = Join-Path $script:Root 'app-reader\src\main\jniLibs\arm64-v8a'
             if (Test-Path -LiteralPath $jniLibraryDir) { $folders += $jniLibraryDir }

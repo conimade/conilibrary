@@ -209,6 +209,14 @@ function Assert-AndroidApks {
         $sizeMb = "{0:N2}" -f ((Get-Item -LiteralPath $apk).Length / 1MB)
         Write-Host ("[build-v2] APK -> {0} ({1} MB)" -f $apk, $sizeMb)
     }
+    if (-not (Test-Path -LiteralPath $DistDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
+    }
+    foreach ($apk in @($apkLibrary, $apkReader)) {
+        $target = Join-Path $DistDir (Split-Path -Leaf $apk)
+        Copy-Item -LiteralPath $apk -Destination $target -Force
+        Write-Host ("[build-v2] APK copied -> {0}" -f $target)
+    }
 }
 
 function Build-Android {
