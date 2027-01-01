@@ -429,8 +429,8 @@ private fun spineColor(categoryColor: Color, seed: Int): Color {
 
 /**
  * L2 front shelf view: five warm-wood shelf units, each six tiers high, showing
- * only upright book spines (side faces) with vertical spine titles, bands,
- * status ribbon and progress.
+ * only upright book spines (side faces) with vertical spine titles, bands and
+ * status ribbon.
  *
  * The bookcase is rendered with 3D perspective (tilted shelf plane plus per-unit
  * yaw and camera parallax) and supports two-finger pinch zoom / pan for finding
@@ -1016,7 +1016,6 @@ private fun ShelfSpine(
     val face = spineColor(categoryColor, seed)
     val edgeLight = Color.White.copy(alpha = 0.18f)
     val edgeDark = Color.Black.copy(alpha = 0.28f)
-    val progressPct = book.progress.roundToInt().coerceIn(0, 100)
     val ribbonColor = when {
         book.isFinished -> Color(0xFFF6C445)
         book.hasSpineRibbon -> Color(0xFFD64C3E)
@@ -1025,7 +1024,6 @@ private fun ShelfSpine(
     val rotatedTitle = isRotatedSpineTitle(book.title)
     val titleChars = book.title.take(12)
     val rotatedTitleText = book.title.trim().take(24)
-    val progressChars = "$progressPct%"
     val density = LocalDensity.current
     var dragOffset by remember(book.id) { mutableStateOf(Offset.Zero) }
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -1071,7 +1069,7 @@ private fun ShelfSpine(
                 )
             }
             .semantics {
-                contentDescription = "${book.title} | ${book.author} | 进度 $progressPct%" +
+                contentDescription = "${book.title} | ${book.author}" +
                     if (ribbonColor != null) {
                         if (book.isFinished) " | 金书签" else " | 红书签"
                     } else {
@@ -1171,17 +1169,6 @@ private fun ShelfSpine(
                 }
                 if (!rotatedTitle) {
                     Spacer(Modifier.weight(1f))
-                }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    for (ch in progressChars) {
-                        Text(
-                            text = ch.toString(),
-                            color = Color(0xFFFFE9C4).copy(alpha = 0.85f),
-                            fontSize = 6.sp,
-                            lineHeight = 5.6.sp,
-                            maxLines = 1,
-                        )
-                    }
                 }
             }
         }

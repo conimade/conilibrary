@@ -1060,3 +1060,7 @@
   - **根因**：两个桌面端二进制均未嵌入 Windows ICON 资源，也未给 winit 窗口设置图标；NSIS 快捷方式与协议/文件关联均引用 exe 图标索引 0，因此桌面、任务栏与标题栏只能显示系统默认空白图标。
   - **修复**：依据 Android 端书架/展开书本视觉生成多尺寸 `.ico` 与 256px `.png`（`rust-core/assets/icons/`），用 `rc.exe` 预编译 `.res` 并通过两个 crate 的 `build.rs` 在 Windows 目标链接进 `ConiLibrary.exe` / `ConiReader.exe`；同时在 `build_window_attributes` 中通过 `with_window_icon` 显式设置窗口/任务栏图标。
   - **验证**：`cargo check --workspace --offline` 与 `cargo build -p vplib-desktop-lib -p vplib-desktop-reader --offline` 通过；`ExtractIconEx` 确认两个 exe 均成功提取大/小图标句柄。详见 problems/20270101-windows-desktop-app-icons.md。
+
+- [x] **Android Library app 书架页面书脊不再显示阅读进度**
+  - **问题**：L2 书架书脊底部竖排绘制了 `0%~100%` 进度小字，无障碍描述也带进度。
+  - **修复**：`ShelfSpine` 移除进度百分比文字与无障碍进度字段，保留标题与书签丝带；Windows 端核查本就不显示进度。详见 problems/20270101-android-shelf-spine-hide-progress.md。
