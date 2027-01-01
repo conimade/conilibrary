@@ -534,6 +534,48 @@ impl SceneTransition {
         Ok(())
     }
 
+    /// Jumps directly to the frontal L2 shelf view without the camera flight
+    /// so category/search navigation opens the bookshelf instantly.
+    pub fn jump_to_shelf(
+        &mut self,
+        topology: &LibraryTopology,
+        shelf_id: u64,
+        viewport_aspect: f32,
+    ) -> Result<(), TransitionError> {
+        if !matches!(
+            self.state,
+            SceneState::OverviewL1
+                | SceneState::ShelfViewL2
+                | SceneState::FlyingToShelf
+                | SceneState::BookPulledOut
+        ) {
+            return Err(TransitionError::InvalidState {
+                state: self.state,
+                action: "jump to shelf",
+            });
+        }
+        let target = shelf_view_pose_by_id(topology, shelf_id, viewport_aspect)
+            .ok_or(TransitionError::UnknownShelf(shelf_id))?;
+        if !target.is_finite() {
+            return Err(TransitionError::UnknownShelf(shelf_id));
+        }
+        if self.state == SceneState::OverviewL1 {
+            self.overview_pose = self.camera;
+        }
+        self.flight = None;
+        self.camera = target;
+        self.state = SceneState::ShelfViewL2;
+        self.direction = TransitionDirection::Forward;
+        self.shelf_id = Some(shelf_id);
+        self.book_id = None;
+        self.l2_pose = Some(target);
+        self.pull_progress = 0.0;
+        self.pull_active = false;
+        self.open_progress = 0.0;
+        self.open_active = false;
+        Ok(())
+    }
+
     /// Flies back from the selected shelf to the remembered L1 overview pose.
     pub fn return_to_overview(&mut self) -> Result<(), TransitionError> {
         if self.state != SceneState::ShelfViewL2 {

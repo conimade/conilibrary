@@ -65,6 +65,24 @@ pub fn parse_srgb_hex(hex: &str) -> Option<[u8; 3]> {
     Some([parse(0..2)?, parse(2..4)?, parse(4..6)?])
 }
 
+/// Shared warm parchment palette for every desktop overlay panel so text is
+/// always legible against light backgrounds (matching ConiReader's light UI).
+pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0xFB, 0xF3, 0xE4);
+pub const CARD_BG: egui::Color32 = egui::Color32::from_rgb(0xF3, 0xE8, 0xD6);
+pub const BUTTON_BG: egui::Color32 = egui::Color32::from_rgb(0xEF, 0xE2, 0xCC);
+pub const BUTTON_ACTIVE_BG: egui::Color32 = egui::Color32::from_rgb(0xEA, 0xD9, 0xBC);
+pub const PANEL_BORDER: egui::Color32 = egui::Color32::from_rgb(0xD5, 0xC1, 0xA3);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x7A, 0x52, 0x30);
+pub const INK: egui::Color32 = egui::Color32::from_rgb(0x2B, 0x21, 0x18);
+pub const INK_WEAK: egui::Color32 = egui::Color32::from_rgb(0x75, 0x62, 0x4E);
+
+/// Darkens a zone/category colour so coloured labels stay readable on the
+/// light parchment panels instead of washing out.
+pub fn readable_on_light(rgb: [u8; 3]) -> egui::Color32 {
+    let channel = |value: u8| ((value as f32) * 0.58).round() as u8;
+    egui::Color32::from_rgb(channel(rgb[0]), channel(rgb[1]), channel(rgb[2]))
+}
+
 /// Returns the display name of a category id (`1..=21`).
 pub fn category_display_name(category_id: i32) -> &'static str {
     u32::try_from(category_id)
@@ -724,7 +742,7 @@ impl WorkspaceController {
             .ok_or(WorkspaceError::UnknownCategory(category_id))?
             .id;
         self.scene
-            .fly_to_shelf(&self.topology, shelf_id, self.aspect())?;
+            .jump_to_shelf(&self.topology, shelf_id, self.aspect())?;
         self.deck.set_current_shelf(shelf_id)?;
         self.highlighted_category_id = Some(category_id);
         self.highlighted_book_id = None;
@@ -758,7 +776,7 @@ impl WorkspaceController {
             (book.category_id, shelf_id)
         };
         self.scene
-            .fly_to_shelf(&self.topology, shelf_id, self.aspect())?;
+            .jump_to_shelf(&self.topology, shelf_id, self.aspect())?;
         self.deck.set_current_shelf(shelf_id)?;
         self.highlighted_book_id = Some(book_id);
         self.highlighted_category_id = Some(category_id);
@@ -1580,7 +1598,7 @@ mod tests {
             )
             .unwrap();
         assert!(!overlay.search_open);
-        assert_eq!(controller.scene.state(), SceneState::FlyingToShelf);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
         let shelf_id = controller.topology.shelf_for_category(13).unwrap().id;
         assert_eq!(shelf_id, 112);
         assert_eq!(controller.scene.shelf_id(), Some(shelf_id));
@@ -1669,7 +1687,7 @@ mod tests {
             .unwrap();
         let shelf_id = controller.deck.current_shelf_id();
         assert_eq!(shelf_id, 112);
-        assert_eq!(controller.scene.state(), SceneState::FlyingToShelf);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
         assert_eq!(controller.highlighted_category_id, Some(13));
         assert_eq!(overlay.category_panel.highlighted_category_id, Some(13));
         controller.advance(FLY_TO_SHELF_DURATION);
@@ -1686,7 +1704,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(controller.deck.current_shelf_id(), 100);
-        assert_eq!(controller.scene.state(), SceneState::FlyingToShelf);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
         controller.advance(FLY_TO_SHELF_DURATION);
         assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
 
@@ -1917,7 +1935,7 @@ mod tests {
             )
             .unwrap();
         assert!(!overlay.search_open);
-        assert_eq!(controller.scene.state(), SceneState::FlyingToShelf);
+        assert_eq!(controller.scene.state(), SceneState::ShelfViewL2);
         assert_eq!(controller.detail_book_id(), None);
         let target_shelf = controller.topology.shelf_for_category(13).unwrap().id;
         assert_eq!(controller.scene.shelf_id(), Some(target_shelf));

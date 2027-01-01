@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use egui::{Align2, Color32, Context, FontData, FontDefinitions, FontFamily, Frame, Id, Stroke};
+use egui::{
+    Align2, Color32, Context, FontData, FontDefinitions, FontFamily, Frame, Id, RichText, Stroke,
+};
 use winit::event::WindowEvent;
 use winit::window::Window;
 
@@ -180,6 +182,36 @@ pub enum OverlayRenderError {
     Surface(wgpu::SurfaceError),
 }
 
+/// Warm light egui theme shared by every desktop overlay so dark text stays
+/// crisp on the parchment panels.
+fn light_visuals() -> egui::Visuals {
+    use crate::ui::{BUTTON_ACTIVE_BG, BUTTON_BG, CARD_BG, INK, PANEL_BG, PANEL_BORDER};
+    let mut visuals = egui::Visuals::light();
+    visuals.panel_fill = PANEL_BG;
+    visuals.window_fill = PANEL_BG;
+    visuals.window_stroke = Stroke::new(1.0_f32, PANEL_BORDER);
+    visuals.faint_bg_color = CARD_BG;
+    visuals.extreme_bg_color = Color32::from_rgb(0xFF, 0xFD, 0xF9);
+    visuals.override_text_color = Some(INK);
+    visuals.selection.bg_fill = Color32::from_rgb(0xF2, 0xD2, 0x9C);
+    visuals.selection.stroke = Stroke::new(1.0_f32, crate::ui::ACCENT);
+    visuals.widgets.noninteractive.bg_fill = PANEL_BG;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, INK);
+    visuals.widgets.inactive.bg_fill = BUTTON_BG;
+    visuals.widgets.inactive.weak_bg_fill = BUTTON_BG;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, INK);
+    visuals.widgets.hovered.bg_fill = BUTTON_ACTIVE_BG;
+    visuals.widgets.hovered.weak_bg_fill = BUTTON_ACTIVE_BG;
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, INK);
+    visuals.widgets.active.bg_fill = BUTTON_ACTIVE_BG;
+    visuals.widgets.active.weak_bg_fill = BUTTON_ACTIVE_BG;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, INK);
+    visuals.widgets.open.bg_fill = BUTTON_ACTIVE_BG;
+    visuals.widgets.open.weak_bg_fill = BUTTON_ACTIVE_BG;
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, INK);
+    visuals
+}
+
 /// Loads the bundled common/assets WenJin Mincho fonts as the default egui
 /// font, optionally placing a selected installed Windows family first for UI
 /// chrome, and falling back to an available system CJK face when the common
@@ -288,7 +320,7 @@ impl UiOverlay {
         height: u32,
     ) -> Self {
         let context = Context::default();
-        context.set_visuals(egui::Visuals::dark());
+        context.set_visuals(light_visuals());
         install_system_cjk_font(&context, None);
         let winit_state = egui_winit::State::new(
             context.clone(),
@@ -513,11 +545,8 @@ fn draw_overlay_static(
     }
 
     let frame = Frame::window(&ctx.style())
-        .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 224))
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(210, 165, 110, 110),
-        ))
+        .fill(crate::ui::PANEL_BG)
+        .stroke(Stroke::new(1.0_f32, crate::ui::PANEL_BORDER))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .corner_radius(10.0);
 
@@ -527,8 +556,12 @@ fn draw_overlay_static(
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let search_button = egui::Button::new("搜索  Ctrl+F")
-                        .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 210));
+                    let button_fill = crate::ui::BUTTON_BG;
+                    let active_fill = crate::ui::BUTTON_ACTIVE_BG;
+                    let ink = crate::ui::INK;
+                    let search_button =
+                        egui::Button::new(RichText::new("搜索  Ctrl+F").color(ink))
+                            .fill(button_fill);
                     if ui.add(search_button).clicked() {
                         actions.push(OverlayAction::OpenSearch);
                     }
@@ -536,13 +569,16 @@ fn draw_overlay_static(
                     ui.separator();
 
                     let nearby_fill = if state.sync_open {
-                        Color32::from_rgba_unmultiplied(120, 84, 44, 230)
+                        active_fill
                     } else {
-                        Color32::from_rgba_unmultiplied(70, 48, 30, 210)
+                        button_fill
                     };
                     let nearby_label = format!("附近设备 {} 台 · 多端同步", state.nearby_devices);
                     if ui
-                        .add(egui::Button::new(nearby_label).fill(nearby_fill))
+                        .add(
+                            egui::Button::new(RichText::new(nearby_label).color(ink))
+                                .fill(nearby_fill),
+                        )
                         .clicked()
                     {
                         actions.push(OverlayAction::OpenSyncDialog);
@@ -552,8 +588,8 @@ fn draw_overlay_static(
 
                     if ui
                         .add(
-                            egui::Button::new("导入")
-                                .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 210)),
+                            egui::Button::new(RichText::new("导入").color(ink))
+                                .fill(button_fill),
                         )
                         .clicked()
                     {
@@ -562,8 +598,8 @@ fn draw_overlay_static(
 
                     if ui
                         .add(
-                            egui::Button::new("导入文件夹")
-                                .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 210)),
+                            egui::Button::new(RichText::new("导入文件夹").color(ink))
+                                .fill(button_fill),
                         )
                         .clicked()
                     {
@@ -571,12 +607,15 @@ fn draw_overlay_static(
                     }
 
                     let settings_fill = if state.settings_open {
-                        Color32::from_rgba_unmultiplied(120, 84, 44, 230)
+                        active_fill
                     } else {
-                        Color32::from_rgba_unmultiplied(70, 48, 30, 210)
+                        button_fill
                     };
                     if ui
-                        .add(egui::Button::new("设置").fill(settings_fill))
+                        .add(
+                            egui::Button::new(RichText::new("设置").color(ink))
+                                .fill(settings_fill),
+                        )
                         .clicked()
                     {
                         actions.push(OverlayAction::OpenSettings);
@@ -589,8 +628,8 @@ fn draw_overlay_static(
                     };
                     if ui
                         .add(
-                            egui::Button::new(fullscreen_label)
-                                .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 210)),
+                            egui::Button::new(RichText::new(fullscreen_label).color(ink))
+                                .fill(button_fill),
                         )
                         .clicked()
                     {
@@ -675,11 +714,12 @@ fn draw_overlay_static(
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::window(&ctx.style())
-                    .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 224))
+                    .fill(crate::ui::PANEL_BG)
+                    .stroke(Stroke::new(1.0_f32, crate::ui::PANEL_BORDER))
                     .inner_margin(egui::Margin::symmetric(14, 8))
                     .corner_radius(8.0)
                     .show(ui, |ui| {
-                        ui.label(message);
+                        ui.label(RichText::new(message).color(crate::ui::INK));
                     });
             });
     }

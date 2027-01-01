@@ -57,11 +57,14 @@ pub open spec fn ev_return_overview() -> nat { 1 }
 pub open spec fn ev_pull_book() -> nat { 2 }
 pub open spec fn ev_open_book() -> nat { 3 }
 pub open spec fn ev_close_book() -> nat { 4 }
+// EV_JUMP_TO_SHELF : jump_to_shelf(topology, shelf_id) direct instant L2 open
+pub open spec fn ev_jump_to_shelf() -> nat { 5 }
 
 pub open spec fn is_legal(m: SceneModel, event: nat, arg: nat) -> bool {
     &&& model_ok(m)
-    &&& event <= ev_close_book()
+    &&& event <= ev_jump_to_shelf()
     &&& (event == ev_fly_to_shelf() ==> (arg != 0 && (m.state == S_OVERVIEW || m.state == S_SHELF || m.state == S_FLYING || m.state == S_PULLED)))
+    &&& (event == ev_jump_to_shelf() ==> (arg != 0 && (m.state == S_OVERVIEW || m.state == S_SHELF || m.state == S_FLYING || m.state == S_PULLED)))
     &&& (event == ev_return_overview() ==> m.state == S_SHELF)
     &&& (event == ev_pull_book() ==> (m.state == S_SHELF && arg != 0))
     &&& (event == ev_open_book() ==> (m.state == S_PULLED && m.direction == D_FORWARD))
@@ -71,6 +74,8 @@ pub open spec fn is_legal(m: SceneModel, event: nat, arg: nat) -> bool {
 pub open spec fn next(m: SceneModel, event: nat, arg: nat) -> SceneModel {
     if event == ev_fly_to_shelf() {
         SceneModel { state: S_FLYING, direction: D_FORWARD, shelf_id: arg, book_id: 0 }
+    } else if event == ev_jump_to_shelf() {
+        SceneModel { state: S_SHELF, direction: D_FORWARD, shelf_id: arg, book_id: 0 }
     } else if event == ev_return_overview() {
         SceneModel { state: S_FLYING, direction: D_REVERSE, shelf_id: m.shelf_id, book_id: 0 }
     } else if event == ev_pull_book() {
@@ -109,6 +114,12 @@ pub proof fn lemma_transition_preserves_invariant(m: SceneModel, event: nat, arg
     if event == ev_fly_to_shelf() {
         let n = next(m, event, arg);
         assert(n.state == S_FLYING);
+        assert(n.shelf_id == arg);
+        assert(n.book_id == 0);
+        assert(model_ok(n));
+    } else if event == ev_jump_to_shelf() {
+        let n = next(m, event, arg);
+        assert(n.state == S_SHELF);
         assert(n.shelf_id == arg);
         assert(n.book_id == 0);
         assert(model_ok(n));

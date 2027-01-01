@@ -691,7 +691,13 @@ fn draw_with_budget(
         Pos2::new(screen.left() + 12.0, screen.top() + 10.0),
         Pos2::new(screen.right() - 12.0, screen.top() + L2_TOP_BAR_HEIGHT - 6.0),
     );
-    painter.rect_filled(bar_rect, 10.0, Color32::from_rgba_unmultiplied(35, 22, 13, 235));
+    painter.rect_filled(bar_rect, 10.0, crate::ui::PANEL_BG);
+    painter.rect_stroke(
+        bar_rect,
+        10.0,
+        Stroke::new(1.0, crate::ui::PANEL_BORDER),
+        StrokeKind::Inside,
+    );
     painter.text(
         Pos2::new(bar_rect.left() + 14.0, bar_rect.center().y),
         Align2::LEFT_CENTER,
@@ -702,14 +708,14 @@ fn draw_with_budget(
             layout.total_books()
         ),
         FontId::proportional(17.0),
-        Color32::from_rgb(255, 241, 220),
+        crate::ui::INK,
     );
     painter.text(
         Pos2::new(bar_rect.right() - 14.0, bar_rect.center().y),
         Align2::RIGHT_CENTER,
         "Esc 返回 L1 · A/D 或 ←/→ 切换书架 · 点击书脊抽书 · 拖动书脊换位 · 滚轮缩放 · 拖动木框或空白移动书架",
         FontId::proportional(12.0),
-        Color32::from_rgb(232, 201, 166),
+        crate::ui::INK_WEAK,
     );
 
     let frame = shelf_screen_rect_with_view(screen, &controller.l2_view);
@@ -745,6 +751,12 @@ fn draw_with_budget(
 
     let row_height_for = |size: f32| spine_line_height(size);
 
+    let books_by_id: HashMap<i64, &super::LibraryBook> = controller
+        .catalog
+        .books()
+        .iter()
+        .map(|book| (book.book_id, book))
+        .collect();
     let highlighted = controller.highlighted_book_id.and_then(|id| u64::try_from(id).ok());
     let spine_drag = controller.l2_book_drag;
     let mut drag_ghost: Option<(Rect, [u8; 3], u64, &str)> = None;
@@ -795,7 +807,7 @@ fn draw_with_budget(
             if !spine.intersects(painter.clip_rect()) {
                 continue;
             }
-            let book = controller.catalog.book(span.book_id as i64);
+            let book = books_by_id.get(&(span.book_id as i64)).copied();
             let color = book
                 .and_then(|book| parse_srgb_hex(&book.color_hex))
                 .unwrap_or(base_color);

@@ -119,6 +119,8 @@ struct DesktopApp {
     reader_active: bool,
     /// Set once prewarming was spawned or abandoned, avoiding retry loops.
     prewarm_decided: bool,
+    /// True when a timer-driven repaint (animation/spine streaming) is pending.
+    repaint_scheduled: bool,
 }
 
 /// Windows host derived material cache directory:
@@ -232,6 +234,7 @@ impl DesktopApp {
             prewarm_child: None,
             reader_active: false,
             prewarm_decided: false,
+            repaint_scheduled: false,
         })
     }
 
@@ -908,6 +911,14 @@ impl DesktopApp {
 
         match render_result {
             Ok(outcome) => {
+                // Schedule the next frame for active camera/reader animations and
+                // egui-requested delayed repaints (WaitUntil only wakes about_to_wait).
+                let timer_repaint = animating
+                    || matches!(outcome.repaint_after, Some(delay) if delay < Duration::from_secs(3600));
+                self.repaint_scheduled = timer_repaint;
+                if animating {
+                    window.request_redraw();
+                }
                 if !self.first_frame_presented {
                     self.first_frame_presented = true;
                     vplib_common::profiler::mark(vplib_common::StartupPhase::T2);
@@ -1148,6 +1159,12 @@ impl DesktopApp {
 
 impl ApplicationHandler<UserEvent> for DesktopApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.repaint_scheduled {
+            self.repaint_scheduled = false;
+            if let Some(window) = self.window.clone() {
+                window.request_redraw();
+            }
+        }
         self.maybe_spawn_prewarm();
         if !self.prewarm_decided && !self.reader_active {
             event_loop.set_control_flow(ControlFlow::WaitUntil(

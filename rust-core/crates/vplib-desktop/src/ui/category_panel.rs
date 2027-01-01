@@ -51,18 +51,15 @@ fn zone_color(zone: Zone) -> Color32 {
 }
 
 fn category_color(stat: &CategoryStat) -> Color32 {
-    parse_srgb_hex(&stat.color_hex)
-        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-        .unwrap_or_else(|| zone_color(Zone::A))
+    let rgb = parse_srgb_hex(&stat.color_hex)
+        .unwrap_or_else(|| [210, 160, 105]);
+    crate::ui::readable_on_light(rgb)
 }
 
 fn panel_frame(frame: Frame) -> Frame {
     frame
-        .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 226))
-        .stroke(egui::Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(210, 165, 110, 110),
-        ))
+        .fill(crate::ui::PANEL_BG)
+        .stroke(egui::Stroke::new(1.0_f32, crate::ui::PANEL_BORDER))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .corner_radius(9.0)
 }
@@ -175,6 +172,11 @@ pub fn draw_category_legend(
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect_filled(rect, 2.0, color);
+                                let zone_label_color = crate::ui::readable_on_light([
+                                    color.r(),
+                                    color.g(),
+                                    color.b(),
+                                ]);
                                 ui.label(
                                     RichText::new(format!(
                                         "{} 区 · {}",
@@ -182,7 +184,7 @@ pub fn draw_category_legend(
                                         zone_display_name(zone)
                                     ))
                                     .strong()
-                                    .color(color),
+                                    .color(zone_label_color),
                                 );
                             });
                             for stat in stats.iter().filter(|stat| stat.zone == zone.as_str()) {

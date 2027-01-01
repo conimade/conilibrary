@@ -47,6 +47,11 @@ fn category_color(hex: &str) -> Color32 {
         .unwrap_or_else(|| Color32::from_rgb(210, 160, 105))
 }
 
+fn readable_category_color(hex: &str) -> Color32 {
+    let rgb = parse_srgb_hex(hex).unwrap_or([210, 160, 105]);
+    crate::ui::readable_on_light(rgb)
+}
+
 fn preview(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let preview: String = chars.by_ref().take(max_chars).collect();
@@ -122,7 +127,7 @@ pub fn draw(
             ui.label(RichText::new(author).weak());
 
             Frame::group(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(48, 34, 24, 200))
+                .fill(crate::ui::CARD_BG)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -130,7 +135,7 @@ pub fn draw(
                                 "{} 区 · {} · {}",
                                 book.zone, canonical_zone_name(&book.zone), category_name
                             ))
-                            .color(color)
+                            .color(readable_category_color(&book.color_hex))
                             .strong(),
                         );
                         let (dot_rect, _) = ui.allocate_exact_size(
@@ -184,7 +189,9 @@ pub fn draw(
 
                     ui.label(RichText::new("常用书架").weak());
                     if book.is_pinned {
-                        ui.label(RichText::new("已加入").color(color));
+                        ui.label(
+                            RichText::new("已加入").color(readable_category_color(&book.color_hex)),
+                        );
                     } else {
                         ui.label(RichText::new("未加入").weak());
                     }
@@ -215,8 +222,9 @@ pub fn draw(
 
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                let start_button = egui::Button::new(RichText::new("开始阅读").strong())
-                    .fill(Color32::from_rgb(166, 102, 38));
+                let start_button =
+                    egui::Button::new(RichText::new("开始阅读").strong().color(Color32::WHITE))
+                        .fill(crate::ui::ACCENT);
                 if ui
                     .add_enabled(ready, start_button)
                     .on_disabled_hover_text("等待抽书动画完成…")
@@ -277,7 +285,7 @@ pub fn draw(
                                         zone_display_name(zone)
                                     ))
                                     .strong()
-                                    .color(category_color(zone.color_hex())),
+                                    .color(readable_category_color(zone.color_hex())),
                                 );
                             });
                             ui.indent(("reclassify_zone", zone.as_str()), |ui| {

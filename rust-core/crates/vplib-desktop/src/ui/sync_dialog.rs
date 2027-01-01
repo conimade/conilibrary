@@ -432,22 +432,22 @@ fn draw_main_window(
                     if let Some(error) = &state.last_error {
                         ui.add_space(6.0);
                         Frame::group(ui.style())
-                            .fill(Color32::from_rgba_unmultiplied(70, 26, 22, 210))
+                            .fill(Color32::from_rgb(0xFD, 0xEC, 0xE9))
                             .stroke(Stroke::new(
                                 1.0_f32,
-                                Color32::from_rgba_unmultiplied(230, 120, 105, 170),
+                                Color32::from_rgb(0xE0, 0xA8, 0x9E),
                             ))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("操作失败：{error}"))
-                                        .color(Color32::from_rgb(255, 170, 150)),
+                                        .color(Color32::from_rgb(0x9B, 0x2C, 0x20)),
                                 );
                             });
                     }
                     if let Some(report) = &state.last_report {
                         ui.add_space(6.0);
                         Frame::group(ui.style())
-                            .fill(Color32::from_rgba_unmultiplied(38, 54, 38, 210))
+                            .fill(Color32::from_rgb(0xEC, 0xF7, 0xEC))
                             .show(ui, |ui| {
                                 ui.label(RichText::new("最近一次同步").strong());
                                 ui.label(&report.summary);
@@ -485,7 +485,7 @@ fn draw_pairing_section(
     });
     if let Some(offer) = state.pairing_offer.clone() {
         Frame::group(ui.style())
-            .fill(Color32::from_rgba_unmultiplied(44, 32, 23, 190))
+            .fill(crate::ui::CARD_BG)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(matrix) = qr_matrix(&offer.qr_payload) {
@@ -501,7 +501,7 @@ fn draw_pairing_section(
                                 .size(32.0)
                                 .monospace()
                                 .strong()
-                                .color(Color32::from_rgb(255, 205, 130)),
+                                .color(Color32::from_rgb(0x7A, 0x52, 0x30)),
                         );
                         ui.add_space(4.0);
                         ui.label(format!(
@@ -611,9 +611,9 @@ fn draw_devices_section(
         for device in devices {
             let selected = state.selected_device_id.as_deref() == Some(device.device_id.as_str());
             let fill = if selected {
-                Color32::from_rgba_unmultiplied(80, 58, 38, 180)
+                crate::ui::BUTTON_ACTIVE_BG
             } else {
-                Color32::from_rgba_unmultiplied(38, 29, 22, 150)
+                crate::ui::CARD_BG
             };
             Frame::group(ui.style()).fill(fill).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -626,13 +626,15 @@ fn draw_devices_section(
                     ui.label(RichText::new(device.kind_label()).weak());
                     if device.online {
                         ui.label(
-                            RichText::new("● 在线").color(Color32::from_rgb(96, 200, 120)),
+                            RichText::new("● 在线").color(Color32::from_rgb(0x1E, 0x7A, 0x36)),
                         );
                     } else {
                         ui.label(RichText::new("离线").weak());
                     }
                     if device.trusted {
-                        ui.label(RichText::new("已配对").color(Color32::from_rgb(255, 205, 130)));
+                        ui.label(
+                            RichText::new("已配对").color(Color32::from_rgb(0x7A, 0x52, 0x30)),
+                        );
                     } else {
                         ui.label(RichText::new("未配对").weak());
                     }
@@ -723,7 +725,7 @@ fn draw_conflict_modal(
                 .show(ui, |ui| {
                     for conflict in &pending {
                         Frame::group(ui.style())
-                            .fill(Color32::from_rgba_unmultiplied(44, 32, 23, 200))
+                            .fill(crate::ui::CARD_BG)
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("《{}》", conflict.book_title))

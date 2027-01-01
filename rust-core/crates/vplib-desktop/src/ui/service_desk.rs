@@ -305,7 +305,7 @@ pub fn draw(
                 } else {
                     ui.label(format!("匹配 {} 本", hits.len()));
                 }
-                ui.label("· 点击结果后镜头飞往对应 L2 分类书架并高亮书脊");
+                ui.label("· 点击结果后立即打开对应分类书架并高亮书脊");
             });
             ui.separator();
 
@@ -365,7 +365,10 @@ pub fn draw(
                                 );
                             }
                             if hit.matched_field == SearchField::Notes {
-                                ui.label(RichText::new("笔记命中").color(color));
+                                ui.label(
+                                    RichText::new("笔记命中")
+                                        .color(crate::ui::readable_on_light([color.r(), color.g(), color.b()])),
+                                );
                             }
                         });
                         if let Some(snippet) = &hit.snippet {
