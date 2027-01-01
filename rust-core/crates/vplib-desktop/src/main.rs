@@ -662,7 +662,7 @@ impl DesktopApp {
         }
         match self.import_service.submit(paths) {
             Ok(()) => {
-                self.overlay_state.status_message = Some("正在后台导入电子书...".to_owned());
+                self.overlay_state.status_message = Some("正在后台扫描并导入电子书...".to_owned());
             }
             Err(error) => {
                 self.overlay_state.status_message =
@@ -678,6 +678,12 @@ impl DesktopApp {
         let mut catalog_changed = false;
         for event in self.import_service.poll() {
             match event {
+                ImportEvent::ScanProgress(scan) => {
+                    status = Some(format!(
+                        "正在扫描文件夹：已检查 {} 个文件夹 · 发现 {} 项可导入…",
+                        scan.scanned_dirs, scan.found_candidates
+                    ));
+                }
                 ImportEvent::Started { total } => {
                     self.pending_imported_books.clear();
                     self.import_batch_active = true;

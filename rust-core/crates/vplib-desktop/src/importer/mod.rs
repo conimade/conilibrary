@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
@@ -274,9 +274,20 @@ pub struct ImportProgress {
     pub failed: usize,
 }
 
+/// Live folder-scan heartbeat emitted while directory trees are still being
+/// walked, before the final candidate count (and thus `Started { total }`) is
+/// known. Lets the UI show continuous feedback on large or slow trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScanProgress {
+    pub scanned_dirs: usize,
+    pub found_candidates: usize,
+}
+
 /// Events sent from the background import worker to the host UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImportEvent {
+    /// Periodic scan heartbeat for folder imports.
+    ScanProgress(ScanProgress),
     Started { total: usize },
     /// A single book was committed; the host streams it into the live UI
     /// immediately without waiting for the rest of the batch.
@@ -588,7 +599,7 @@ fn run_import_batch<F: Fn(ImportEvent)>(
     emit: &F,
 ) -> ImportReport {
     let started = Instant::now();
-    let mut expansion = expand_inputs(requested_paths);
+    let mut expansion = expand_inputs(requested_paths, emit);
     let total = expansion.candidates.len();
     emit(ImportEvent::Started { total });
 
@@ -1014,13 +1025,142 @@ fn classify_with_hybrid_funnel(
     })
 }
 
-fn expand_inputs(inputs: &[PathBuf]) -> Expansion {
+/// Minimum interval between mid-scan `ScanProgress` heartbeats.
+const SCAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// Also emit a heartbeat after this many directories even if the time-based
+/// throttle has not elapsed yet, so fast local scans still report progress.
+const SCAN_PROGRESS_DIR_STRIDE: usize = 32;
+
+/// Walks directory inputs while emitting throttled `ImportEvent::ScanProgress`
+/// heartbeats. The initial heartbeat (0/0) fires as soon as the first directory
+/// is seen and a final heartbeat always fires before `Started { total }`.
+struct ScanTracker<'a, F: Fn(ImportEvent)> {
+    emit: &'a F,
+    has_directory: bool,
+    started: bool,
+    scanned_dirs: usize,
+    found_candidates: usize,
+    last_emit: Instant,
+    dirs_since_emit: usize,
+}
+
+impl<'a, F: Fn(ImportEvent)> ScanTracker<'a, F> {
+    fn new(emit: &'a F) -> Self {
+        Self {
+            emit,
+            has_directory: false,
+            started: false,
+            scanned_dirs: 0,
+            found_candidates: 0,
+            last_emit: Instant::now(),
+            dirs_since_emit: 0,
+        }
+    }
+
+    fn snapshot(&self) -> ScanProgress {
+        ScanProgress {
+            scanned_dirs: self.scanned_dirs,
+            found_candidates: self.found_candidates,
+        }
+    }
+
+    fn begin_if_needed(&mut self) {
+        if !self.started {
+            self.started = true;
+            self.dirs_since_emit = 0;
+            self.last_emit = Instant::now();
+            (self.emit)(ImportEvent::ScanProgress(self.snapshot()));
+        }
+    }
+
+    fn maybe_emit(&mut self, force: bool) {
+        let due = force
+            || self.dirs_since_emit >= SCAN_PROGRESS_DIR_STRIDE
+            || self.last_emit.elapsed() >= SCAN_PROGRESS_INTERVAL;
+        if due {
+            self.dirs_since_emit = 0;
+            self.last_emit = Instant::now();
+            (self.emit)(ImportEvent::ScanProgress(self.snapshot()));
+        }
+    }
+
+    fn scan_directory(
+        &mut self,
+        directory: &Path,
+        candidates: &mut Vec<Candidate>,
+        failures: &mut Vec<FailedImport>,
+    ) {
+        self.has_directory = true;
+        self.begin_if_needed();
+        self.scanned_dirs += 1;
+        self.dirs_since_emit += 1;
+
+        let read_dir = match fs::read_dir(directory) {
+            Ok(read_dir) => read_dir,
+            Err(error) => {
+                failures.push(FailedImport {
+                    source_path: directory.to_path_buf(),
+                    message: format!("无法读取文件夹：{error}"),
+                });
+                self.maybe_emit(false);
+                return;
+            }
+        };
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(error) => failures.push(FailedImport {
+                    source_path: directory.to_path_buf(),
+                    message: format!("读取文件夹条目失败：{error}"),
+                }),
+            }
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Ok(file_type) = entry.file_type() else {
+                failures.push(FailedImport {
+                    source_path: entry.path(),
+                    message: "无法识别文件类型".to_owned(),
+                });
+                continue;
+            };
+            if file_type.is_symlink() {
+                // Do not follow symlinked directories (prevents cycles) or files.
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                self.scan_directory(&path, candidates, failures);
+            } else if file_type.is_file() {
+                if let Some(format) = EbookFormat::detect_path(&path) {
+                    candidates.push(Candidate {
+                        path,
+                        format: Some(format),
+                    });
+                    self.found_candidates += 1;
+                }
+            }
+        }
+        self.maybe_emit(false);
+    }
+
+    /// Reports the completed scan counts right before import processing starts.
+    fn finish(&mut self) {
+        if self.has_directory {
+            self.maybe_emit(true);
+        }
+    }
+}
+
+fn expand_inputs<F: Fn(ImportEvent)>(inputs: &[PathBuf], emit: &F) -> Expansion {
     let mut candidates = Vec::new();
     let mut failures = Vec::new();
+    let mut tracker = ScanTracker::new(emit);
     for path in inputs {
         match fs::metadata(path) {
             Ok(metadata) if metadata.is_dir() => {
-                collect_directory(path, &mut candidates, &mut failures);
+                tracker.scan_directory(path, &mut candidates, &mut failures);
             }
             Ok(metadata) if metadata.is_file() => {
                 candidates.push(Candidate {
@@ -1040,64 +1180,13 @@ fn expand_inputs(inputs: &[PathBuf]) -> Expansion {
             }),
         }
     }
+    tracker.finish();
     // Avoid counting the exact same path twice while preserving input order.
     let mut seen = HashSet::new();
     candidates.retain(|candidate| seen.insert(candidate.path.clone()));
     Expansion {
         candidates,
         failures,
-    }
-}
-
-fn collect_directory(
-    directory: &Path,
-    candidates: &mut Vec<Candidate>,
-    failures: &mut Vec<FailedImport>,
-) {
-    let read_dir = match fs::read_dir(directory) {
-        Ok(read_dir) => read_dir,
-        Err(error) => {
-            failures.push(FailedImport {
-                source_path: directory.to_path_buf(),
-                message: format!("无法读取文件夹：{error}"),
-            });
-            return;
-        }
-    };
-    let mut entries = Vec::new();
-    for entry in read_dir {
-        match entry {
-            Ok(entry) => entries.push(entry),
-            Err(error) => failures.push(FailedImport {
-                source_path: directory.to_path_buf(),
-                message: format!("读取文件夹条目失败：{error}"),
-            }),
-        }
-    }
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let Ok(file_type) = entry.file_type() else {
-            failures.push(FailedImport {
-                source_path: entry.path(),
-                message: "无法识别文件类型".to_owned(),
-            });
-            continue;
-        };
-        if file_type.is_symlink() {
-            // Do not follow symlinked directories (prevents cycles) or files.
-            continue;
-        }
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_directory(&path, candidates, failures);
-        } else if file_type.is_file() {
-            if let Some(format) = EbookFormat::detect_path(&path) {
-                candidates.push(Candidate {
-                    path,
-                    format: Some(format),
-                });
-            }
-        }
     }
 }
 
@@ -2224,6 +2313,60 @@ mod tests {
     }
 
     #[test]
+    fn folder_scan_emits_live_scan_progress_before_import_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = temp_config(&dir);
+        let input = dir.path().join("tree");
+        for (folder, name) in [("a", "one"), ("b", "two"), ("nested/c", "three")] {
+            write_txt(
+                &input.join(folder).join(format!("{name}.txt")),
+                &format!("书名：扫描测试 {name}\n作者：测试\n正文内容 {name}。\n"),
+            );
+        }
+        // Non-ebook files should not count as discovered candidates.
+        fs::create_dir_all(input.join("ignored")).unwrap();
+        fs::write(input.join("ignored").join("readme.md"), b"not an ebook").unwrap();
+
+        let service = ImportService::with_config(config).unwrap();
+        service.submit(vec![input]).unwrap();
+        let (report, events) = wait_for_finish(&service, Duration::from_secs(30));
+        assert!(report.failed.is_empty(), "unexpected failures: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 3);
+
+        let scan_events: Vec<(usize, ScanProgress)> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| match event {
+                ImportEvent::ScanProgress(scan) => Some((index, *scan)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !scan_events.is_empty(),
+            "folder import must emit live scan progress events"
+        );
+        assert_eq!(scan_events.first().unwrap().1, ScanProgress::default());
+        let (last_scan_index, last_scan) = *scan_events.last().unwrap();
+        assert_eq!(last_scan.found_candidates, 3);
+        // tree + a + b + nested + nested/c + ignored = 6 directories walked.
+        assert_eq!(last_scan.scanned_dirs, 6);
+
+        let started_index = events
+            .iter()
+            .position(|event| matches!(event, ImportEvent::Started { total: 3 }))
+            .expect("Started with final total must be emitted");
+        assert!(
+            last_scan_index < started_index,
+            "final scan progress must precede Started"
+        );
+        // Scan heartbeats must be non-decreasing and finish before Started.
+        for window in scan_events.windows(2) {
+            assert!(window[0].1.scanned_dirs <= window[1].1.scanned_dirs);
+            assert!(window[0].1.found_candidates <= window[1].1.found_candidates);
+        }
+    }
+
+    #[test]
     fn duplicate_content_is_skipped_by_blake3_and_adds_no_new_journal_row() {
         let dir = tempfile::tempdir().unwrap();
         let config = temp_config(&dir);
@@ -2392,6 +2535,7 @@ mod tests {
             frame_ticks += 1;
             for event in service.poll() {
                 match event {
+                    ImportEvent::ScanProgress(_) => {}
                     ImportEvent::Started { total } => started_total = Some(total),
                     ImportEvent::BookImported(book) => {
                         streamed_book_ids.insert(book.book_id);
@@ -2519,7 +2663,7 @@ mod tests {
                     finished = Some(report);
                     break;
                 }
-                ImportEvent::Started { .. } => {}
+                ImportEvent::ScanProgress(_) | ImportEvent::Started { .. } => {}
             }
         }
         let report = finished.expect("batch import should finish");
@@ -2596,7 +2740,7 @@ mod tests {
                     finished = Some(report);
                     break;
                 }
-                ImportEvent::Started { .. } => {}
+                ImportEvent::ScanProgress(_) | ImportEvent::Started { .. } => {}
             }
         }
         let report = finished.expect("120-book batch should finish");

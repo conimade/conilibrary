@@ -1064,3 +1064,7 @@
 - [x] **Android Library app 书架页面书脊不再显示阅读进度**
   - **问题**：L2 书架书脊底部竖排绘制了 `0%~100%` 进度小字，无障碍描述也带进度。
   - **修复**：`ShelfSpine` 移除进度百分比文字与无障碍进度字段，保留标题与书签丝带；Windows 端核查本就不显示进度。详见 problems/20270101-android-shelf-spine-hide-progress.md。
+
+- [x] **Windows Library app 导入文件夹阶段实时反馈扫描进度**
+  - **问题**：文件夹导入在 `expand_inputs`/`collect_directory` 递归遍历期间不发出任何事件，大批量或慢速目录扫描时 UI 长时间停留在静态提示，随后才出现总数与导入进度。
+  - **修复**：`ImportEvent` 新增 `ScanProgress { scanned_dirs, found_candidates }`，由 `ScanTracker` 在遍历目录树时立即发出初始心跳并按 100ms / 32 个目录节流持续上报，扫描结束再发最终统计后才发 `Started { total }`；桌面 UI 将心跳渲染为「正在扫描文件夹：已检查 N 个文件夹 · 发现 M 项可导入…」。详见 problems/20270101-windows-folder-import-scan-progress.md。
