@@ -1068,3 +1068,7 @@
 - [x] **Windows Library app 导入文件夹阶段实时反馈扫描进度**
   - **问题**：文件夹导入在 `expand_inputs`/`collect_directory` 递归遍历期间不发出任何事件，大批量或慢速目录扫描时 UI 长时间停留在静态提示，随后才出现总数与导入进度。
   - **修复**：`ImportEvent` 新增 `ScanProgress { scanned_dirs, found_candidates }`，由 `ScanTracker` 在遍历目录树时立即发出初始心跳并按 100ms / 32 个目录节流持续上报，扫描结束再发最终统计后才发 `Started { total }`；桌面 UI 将心跳渲染为「正在扫描文件夹：已检查 N 个文件夹 · 发现 M 项可导入…」。详见 problems/20270101-windows-folder-import-scan-progress.md。
+
+- [x] **Android Library app 导入文件夹阶段流式实时反馈扫描与导入进度**
+  - **问题**：SAF 文件夹导入在递归扫描目录树和逐本导入期间没有任何进度回调，状态栏长期停留在静态「正在扫描文件夹…」，大批量文件夹体感卡死。
+  - **修复**：BookImporter 新增 ImportProgress.Scanning/Importing 回调，目录遍历进入每个目录及发现候选项时实时上报，逐本导入时上报当前书名与已处理/总数/导入/跳过/失败统计；LibraryViewModel 将回调实时格式化为状态栏文案。详见 problems/20270101-android-folder-import-scan-progress.md。

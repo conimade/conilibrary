@@ -372,6 +372,68 @@ class BookImporterTest {
         val documentIds = uris.map { android.provider.DocumentsContract.getDocumentId(it) }
         assertEquals(listOf("doc4", "doc3", "doc2", "doc1"), documentIds)
         assertTrue(uris.all { it.authority == "com.vplib.test.docs" })
+
+        val scanProgress = ArrayList<Pair<Int, Int>>()
+        val streamed = resolveTreeDocumentUris(
+            treeUri = treeUri,
+            onProgress = { dirs, found -> scanProgress.add(dirs to found) },
+            query = { uri, projection ->
+                val segments = uri.pathSegments
+                val docIndex = segments.indexOf("document")
+                val parentId = if (docIndex >= 0 && docIndex + 1 < segments.size) {
+                    segments[docIndex + 1]
+                } else {
+                    "root"
+                }
+                android.database.MatrixCursor(projection).apply {
+                    children[parentId].orEmpty().forEach { (id, name, mime) ->
+                        addRow(arrayOf(id, name, mime))
+                    }
+                }
+            },
+        )
+        assertEquals(documentIds, streamed.map { android.provider.DocumentsContract.getDocumentId(it) })
+        assertEquals(0 to 0, scanProgress.first())
+        assertEquals(3 to 4, scanProgress.last())
+        assertTrue("scan progress must stream intermediate heartbeats", scanProgress.size > 2)
+        assertEquals("final heartbeat only once", 1, scanProgress.count { it == (3 to 4) })
+        for ((previous, next) in scanProgress.zipWithNext()) {
+            assertTrue(next.first >= previous.first && next.second >= previous.second)
+        }
+    }
+
+    @Test
+    fun batchImportStreamsPerFileProgressAndFinalCounts() {
+        val valid = File(tempFolder.root, "stream_origin.txt")
+        val copy = File(tempFolder.root, "stream_copy.txt")
+        val unsupported = File(tempFolder.root, "stream_notes.bin")
+        writeTxt(valid, title = "流式导入测试书", author = "作者", charset = Charsets.UTF_8, bodyRepeats = 40)
+        copy.writeBytes(valid.readBytes())
+        unsupported.writeText("not a book", Charsets.UTF_8)
+
+        val events = ArrayList<ImportProgress>()
+        val report = runBlocking {
+            importer.importFiles(listOf(valid, copy, unsupported)) { events.add(it) }
+        }
+        assertEquals(1, report.imported.size)
+        assertEquals(2, report.skipped.size)
+
+        val importing = events.filterIsInstance<ImportProgress.Importing>()
+        assertEquals(ImportProgress.Importing(0, 3, "stream_origin.txt", 0, 0, 0), importing.first())
+        assertEquals(
+            listOf("stream_origin.txt", "stream_copy.txt", "stream_notes.bin"),
+            importing.mapNotNull { it.currentName },
+        )
+        val finalEvent = importing.last()
+        assertEquals(3, finalEvent.processed)
+        assertEquals(3, finalEvent.total)
+        assertNull(finalEvent.currentName)
+        assertEquals(1, finalEvent.imported)
+        assertEquals(2, finalEvent.skipped)
+        assertEquals(0, finalEvent.failed)
+        for ((previous, next) in importing.zipWithNext()) {
+            assertTrue(next.processed >= previous.processed)
+        }
     }
 
     @Test

@@ -20,6 +20,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.vplib.data.db.AppDatabase
 import com.vplib.data.db.BookEntity
 import com.vplib.data.parser.CategoryClassifier
+import com.vplib.data.parser.ImportProgress
 import com.vplib.data.parser.ReaderPage
 import com.vplib.ui.reader.ReaderHandle
 import com.vplib.ui.reader.ReaderNoteStyle
@@ -107,6 +108,35 @@ class LibraryViewModelTest {
             inputs: List<uniffi.vplib.BookClassificationInputDto>,
             modelDir: String?,
         ): List<uniffi.vplib.BookClassificationResultDto> = emptyList()
+
+        override fun applyRemoteReaderAppearance(
+            remote: uniffi.vplib.ReaderAppearanceDto,
+        ): uniffi.vplib.ReaderAppearanceDto = error("unused in test")
+
+        override fun checkAppearanceContrast(
+            paperHex: String,
+            textHex: String,
+        ): uniffi.vplib.AppearanceContrastReportDto = error("unused in test")
+
+        override fun getReaderAppearance(): uniffi.vplib.ReaderAppearanceDto = error("unused in test")
+
+        override fun optimizeTextContrast(paperHex: String, textHex: String): String = paperHex
+
+        override fun paperColorPresets(): List<uniffi.vplib.PaperColorPresetDto> = emptyList()
+
+        override fun quickAppearancePresets(): List<uniffi.vplib.QuickAppearancePresetDto> = emptyList()
+
+        override fun registerAppearanceCallback(
+            callback: uniffi.vplib.AppearanceChangedCallback,
+        ): ULong = 1UL
+
+        override fun textColorPresets(): List<uniffi.vplib.TextColorPresetDto> = emptyList()
+
+        override fun unregisterAppearanceCallback(handle: ULong) = Unit
+
+        override fun updateReaderAppearance(
+            config: uniffi.vplib.ReaderAppearanceDto,
+        ): uniffi.vplib.ReaderAppearanceDto = config
     }
 
     @Before
@@ -144,6 +174,41 @@ class LibraryViewModelTest {
             updatedAt = 100L,
         )
         assertTrue(db.bookDao().insert(entity, localDevice, 100L))
+    }
+
+    @Test
+    fun importProgressFormattingShowsLiveScanAndPerFileCounts() {
+        val scanning = formatImportProgress(ImportProgress.Scanning(4, 2))
+        assertTrue(scanning.contains("已检查 4 个文件夹"))
+        assertTrue(scanning.contains("发现 2 项可导入"))
+
+        val importing = formatImportProgress(
+            ImportProgress.Importing(
+                processed = 1,
+                total = 5,
+                currentName = "streaming-book.epub",
+                imported = 1,
+                skipped = 0,
+                failed = 0,
+            ),
+        )
+        assertTrue(importing.contains("2/5"))
+        assertTrue(importing.contains("streaming-book.epub"))
+        assertTrue(importing.contains("已导入 1"))
+
+        val finished = formatImportProgress(
+            ImportProgress.Importing(
+                processed = 5,
+                total = 5,
+                currentName = null,
+                imported = 3,
+                skipped = 1,
+                failed = 1,
+            ),
+        )
+        assertTrue(finished.contains("5/5"))
+        assertTrue(finished.contains("跳过 1"))
+        assertTrue(finished.contains("失败 1"))
     }
 
     @Test

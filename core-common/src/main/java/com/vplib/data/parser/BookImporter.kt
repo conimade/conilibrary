@@ -120,6 +120,30 @@ data class ImportReport(
     val unsupportedCount: Int get() = skipped.count { it.reason == BookImporter.REASON_UNSUPPORTED }
 }
 
+/**
+ * Live progress emitted while scanning a SAF folder tree or importing a
+ * source batch. Callbacks always run on the importer's IO dispatcher; the
+ * final [Importing] event before [BookImporter.importTree] returns carries the
+ * complete processed/total counts.
+ */
+sealed interface ImportProgress {
+    /** Directory traversal heartbeat: folders visited and ebook candidates found. */
+    data class Scanning(
+        val scannedDirectories: Int,
+        val foundCandidates: Int,
+    ) : ImportProgress
+
+    /** Per-file import heartbeat; [currentName] is null on the final event. */
+    data class Importing(
+        val processed: Int,
+        val total: Int,
+        val currentName: String?,
+        val imported: Int,
+        val skipped: Int,
+        val failed: Int,
+    ) : ImportProgress
+}
+
 /** Deterministic spine size mapping, clamped to the 18..55 mm visual contract. */
 object SpineSizing {
     const val MIN_WIDTH_MM: Int = 18
@@ -274,6 +298,7 @@ class BookImporter(
     suspend fun importUris(
         uris: List<Uri>,
         takePersistablePermission: Boolean = true,
+        onProgress: ((ImportProgress) -> Unit)? = null,
     ): ImportReport = withContext(ioDispatcher) {
         val resolver = appContext.contentResolver
         val sources = ArrayList<BookSource>(uris.size)
@@ -290,11 +315,14 @@ class BookImporter(
             }
             sources.add(uriToSource(resolver, uri))
         }
-        importSourcesLocked(sources)
+        importSourcesLocked(sources, onProgress)
     }
 
     /** Recursively scans a SAF folder tree and imports supported ebook files. */
-    suspend fun importTree(treeUri: Uri): ImportReport = withContext(ioDispatcher) {
+    suspend fun importTree(
+        treeUri: Uri,
+        onProgress: ((ImportProgress) -> Unit)? = null,
+    ): ImportReport = withContext(ioDispatcher) {
         val resolver = appContext.contentResolver
         try {
             resolver.takePersistableUriPermission(
@@ -303,23 +331,39 @@ class BookImporter(
             )
         } catch (_: SecurityException) {
         }
-        val uris = collectTreeUris(resolver, treeUri)
+        val uris = collectTreeUris(resolver, treeUri) { scannedDirectories, foundCandidates ->
+            onProgress?.invoke(
+                ImportProgress.Scanning(
+                    scannedDirectories = scannedDirectories,
+                    foundCandidates = foundCandidates,
+                ),
+            )
+        }
         val sources = uris.map { uriToSource(resolver, it) }
-        importSourcesLocked(sources)
+        importSourcesLocked(sources, onProgress)
     }
 
     /** Convenience import for local files (also used by JVM/Robolectric tests). */
-    suspend fun importFiles(files: List<File>): ImportReport = withContext(ioDispatcher) {
-        importSourcesLocked(files.map { fileToSource(it) })
+    suspend fun importFiles(
+        files: List<File>,
+        onProgress: ((ImportProgress) -> Unit)? = null,
+    ): ImportReport = withContext(ioDispatcher) {
+        importSourcesLocked(files.map { fileToSource(it) }, onProgress)
     }
 
     /** Generic source-list import on the IO dispatcher. */
-    suspend fun importSources(sources: List<BookSource>): ImportReport =
+    suspend fun importSources(
+        sources: List<BookSource>,
+        onProgress: ((ImportProgress) -> Unit)? = null,
+    ): ImportReport =
         withContext(ioDispatcher) {
-            importSourcesLocked(sources)
+            importSourcesLocked(sources, onProgress)
         }
 
-    private suspend fun importSourcesLocked(sources: List<BookSource>): ImportReport =
+    private suspend fun importSourcesLocked(
+        sources: List<BookSource>,
+        onProgress: ((ImportProgress) -> Unit)? = null,
+    ): ImportReport =
         IMPORT_MUTEX.withLock {
             val startedNanos = System.nanoTime()
             // T53: release/validate the local model directory once on the IO
@@ -347,8 +391,31 @@ class BookImporter(
             val imported = ArrayList<ImportedBook>()
             val skipped = ArrayList<SkippedImport>()
             val failed = ArrayList<FailedImport>()
+            val total = sources.size
+            onProgress?.invoke(
+                ImportProgress.Importing(
+                    processed = 0,
+                    total = total,
+                    currentName = sources.firstOrNull()?.displayName,
+                    imported = 0,
+                    skipped = 0,
+                    failed = 0,
+                ),
+            )
 
-            for (source in sources) {
+            for ((index, source) in sources.withIndex()) {
+                if (index > 0) {
+                    onProgress?.invoke(
+                        ImportProgress.Importing(
+                            processed = index,
+                            total = total,
+                            currentName = source.displayName,
+                            imported = imported.size,
+                            skipped = skipped.size,
+                            failed = failed.size,
+                        ),
+                    )
+                }
                 var hashHex: String? = null
                 try {
                     val format = EbookFormat.detect(source.displayName, source.mimeType)
@@ -470,6 +537,16 @@ class BookImporter(
                 }
             }
 
+            onProgress?.invoke(
+                ImportProgress.Importing(
+                    processed = total,
+                    total = total,
+                    currentName = null,
+                    imported = imported.size,
+                    skipped = skipped.size,
+                    failed = failed.size,
+                ),
+            )
             val durationMs = ((System.nanoTime() - startedNanos) / 1_000_000L).coerceAtLeast(0L)
             ImportReport(
                 imported = imported.toList(),
@@ -582,10 +659,18 @@ class BookImporter(
         )
     }
 
-    private fun collectTreeUris(resolver: ContentResolver, treeUri: Uri): List<Uri> =
-        resolveTreeDocumentUris(treeUri) { childrenUri, projection ->
-            resolver.query(childrenUri, projection, null, null, null)
-        }
+    private fun collectTreeUris(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        onProgress: ((scannedDirectories: Int, foundCandidates: Int) -> Unit)? = null,
+    ): List<Uri> =
+        resolveTreeDocumentUris(
+            treeUri = treeUri,
+            onProgress = onProgress,
+            query = { childrenUri, projection ->
+                resolver.query(childrenUri, projection, null, null, null)
+            },
+        )
 
     private fun fileToSource(file: File): BookSource = BookSource(
         displayName = file.name,
@@ -686,6 +771,7 @@ class BookImporter(
  */
 internal fun resolveTreeDocumentUris(
     treeUri: Uri,
+    onProgress: ((scannedDirectories: Int, foundCandidates: Int) -> Unit)? = null,
     query: (Uri, Array<String>) -> Cursor?,
 ): List<Uri> {
     val rootDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -696,9 +782,24 @@ internal fun resolveTreeDocumentUris(
         DocumentsContract.Document.COLUMN_DISPLAY_NAME,
         DocumentsContract.Document.COLUMN_MIME_TYPE,
     )
+    var scannedDirectories = 0
+    var foundCandidates = 0
+    var lastReported: Pair<Int, Int>? = null
+    fun report() {
+        val current = scannedDirectories to foundCandidates
+        if (current == lastReported) return
+        lastReported = current
+        onProgress?.invoke(current.first, current.second)
+    }
+
+    // Immediate heartbeat so the UI can switch from a static spinner-like
+    // message to live scan counters before the first provider query returns.
+    report()
 
     fun walk(documentId: String) {
         if (!visited.add(documentId)) return
+        scannedDirectories += 1
+        report()
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
             treeUri,
             documentId,
@@ -715,6 +816,8 @@ internal fun resolveTreeDocumentUris(
                     walk(childId)
                 } else if (EbookFormat.detect(name, mime) != null) {
                     found.add(name to DocumentsContract.buildDocumentUriUsingTree(treeUri, childId))
+                    foundCandidates += 1
+                    report()
                 }
             }
         } catch (_: Exception) {
@@ -725,6 +828,7 @@ internal fun resolveTreeDocumentUris(
 
     walk(rootDocumentId)
     found.sortBy { it.first.lowercase(Locale.ROOT) }
+    report()
     return found.map { it.second }
 }
 

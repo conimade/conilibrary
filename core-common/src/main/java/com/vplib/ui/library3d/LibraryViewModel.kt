@@ -28,6 +28,7 @@ import com.vplib.data.parser.BookImporter
 import com.vplib.data.parser.BookTextLoader
 import com.vplib.data.parser.CategoryRule
 import com.vplib.data.parser.DefaultReaderLayoutSpec
+import com.vplib.data.parser.ImportProgress
 import com.vplib.data.parser.ImportReport
 import com.vplib.data.parser.ImportedBook
 import com.vplib.data.parser.ReaderLayoutSpec
@@ -188,6 +189,28 @@ data class LibraryViewModelState(
 
     val ribbonBookIds: Set<ULong>
         get() = books.filter { it.hasSpineRibbon }.map { it.id }.toSet()
+}
+
+/** Formats a streaming scan/import heartbeat for the library status line. */
+internal fun formatImportProgress(progress: ImportProgress): String = when (progress) {
+    is ImportProgress.Scanning ->
+        "正在扫描文件夹：已检查 ${progress.scannedDirectories} 个文件夹 · 发现 ${progress.foundCandidates} 项可导入…"
+    is ImportProgress.Importing -> {
+        val total = progress.total.coerceAtLeast(0)
+        val processed = progress.processed.coerceIn(0, total)
+        val counts = buildString {
+            append("已导入 ${progress.imported}")
+            if (progress.skipped > 0) append(" · 跳过 ${progress.skipped}")
+            if (progress.failed > 0) append(" · 失败 ${progress.failed}")
+        }
+        val name = progress.currentName?.takeIf { processed < total }
+        if (name != null) {
+            val shown = if (name.length > 24) name.take(23) + "…" else name
+            "正在导入 ${processed + 1}/$total：$shown（$counts）"
+        } else {
+            "正在导入 $processed/$total（$counts）"
+        }
+    }
 }
 
 internal fun BookEntity.toLibraryBook(): LibraryBook = LibraryBook(
@@ -407,7 +430,9 @@ class LibraryViewModel(
         if (_state.value.isImporting) return
         _state.update { it.copy(isImporting = true, importStatus = "正在导入…") }
         viewModelScope.launch {
-            val outcome = runCatching { importer.importUris(uris) }
+            val outcome = runCatching {
+                importer.importUris(uris) { progress -> publishImportProgress(progress) }
+            }
             refreshNow()
             val status = outcome.fold(
                 onSuccess = { report -> formatImportStatus(report) },
@@ -418,6 +443,10 @@ class LibraryViewModel(
                 warmImportedReaderCaches(report.imported)
             }
         }
+    }
+
+    private fun publishImportProgress(progress: ImportProgress) {
+        _state.update { it.copy(importStatus = formatImportProgress(progress)) }
     }
 
     private fun formatImportStatus(report: ImportReport): String = buildString {
@@ -439,7 +468,9 @@ class LibraryViewModel(
             return
         }
         viewModelScope.launch {
-            val outcome = runCatching { importer.importUris(uris) }
+            val outcome = runCatching {
+                importer.importUris(uris) { progress -> publishImportProgress(progress) }
+            }
             handleImportAndOpen(outcome)
         }
     }
@@ -456,7 +487,9 @@ class LibraryViewModel(
         }
         viewModelScope.launch {
             _state.update { it.copy(importStatus = "正在扫描文件夹…") }
-            val outcome = runCatching { importer.importTree(treeUri) }
+            val outcome = runCatching {
+                importer.importTree(treeUri) { progress -> publishImportProgress(progress) }
+            }
             handleImportAndOpen(outcome)
         }
     }
@@ -534,7 +567,9 @@ class LibraryViewModel(
         if (_state.value.isImporting) return
         _state.update { it.copy(isImporting = true, importStatus = "正在扫描文件夹…") }
         viewModelScope.launch {
-            val outcome = runCatching { importer.importTree(treeUri) }
+            val outcome = runCatching {
+                importer.importTree(treeUri) { progress -> publishImportProgress(progress) }
+            }
             refreshNow()
             val status = outcome.fold(
                 onSuccess = { report -> formatImportStatus(report) },

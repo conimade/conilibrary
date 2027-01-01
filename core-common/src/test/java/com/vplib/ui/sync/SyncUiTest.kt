@@ -125,6 +125,35 @@ class SyncUiTest {
             inputs: List<uniffi.vplib.BookClassificationInputDto>,
             modelDir: String?,
         ): List<uniffi.vplib.BookClassificationResultDto> = emptyList()
+
+        override fun applyRemoteReaderAppearance(
+            remote: uniffi.vplib.ReaderAppearanceDto,
+        ): uniffi.vplib.ReaderAppearanceDto = error("unused in test")
+
+        override fun checkAppearanceContrast(
+            paperHex: String,
+            textHex: String,
+        ): uniffi.vplib.AppearanceContrastReportDto = error("unused in test")
+
+        override fun getReaderAppearance(): uniffi.vplib.ReaderAppearanceDto = error("unused in test")
+
+        override fun optimizeTextContrast(paperHex: String, textHex: String): String = paperHex
+
+        override fun paperColorPresets(): List<uniffi.vplib.PaperColorPresetDto> = emptyList()
+
+        override fun quickAppearancePresets(): List<uniffi.vplib.QuickAppearancePresetDto> = emptyList()
+
+        override fun registerAppearanceCallback(
+            callback: uniffi.vplib.AppearanceChangedCallback,
+        ): ULong = 1UL
+
+        override fun textColorPresets(): List<uniffi.vplib.TextColorPresetDto> = emptyList()
+
+        override fun unregisterAppearanceCallback(handle: ULong) = Unit
+
+        override fun updateReaderAppearance(
+            config: uniffi.vplib.ReaderAppearanceDto,
+        ): uniffi.vplib.ReaderAppearanceDto = config
     }
 
     private fun sampleConflict(
