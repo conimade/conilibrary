@@ -2888,17 +2888,17 @@ impl ReaderHud {
         let mut toolbar_actions: Vec<ReaderToolbarAction> = Vec::new();
         let mut panel_actions: Vec<ReaderPanelAction> = Vec::new();
         let mut appearance_panel_state = self.appearance_panel_state.clone();
-        let button_fill = Color32::from_rgba_unmultiplied(70, 48, 30, 210);
+        let button_fill = Color32::from_rgb(239, 226, 204);
         if snapshot.menu_visible && snapshot.has_session {
             let toolbar_response = egui::Area::new(Id::new("conilibrary_reader_toolbar"))
                 .anchor(Align2::CENTER_TOP, [0.0, 10.0])
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     let frame = egui::Frame::window(&ctx.style())
-                        .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 232))
+                        .fill(Color32::from_rgba_unmultiplied(251, 243, 228, 245))
                         .stroke(Stroke::new(
                             1.0_f32,
-                            Color32::from_rgba_unmultiplied(210, 165, 110, 110),
+                            Color32::from_rgba_unmultiplied(160, 120, 80, 120),
                         ))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .corner_radius(10.0);
@@ -2914,7 +2914,7 @@ impl ReaderHud {
                             ui.label(
                                 egui::RichText::new(title_label)
                                     .strong()
-                                    .color(Color32::from_rgb(236, 222, 194)),
+                                    .color(Color32::from_rgb(43, 33, 24)),
                             );
                             let page_chars: Vec<char> = snapshot.page_label.chars().collect();
                             let page_label = if page_chars.len() > 34 {
@@ -2924,7 +2924,7 @@ impl ReaderHud {
                             };
                             ui.label(
                                 egui::RichText::new(page_label)
-                                    .color(Color32::from_rgb(196, 178, 150)),
+                                    .color(Color32::from_rgb(122, 82, 48)),
                             );
                             ui.separator();
                             if ui
@@ -2977,10 +2977,10 @@ impl ReaderHud {
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     let frame = egui::Frame::window(&ctx.style())
-                        .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 240))
+                        .fill(Color32::from_rgba_unmultiplied(251, 243, 228, 248))
                         .stroke(Stroke::new(
                             1.0_f32,
-                            Color32::from_rgba_unmultiplied(210, 165, 110, 130),
+                            Color32::from_rgba_unmultiplied(160, 120, 80, 120),
                         ))
                         .inner_margin(egui::Margin::symmetric(14, 12))
                         .corner_radius(12.0);
@@ -2996,7 +2996,7 @@ impl ReaderHud {
                                     egui::RichText::new("目录索引")
                                         .strong()
                                         .size(18.0)
-                                        .color(Color32::from_rgb(236, 222, 194)),
+                                        .color(Color32::from_rgb(43, 33, 24)),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -3031,7 +3031,7 @@ impl ReaderHud {
                                         let selected =
                                             entry.chapter_index == snapshot.current_chapter;
                                         let fill = if selected {
-                                            Color32::from_rgba_unmultiplied(98, 68, 40, 235)
+                                            Color32::from_rgb(234, 217, 188)
                                         } else {
                                             button_fill
                                         };
@@ -3046,9 +3046,9 @@ impl ReaderHud {
                                             entry.title.clone()
                                         };
                                         let text_color = if selected {
-                                            Color32::from_rgb(255, 238, 208)
+                                            Color32::from_rgb(43, 33, 24)
                                         } else {
-                                            Color32::from_rgb(226, 210, 184)
+                                            Color32::from_rgb(43, 33, 24)
                                         };
                                         ui.horizontal(|ui| {
                                             let row_width = ui.available_width();
@@ -3066,7 +3066,7 @@ impl ReaderHud {
                                             let row_fill = if selected {
                                                 fill
                                             } else if row_response.hovered() {
-                                                Color32::from_rgba_unmultiplied(88, 62, 38, 235)
+                                                Color32::from_rgb(243, 232, 212)
                                             } else {
                                                 fill
                                             };
@@ -3089,7 +3089,7 @@ impl ReaderHud {
                                                 ui.label(
                                                     egui::RichText::new(&entry.page_label)
                                                         .size(12.0)
-                                                        .color(Color32::from_rgb(196, 160, 112)),
+                                                        .color(Color32::from_rgb(122, 82, 48)),
                                                 );
                                             }
                                         });
@@ -3107,7 +3107,7 @@ impl ReaderHud {
                                     egui::RichText::new("阅读设置")
                                         .strong()
                                         .size(18.0)
-                                        .color(Color32::from_rgb(236, 222, 194)),
+                                        .color(Color32::from_rgb(43, 33, 24)),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -3126,7 +3126,7 @@ impl ReaderHud {
                                 for page in ReaderSettingsPage::ALL {
                                     let selected = snapshot.settings_page == page;
                                     let fill = if selected {
-                                        Color32::from_rgba_unmultiplied(98, 68, 40, 235)
+                                        Color32::from_rgb(234, 217, 188)
                                     } else {
                                         button_fill
                                     };
@@ -3158,7 +3158,7 @@ impl ReaderHud {
                                         ui.label(
                                             egui::RichText::new("字号")
                                                 .strong()
-                                                .color(Color32::from_rgb(236, 222, 194)),
+                                                .color(Color32::from_rgb(43, 33, 24)),
                                         );
                                         if ui
                                             .add(egui::Button::new("A-").fill(button_fill))
@@ -3168,7 +3168,7 @@ impl ReaderHud {
                                         }
                                         ui.label(
                                             egui::RichText::new(format!("{:.0}", snapshot.font_size))
-                                                .color(Color32::from_rgb(236, 222, 194)),
+                                                .color(Color32::from_rgb(43, 33, 24)),
                                         );
                                         if ui
                                             .add(egui::Button::new("A+").fill(button_fill))
@@ -3181,14 +3181,14 @@ impl ReaderHud {
                                                 "排版：{}",
                                                 snapshot.mode_label
                                             ))
-                                            .color(Color32::from_rgb(196, 178, 150)),
+                                            .color(Color32::from_rgb(122, 82, 48)),
                                         );
                                     });
                                     ui.add_space(10.0);
                                     ui.label(
                                         egui::RichText::new("页面上下留白（行）")
                                             .strong()
-                                            .color(Color32::from_rgb(236, 222, 194)),
+                                            .color(Color32::from_rgb(43, 33, 24)),
                                     );
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -3196,7 +3196,7 @@ impl ReaderHud {
                                                 "顶部 {}",
                                                 snapshot.top_blank_lines
                                             ))
-                                            .color(Color32::from_rgb(236, 222, 194)),
+                                            .color(Color32::from_rgb(43, 33, 24)),
                                         );
                                         if ui
                                             .add_enabled(
@@ -3224,7 +3224,7 @@ impl ReaderHud {
                                                 "底部 {}",
                                                 snapshot.bottom_blank_lines
                                             ))
-                                            .color(Color32::from_rgb(236, 222, 194)),
+                                            .color(Color32::from_rgb(43, 33, 24)),
                                         );
                                         if ui
                                             .add_enabled(
@@ -3254,14 +3254,14 @@ impl ReaderHud {
                                             "滚轮缩放页面（以光标为中心），放大后拖动平移，快速双击恢复正常视图；点击中部 30% 区域打开菜单，点击页面边缘翻页；Esc 关闭菜单。",
                                         )
                                         .size(11.0)
-                                        .color(Color32::from_rgb(154, 132, 104)),
+                                        .color(Color32::from_rgb(122, 82, 48)),
                                     );
                                 }
                                 ReaderSettingsPage::Font => {
                                     ui.label(
                                         egui::RichText::new("阅读字体")
                                             .strong()
-                                            .color(Color32::from_rgb(236, 222, 194)),
+                                            .color(Color32::from_rgb(43, 33, 24)),
                                     );
                                     ui.add_space(4.0);
                                     let current_font_label = snapshot
@@ -3316,7 +3316,7 @@ impl ReaderHud {
                                     ui.label(
                                         egui::RichText::new("导入阅读字体")
                                             .strong()
-                                            .color(Color32::from_rgb(236, 222, 194)),
+                                            .color(Color32::from_rgb(43, 33, 24)),
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
@@ -3324,7 +3324,7 @@ impl ReaderHud {
                                             "从本地选择一个或多个字体文件，或直接导入整个文件夹（含子文件夹），导入后自动出现在“字体”页的列表中并切换为当前阅读字体。",
                                         )
                                         .small()
-                                        .color(Color32::from_rgb(196, 178, 150)),
+                                        .color(Color32::from_rgb(122, 82, 48)),
                                     );
                                     ui.add_space(8.0);
                                     if ui
@@ -3352,14 +3352,14 @@ impl ReaderHud {
                                     ui.label(
                                         egui::RichText::new("支持 .ttf / .otf / .ttc / .otc")
                                             .small()
-                                            .color(Color32::from_rgb(196, 178, 150)),
+                                            .color(Color32::from_rgb(122, 82, 48)),
                                     );
                                 }
                                 ReaderSettingsPage::Code => {
                                     ui.label(
                                         egui::RichText::new("代码显示")
                                             .strong()
-                                            .color(Color32::from_rgb(236, 222, 194)),
+                                            .color(Color32::from_rgb(43, 33, 24)),
                                     );
                                     ui.add_space(4.0);
                                     let wrap_label = if snapshot.code_block_wrap {
@@ -3415,10 +3415,10 @@ impl ReaderHud {
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
                         let frame = egui::Frame::window(&ctx.style())
-                            .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 238))
+                            .fill(Color32::from_rgba_unmultiplied(251, 243, 228, 245))
                             .stroke(Stroke::new(
                                 1.0_f32,
-                                Color32::from_rgba_unmultiplied(210, 165, 110, 140),
+                                Color32::from_rgba_unmultiplied(160, 120, 80, 120),
                             ))
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .corner_radius(10.0);
@@ -3614,10 +3614,10 @@ impl ReaderHud {
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::window(&ctx.style())
-                        .fill(Color32::from_rgba_unmultiplied(26, 18, 12, 226))
+                        .fill(Color32::from_rgba_unmultiplied(251, 243, 228, 240))
                         .stroke(Stroke::new(
                             1.0_f32,
-                            Color32::from_rgba_unmultiplied(210, 165, 110, 110),
+                            Color32::from_rgba_unmultiplied(160, 120, 80, 120),
                         ))
                         .inner_margin(egui::Margin::symmetric(14, 7))
                         .corner_radius(8.0)
@@ -3644,7 +3644,7 @@ impl ReaderHud {
                     .show(ctx, |ui| {
                         ui.label(
                             egui::RichText::new(format!("选中文本：{preview}"))
-                                .color(Color32::from_rgb(196, 178, 150)),
+                                .color(Color32::from_rgb(122, 82, 48)),
                         );
                         ui.add_space(6.0);
                         ui.add(
@@ -3658,7 +3658,7 @@ impl ReaderHud {
                             if ui
                                 .add(
                                     egui::Button::new("保存")
-                                        .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 220)),
+                                        .fill(Color32::from_rgb(239, 226, 204)),
                                 )
                                 .clicked()
                             {
@@ -3667,7 +3667,7 @@ impl ReaderHud {
                             if ui
                                 .add(
                                     egui::Button::new("取消")
-                                        .fill(Color32::from_rgba_unmultiplied(70, 48, 30, 220)),
+                                        .fill(Color32::from_rgb(239, 226, 204)),
                                 )
                                 .clicked()
                             {

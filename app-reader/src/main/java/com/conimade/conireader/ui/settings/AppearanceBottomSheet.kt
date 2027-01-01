@@ -142,7 +142,7 @@ fun AppearanceBottomSheet(
     val paper = parseHex(config.paperColorHex) ?: Color(0xFFFBF9F5)
     val textColor = parseHex(config.textColorHex) ?: Color(0xFF181818)
 
-    Column(modifier.fillMaxSize().background(Color(0xFF1A120C))) {
+    Column(modifier.fillMaxSize().background(Color(0xFFF3E7D3))) {
         // Live preview area: reserved >= 55% of the screen height.
         Box(
             modifier = Modifier.fillMaxWidth().weight(0.56f),
@@ -152,7 +152,7 @@ fun AppearanceBottomSheet(
         }
         Surface(
             modifier = Modifier.fillMaxWidth().weight(0.44f),
-            color = Color(0xFF2A1D14),
+            color = Color(0xFFFBF3E4),
             shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
         ) {
             Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp)) {
@@ -162,13 +162,13 @@ fun AppearanceBottomSheet(
                 ) {
                     Text(
                         text = "外观设置（Aa）",
-                        color = Color(0xFFECDEC2),
+                        color = Color(0xFF2B2118),
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 16.sp,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(onClick = onDismissRequest) {
-                        Text("完成", color = Color(0xFFE6B46E))
+                        Text("完成", color = Color(0xFF7A5230))
                     }
                 }
                 // Quick combination capsules.
@@ -271,7 +271,7 @@ fun AppearanceBottomSheet(
                                 }
                                 Text(
                                     text = "在当前纸色上预览文字颜色",
-                                    color = Color(0xFFC4B296),
+                                    color = Color(0xFF7A5230),
                                     fontSize = 11.sp,
                                 )
                             }
@@ -464,21 +464,21 @@ private fun PillButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val fill = if (selected) Color(0xFF624428) else Color(0xFF462F1E)
+    val fill = if (selected) Color(0xFFEAD9BC) else Color(0xFFEFE2CC)
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(50))
             .background(fill)
             .border(
                 width = 1.dp,
-                color = if (selected) Color(0xFFE6B46E) else Color(0xFF523822),
+                color = if (selected) Color(0xFF7A5230) else Color(0xFFC8B79E),
                 shape = RoundedCornerShape(50),
             )
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = label, color = Color(0xFFECDEC2), fontSize = 12.sp)
+        Text(text = label, color = Color(0xFF2B2118), fontSize = 12.sp)
     }
 }
 
@@ -505,7 +505,7 @@ private fun SwatchRow(
                     .background(if (showGlyph) paper else color)
                     .border(
                         width = if (selected) 2.dp else 1.dp,
-                        color = if (selected) Color(0xFFE6B46E) else Color(0xFF3C2818),
+                        color = if (selected) Color(0xFF7A5230) else Color(0xFF3C2818),
                         shape = if (showGlyph) RoundedCornerShape(6.dp) else CircleShape,
                     )
                     .clickable { onPick(preset.hex) },
@@ -544,7 +544,7 @@ private fun CustomColorRow(
                     .background(color)
                     .border(
                         width = if (selected) 2.dp else 1.dp,
-                        color = if (selected) Color(0xFFE6B46E) else Color(0xFF3C2818),
+                        color = if (selected) Color(0xFF7A5230) else Color(0xFF3C2818),
                         shape = CircleShape,
                     )
                     .clickable { onPickHistory(hex) },
@@ -561,13 +561,13 @@ private fun ContrastBanner(
     if (report.ratio >= 3.0) {
         Text(
             text = "当前对比度 ${"%.2f".format(Locale.US, report.ratio)}:1",
-            color = Color(0xFFC4B296),
+            color = Color(0xFF7A5230),
             fontSize = 11.sp,
         )
         return
     }
     Surface(
-        color = Color(0xFF783A1E),
+        color = Color(0xFFFFE7C2),
         shape = RoundedCornerShape(8.dp),
         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
     ) {
@@ -577,12 +577,12 @@ private fun ContrastBanner(
         ) {
             Text(
                 text = "当前字色与纸色对比度较低（${"%.2f".format(Locale.US, report.ratio)}:1），可能影响阅读清晰度",
-                color = Color(0xFFECDEC2),
+                color = Color(0xFF2B2118),
                 fontSize = 11.sp,
                 modifier = Modifier.weight(1f),
             )
             TextButton(onClick = { onOptimize(report.suggestedTextHex) }) {
-                Text("一键优化", color = Color(0xFFF3C98B))
+                Text("一键优化", color = Color(0xFF7A5230))
             }
         }
     }
@@ -606,10 +606,10 @@ private fun TextureGrid(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) Color(0xFF624428) else Color(0xFF462F1E))
+                            .background(if (selected) Color(0xFFEAD9BC) else Color(0xFFEFE2CC))
                             .border(
                                 width = if (selected) 2.dp else 1.dp,
-                                color = if (selected) Color(0xFFE6B46E) else Color(0xFF523822),
+                                color = if (selected) Color(0xFF7A5230) else Color(0xFFC8B79E),
                                 shape = RoundedCornerShape(8.dp),
                             )
                             .clickable { onPick(option.id) }
@@ -619,7 +619,7 @@ private fun TextureGrid(
                         TexturePreview(textureId = option.id, paper = paper, size = 36.dp)
                         Text(
                             text = option.label,
-                            color = Color(0xFFECDEC2),
+                            color = Color(0xFF2B2118),
                             fontSize = 10.sp,
                         )
                     }
@@ -701,14 +701,14 @@ private fun LabeledSlider(
     onChange: (Float) -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(text = label, color = Color(0xFFECDEC2), fontSize = 12.sp)
+        Text(text = label, color = Color(0xFF2B2118), fontSize = 12.sp)
         Slider(
             value = value,
             onValueChange = onChange,
             valueRange = range,
             modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
         )
-        Text(text = valueLabel, color = Color(0xFFC4B296), fontSize = 11.sp)
+        Text(text = valueLabel, color = Color(0xFF7A5230), fontSize = 11.sp)
     }
 }
 

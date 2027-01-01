@@ -20,13 +20,14 @@ use vplib_common::config::color_math::{
     WCAG_LOW_CONTRAST_WARNING_RATIO,
 };
 
-const PANEL_TEXT: Color32 = Color32::from_rgb(236, 222, 194);
-const PANEL_MUTED: Color32 = Color32::from_rgb(196, 178, 150);
+const PANEL_TEXT: Color32 = Color32::from_rgb(43, 33, 24);
+const PANEL_MUTED: Color32 = Color32::from_rgb(122, 82, 48);
+const PANEL_ACCENT: Color32 = Color32::from_rgb(122, 82, 48);
 fn button_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(70, 48, 30, 210)
+    Color32::from_rgb(239, 226, 204)
 }
 fn selected_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(98, 68, 40, 235)
+    Color32::from_rgb(234, 217, 188)
 }
 
 /// Tabs of the appearance panel.
@@ -367,8 +368,8 @@ fn draw_contrast_bar(ui: &mut Ui, config: &mut ReaderAppearanceConfig) -> bool {
     }
     let mut changed = false;
     let frame = egui::Frame::group(ui.style())
-        .fill(Color32::from_rgba_unmultiplied(120, 58, 30, 170))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(230, 150, 90)));
+        .fill(Color32::from_rgb(252, 232, 204))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(200, 120, 50)));
     frame.show(ui, |ui| {
         ui.label(
             RichText::new("当前字色与纸色对比度较低，可能影响阅读清晰度")
@@ -428,9 +429,9 @@ fn draw_texture_tab(
                     .stroke(Stroke::new(
                         if selected { 2.0_f32 } else { 1.0_f32 },
                         if selected {
-                            Color32::from_rgb(230, 180, 110)
+                            PANEL_ACCENT
                         } else {
-                            Color32::from_rgba_unmultiplied(210, 165, 110, 90)
+                            Color32::from_rgba_unmultiplied(160, 130, 95, 120)
                         },
                     ));
                 frame.show(ui, |ui| {
@@ -508,9 +509,9 @@ fn preset_swatch(ui: &mut Ui, hex: &str, selected: bool, size: f32) -> egui::Res
     let painter = ui.painter();
     painter.rect_filled(rect, 6.0, color);
     let stroke = if selected {
-        Stroke::new(2.5_f32, Color32::from_rgb(230, 180, 110))
+        Stroke::new(2.5_f32, PANEL_ACCENT)
     } else {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(60, 40, 24, 200))
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(180, 160, 135, 200))
     };
     painter.rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
     if selected {
@@ -539,9 +540,9 @@ fn text_preset_swatch(
     let painter = ui.painter();
     painter.rect_filled(rect, 6.0, paper);
     let stroke = if selected {
-        Stroke::new(2.5_f32, Color32::from_rgb(230, 180, 110))
+        Stroke::new(2.5_f32, PANEL_ACCENT)
     } else {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(60, 40, 24, 200))
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(180, 160, 135, 200))
     };
     painter.rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
     painter.text(
@@ -600,7 +601,7 @@ fn hsv_picker(ui: &mut Ui, hsv: &mut [f32; 3]) -> bool {
     painter.rect_stroke(
         rect,
         4.0,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(60, 40, 24, 200)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(180, 160, 135, 200)),
         egui::StrokeKind::Inside,
     );
     // Mark current S/V point.
