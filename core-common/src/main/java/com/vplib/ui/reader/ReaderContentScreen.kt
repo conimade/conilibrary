@@ -282,6 +282,8 @@ fun ReaderContentScreen(
             }
         }
     }
+    var showSettingsPage by remember { mutableStateOf(false) }
+    var settingsPage by remember { mutableStateOf(ReaderSettingsPage.TYPOGRAPHY) }
     LaunchedEffect(showMenu, showSettingsPage, readerActivity, view) {
         if (readerActivity != null) {
             // Keep system bars hidden for the full-screen settings page so the
@@ -290,8 +292,6 @@ fun ReaderContentScreen(
             setReaderStatusBarVisible(readerActivity, view, showMenu && !showSettingsPage)
         }
     }
-    var showSettingsPage by remember { mutableStateOf(false) }
-    var settingsPage by remember { mutableStateOf(ReaderSettingsPage.TYPOGRAPHY) }
     var importStatus by remember { mutableStateOf<String?>(null) }
     var boxOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     val leftPlacements = remember(spreadStart, leftPage?.text, codeBlockWrap, showCodeLineNumbers) {

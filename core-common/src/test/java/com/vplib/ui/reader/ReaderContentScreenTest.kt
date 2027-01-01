@@ -451,6 +451,23 @@ class ReaderContentScreenTest {
                 bottomGap >= 0f && bottomGap <= 26f * density,
             )
         }
+
+        // Appearance page: preview is compact so the controls below can show
+        // all presets/textures/sliders without scrolling.
+        val appearanceBounds = composeRule.onNodeWithTag("reader_appearance_panel")
+            .fetchSemanticsNode().boundsInRoot
+        val previewBounds = composeRule.onNodeWithTag("appearance_preview")
+            .fetchSemanticsNode().boundsInRoot
+        val controlsBounds = composeRule.onNodeWithTag("appearance_controls")
+            .fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "appearance preview must stay compact (preview=${previewBounds.height}, panel=${appearanceBounds.height})",
+            previewBounds.height <= appearanceBounds.height * 0.35f,
+        )
+        assertTrue(
+            "appearance controls must get most of the panel (controls=${controlsBounds.height}, panel=${appearanceBounds.height})",
+            controlsBounds.height >= appearanceBounds.height * 0.65f,
+        )
     }
 
     @Test
