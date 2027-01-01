@@ -404,67 +404,66 @@ fn draw_texture_tab(
     config: &mut ReaderAppearanceConfig,
 ) -> bool {
     let mut changed = false;
-    let labels = [
-        ("none", "无纹路"),
-        ("cotton", "细棉纸"),
-        ("xuan", "宣纸"),
-        ("laid", "复古罗纹"),
-        ("linen", "亚麻布纹"),
-        ("kraft", "粗牛皮"),
-    ];
-    ui.label(RichText::new("纸纹材质（2×3）").strong().color(PANEL_TEXT));
-    egui::Grid::new("conireader_paper_texture_grid")
-        .num_columns(3)
-        .spacing([10.0, 8.0])
+    ui.label(
+        RichText::new(format!("纸纹材质（共 {} 款）", PaperTextureId::ALL.len()))
+            .strong()
+            .color(PANEL_TEXT),
+    );
+    egui::ScrollArea::vertical()
+        .max_height(380.0)
         .show(ui, |ui| {
-            for (index, id) in PaperTextureId::ALL.iter().enumerate() {
-                let selected = config.paper_texture_id == *id;
-                let name = labels
-                    .iter()
-                    .find(|(key, _)| *key == id.as_str())
-                    .map(|(_, label)| *label)
-                    .unwrap_or(id.as_str());
-                let frame = egui::Frame::group(ui.style())
-                    .fill(if selected { selected_fill() } else { button_fill() })
-                    .stroke(Stroke::new(
-                        if selected { 2.0_f32 } else { 1.0_f32 },
-                        if selected {
-                            PANEL_ACCENT
-                        } else {
-                            Color32::from_rgba_unmultiplied(160, 130, 95, 120)
-                        },
-                    ));
-                frame.show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        let texture = state.preview_textures.get(id);
-                        let clicked = if let Some(texture) = texture {
-                            ui.add(
-                                egui::Image::new((texture.id(), Vec2::splat(40.0)))
-                                    .sense(Sense::click()),
-                            )
-                            .clicked()
-                        } else {
-                            false
-                        };
-                        let label_clicked = ui
-                            .selectable_label(selected, RichText::new(name).color(PANEL_TEXT))
-                            .clicked();
-                        if clicked || label_clicked {
-                            if config.paper_texture_id != *id {
-                                config.set_paper_texture(
-                                    *id,
-                                    config.texture_intensity,
-                                    config.texture_scale,
-                                );
-                                changed = true;
-                            }
+            egui::Grid::new("conireader_paper_texture_grid")
+                .num_columns(4)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    for (index, id) in PaperTextureId::ALL.iter().enumerate() {
+                        let selected = config.paper_texture_id == *id;
+                        let name = id.name_zh();
+                        let frame = egui::Frame::group(ui.style())
+                            .fill(if selected { selected_fill() } else { button_fill() })
+                            .stroke(Stroke::new(
+                                if selected { 2.0_f32 } else { 1.0_f32 },
+                                if selected {
+                                    PANEL_ACCENT
+                                } else {
+                                    Color32::from_rgba_unmultiplied(160, 130, 95, 120)
+                                },
+                            ));
+                        frame.show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                let texture = state.preview_textures.get(id);
+                                let clicked = if let Some(texture) = texture {
+                                    ui.add(
+                                        egui::Image::new((texture.id(), Vec2::splat(40.0)))
+                                            .sense(Sense::click()),
+                                    )
+                                    .clicked()
+                                } else {
+                                    false
+                                };
+                                let label_clicked = ui
+                                    .selectable_label(
+                                        selected,
+                                        RichText::new(name).color(PANEL_TEXT),
+                                    )
+                                    .clicked();
+                                if clicked || label_clicked {
+                                    if config.paper_texture_id != *id {
+                                        config.set_paper_texture(
+                                            *id,
+                                            config.texture_intensity,
+                                            config.texture_scale,
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        });
+                        if index % 4 == 3 {
+                            ui.end_row();
                         }
-                    });
+                    }
                 });
-                if index % 3 == 2 {
-                    ui.end_row();
-                }
-            }
         });
 
     ui.add_space(8.0);

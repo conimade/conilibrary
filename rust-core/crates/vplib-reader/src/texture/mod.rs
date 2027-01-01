@@ -2,6 +2,7 @@
 
 pub mod gpu_paper;
 pub mod paper_baker;
+pub mod photo_paper;
 
 pub use gpu_paper::{
     build_mip_chain, mip_level_count, paper_texture_vram_bytes, PaperAppearanceUniform,
@@ -16,3 +17,4 @@ pub use paper_baker::{
     PAPER_TEXTURE_CACHE_MAGIC, PAPER_TEXTURE_CACHE_VERSION, PAPER_TEXTURE_SEED,
     PAPER_TEXTURE_SIZE,
 };
+pub use photo_paper::{bake_photo_paper, sample_bytes as paper_sample_bytes};

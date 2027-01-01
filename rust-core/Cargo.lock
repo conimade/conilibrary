@@ -3561,6 +3561,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "papertex"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "image",
+ "rayon",
+]
+
+[[package]]
 name = "parcel_selectors"
 version = "0.28.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5964,6 +5973,7 @@ dependencies = [
  "naga",
  "ndarray",
  "ort",
+ "papertex",
  "proptest",
  "regex",
  "rmp-serde",

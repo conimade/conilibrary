@@ -28,7 +28,8 @@ pub const MAX_TEXTURE_INTENSITY: f32 = 1.0;
 pub const MIN_TEXTURE_SCALE: f32 = 0.5;
 pub const MAX_TEXTURE_SCALE: f32 = 2.0;
 
-/// Procedural paper texture identifier.
+/// Paper texture identifier: procedural presets plus the photo-extracted
+/// sample paper library.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum PaperTextureId {
@@ -38,6 +39,58 @@ pub enum PaperTextureId {
     Laid,
     Linen,
     Kraft,
+    #[serde(rename = "canvas_01")]
+    Canvas01,
+    #[serde(rename = "canvas_02")]
+    Canvas02,
+    #[serde(rename = "canvas_03")]
+    Canvas03,
+    #[serde(rename = "canvas_04")]
+    Canvas04,
+    #[serde(rename = "watercolor_01")]
+    Watercolor01,
+    #[serde(rename = "watercolor_02")]
+    Watercolor02,
+    #[serde(rename = "watercolor_03")]
+    Watercolor03,
+    #[serde(rename = "watercolor_04")]
+    Watercolor04,
+    #[serde(rename = "watercolor_05")]
+    Watercolor05,
+    #[serde(rename = "watercolor_06")]
+    Watercolor06,
+    #[serde(rename = "watercolor_07")]
+    Watercolor07,
+    #[serde(rename = "kraft_01")]
+    Kraft01,
+    #[serde(rename = "kraft_02")]
+    Kraft02,
+    #[serde(rename = "kraft_03")]
+    Kraft03,
+    #[serde(rename = "kraft_04")]
+    Kraft04,
+    #[serde(rename = "kraft_05")]
+    Kraft05,
+    #[serde(rename = "kraft_06")]
+    Kraft06,
+    #[serde(rename = "laid_01")]
+    Laid01,
+    #[serde(rename = "laid_02")]
+    Laid02,
+    #[serde(rename = "laid_03")]
+    Laid03,
+    #[serde(rename = "mulberry_01")]
+    Mulberry01,
+    #[serde(rename = "mulberry_02")]
+    Mulberry02,
+    #[serde(rename = "mulberry_03")]
+    Mulberry03,
+    #[serde(rename = "newsprint_01")]
+    Newsprint01,
+    #[serde(rename = "newsprint_02")]
+    Newsprint02,
+    #[serde(rename = "newsprint_03")]
+    Newsprint03,
 }
 
 impl Default for PaperTextureId {
@@ -56,30 +109,121 @@ impl PaperTextureId {
             Self::Laid => "laid",
             Self::Linen => "linen",
             Self::Kraft => "kraft",
+            Self::Canvas01 => "canvas_01",
+            Self::Canvas02 => "canvas_02",
+            Self::Canvas03 => "canvas_03",
+            Self::Canvas04 => "canvas_04",
+            Self::Watercolor01 => "watercolor_01",
+            Self::Watercolor02 => "watercolor_02",
+            Self::Watercolor03 => "watercolor_03",
+            Self::Watercolor04 => "watercolor_04",
+            Self::Watercolor05 => "watercolor_05",
+            Self::Watercolor06 => "watercolor_06",
+            Self::Watercolor07 => "watercolor_07",
+            Self::Kraft01 => "kraft_01",
+            Self::Kraft02 => "kraft_02",
+            Self::Kraft03 => "kraft_03",
+            Self::Kraft04 => "kraft_04",
+            Self::Kraft05 => "kraft_05",
+            Self::Kraft06 => "kraft_06",
+            Self::Laid01 => "laid_01",
+            Self::Laid02 => "laid_02",
+            Self::Laid03 => "laid_03",
+            Self::Mulberry01 => "mulberry_01",
+            Self::Mulberry02 => "mulberry_02",
+            Self::Mulberry03 => "mulberry_03",
+            Self::Newsprint01 => "newsprint_01",
+            Self::Newsprint02 => "newsprint_02",
+            Self::Newsprint03 => "newsprint_03",
         }
     }
 
+    /// Chinese display name for the appearance panel.
+    pub const fn name_zh(self) -> &'static str {
+        match self {
+            Self::None => "无纹路",
+            Self::Cotton => "细棉纸",
+            Self::Xuan => "宣纸",
+            Self::Laid => "复古罗纹",
+            Self::Linen => "亚麻布纹",
+            Self::Kraft => "粗牛皮",
+            Self::Canvas01 => "帆布纸 01",
+            Self::Canvas02 => "帆布纸 02",
+            Self::Canvas03 => "帆布纸 03",
+            Self::Canvas04 => "帆布纸 04",
+            Self::Watercolor01 => "冷压水彩纸 01",
+            Self::Watercolor02 => "冷压水彩纸 02",
+            Self::Watercolor03 => "冷压水彩纸 03",
+            Self::Watercolor04 => "冷压水彩纸 04",
+            Self::Watercolor05 => "冷压水彩纸 05",
+            Self::Watercolor06 => "冷压水彩纸 06",
+            Self::Watercolor07 => "冷压水彩纸 07",
+            Self::Kraft01 => "牛皮纸 01",
+            Self::Kraft02 => "牛皮纸 02",
+            Self::Kraft03 => "牛皮纸 03",
+            Self::Kraft04 => "牛皮纸 04",
+            Self::Kraft05 => "牛皮纸 05",
+            Self::Kraft06 => "牛皮纸 06",
+            Self::Laid01 => "罗纹纸 01",
+            Self::Laid02 => "罗纹纸 02",
+            Self::Laid03 => "罗纹纸 03",
+            Self::Mulberry01 => "桑皮纸 01",
+            Self::Mulberry02 => "桑皮纸 02",
+            Self::Mulberry03 => "桑皮纸 03",
+            Self::Newsprint01 => "新闻纸 01",
+            Self::Newsprint02 => "新闻纸 02",
+            Self::Newsprint03 => "新闻纸 03",
+        }
+    }
+
+    /// True when the texture is baked from a bundled paper sample photo.
+    pub const fn is_photo_sample(self) -> bool {
+        !matches!(
+            self,
+            Self::None | Self::Cotton | Self::Xuan | Self::Laid | Self::Linen | Self::Kraft
+        )
+    }
+
     /// All built-in textures in panel display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 32] = [
         Self::None,
         Self::Cotton,
         Self::Xuan,
         Self::Laid,
         Self::Linen,
         Self::Kraft,
+        Self::Canvas01,
+        Self::Canvas02,
+        Self::Canvas03,
+        Self::Canvas04,
+        Self::Watercolor01,
+        Self::Watercolor02,
+        Self::Watercolor03,
+        Self::Watercolor04,
+        Self::Watercolor05,
+        Self::Watercolor06,
+        Self::Watercolor07,
+        Self::Kraft01,
+        Self::Kraft02,
+        Self::Kraft03,
+        Self::Kraft04,
+        Self::Kraft05,
+        Self::Kraft06,
+        Self::Laid01,
+        Self::Laid02,
+        Self::Laid03,
+        Self::Mulberry01,
+        Self::Mulberry02,
+        Self::Mulberry03,
+        Self::Newsprint01,
+        Self::Newsprint02,
+        Self::Newsprint03,
     ];
 
     /// Parse a snake_case identifier, returning `None` for unknown values.
     pub fn parse_id(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "none" => Some(Self::None),
-            "cotton" => Some(Self::Cotton),
-            "xuan" => Some(Self::Xuan),
-            "laid" => Some(Self::Laid),
-            "linen" => Some(Self::Linen),
-            "kraft" => Some(Self::Kraft),
-            _ => None,
-        }
+        let key = value.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|id| id.as_str() == key)
     }
 }
 

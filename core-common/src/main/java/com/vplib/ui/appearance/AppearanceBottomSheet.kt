@@ -41,11 +41,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vplib.reader.ReaderAppearanceBridge
+import com.vplib.ui.reader.paperTextureBitmap
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -108,14 +111,20 @@ private val QUICK_PRESETS = listOf(
     QuickPreset("night_ink", "夜间墨黑", "charcoal", "#1E2022", "moonlight_silver", "#C8CCD0", "cotton", 0.25, 1.0),
 )
 
-private val TEXTURES = listOf(
-    TextureOption("none", "无纹路"),
-    TextureOption("cotton", "细棉纸"),
-    TextureOption("xuan", "宣纸"),
-    TextureOption("laid", "复古罗纹"),
-    TextureOption("linen", "亚麻布纹"),
-    TextureOption("kraft", "粗牛皮"),
-)
+private val TEXTURES = buildList {
+    add(TextureOption("none", "无纹路"))
+    add(TextureOption("cotton", "细棉纸"))
+    add(TextureOption("xuan", "宣纸"))
+    add(TextureOption("laid", "复古罗纹"))
+    add(TextureOption("linen", "亚麻布纹"))
+    add(TextureOption("kraft", "粗牛皮"))
+    for (n in 1..4) add(TextureOption("canvas_%02d".format(n), "帆布纸 %02d".format(n)))
+    for (n in 1..7) add(TextureOption("watercolor_%02d".format(n), "冷压水彩纸 %02d".format(n)))
+    for (n in 1..6) add(TextureOption("kraft_%02d".format(n), "牛皮纸 %02d".format(n)))
+    for (n in 1..3) add(TextureOption("laid_%02d".format(n), "罗纹纸 %02d".format(n)))
+    for (n in 1..3) add(TextureOption("mulberry_%02d".format(n), "桑皮纸 %02d".format(n)))
+    for (n in 1..3) add(TextureOption("newsprint_%02d".format(n), "新闻纸 %02d".format(n)))
+}
 
 /**
  * V2.2 Android appearance drawer: a bottom half-height sheet that keeps at
@@ -635,7 +644,7 @@ private fun TextureGrid(
     }
 }
 
-/** Procedural macro preview of a paper texture (matches the Rust baker style). */
+/** Preview of a paper texture (baked tile for procedural and sample papers). */
 @Composable
 private fun TexturePreview(textureId: String, paper: Color, size: Dp) {
     Canvas(
@@ -646,6 +655,17 @@ private fun TexturePreview(textureId: String, paper: Color, size: Dp) {
     ) {
         val w = this.size.width
         val h = this.size.height
+        val baked = if (textureId == "none") null else paperTextureBitmap(textureId)
+        if (baked != null) {
+            drawImage(
+                image = baked,
+                srcOffset = IntOffset.Zero,
+                srcSize = IntSize(baked.width, baked.height),
+                dstOffset = IntOffset.Zero,
+                dstSize = IntSize(w.roundToInt().coerceAtLeast(1), h.roundToInt().coerceAtLeast(1)),
+            )
+            return@Canvas
+        }
         val ink = Color(0f, 0f, 0f, 0.12f)
         when (textureId) {
             "none" -> Unit

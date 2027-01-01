@@ -85,6 +85,10 @@ pub fn bake_paper_texture_sized(id: PaperTextureId, size: u32) -> PaperTextureDa
         PaperTextureId::Laid => bake_laid(&mut height, n, seed),
         PaperTextureId::Linen => bake_linen(&mut height, n, seed),
         PaperTextureId::Kraft => bake_kraft(&mut height, n, seed),
+        other => {
+            return super::photo_paper::bake_photo_paper(other, size)
+                .unwrap_or_else(|| PaperTextureData::neutral(size.max(1)));
+        }
     }
 
     encode_texture(height, size)
@@ -99,6 +103,15 @@ pub fn texture_seed(id: PaperTextureId) -> u64 {
         PaperTextureId::Laid => 3,
         PaperTextureId::Linen => 4,
         PaperTextureId::Kraft => 5,
+        other => {
+            // Photo samples: stable per-variant salt so each cache file has its
+            // own seed and id-mismatch protection stays intact.
+            let index = PaperTextureId::ALL
+                .iter()
+                .position(|candidate| *candidate == other)
+                .unwrap_or(0) as u64;
+            100 + index
+        }
     };
     PAPER_TEXTURE_SEED
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -234,7 +247,7 @@ fn bake_kraft(height: &mut [f32], n: usize, seed: u64) {
 // Encoding: height -> RGBA8 (zero-mean height, micro normals, roughness)
 // ---------------------------------------------------------------------------
 
-fn encode_texture(mut height: Vec<f32>, size: u32) -> PaperTextureData {
+pub(crate) fn encode_texture(mut height: Vec<f32>, size: u32) -> PaperTextureData {
     let n = size as usize;
     let count = (n * n).max(1) as f32;
 

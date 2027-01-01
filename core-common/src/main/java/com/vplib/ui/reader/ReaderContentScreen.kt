@@ -220,6 +220,7 @@ fun ReaderContentScreen(
     val rightPage = if (dualPage) pages.getOrNull(spreadStart + 1) else null
 
     val context = LocalContext.current
+    PaperTextureAssets.attach(context)
     val fontStore = remember(context) { ReaderFontStore(context) }
     val appearanceBridge = remember(runtime) { runtime?.let { ReaderAppearanceBridge(it) } }
     val appearanceStore = remember(context, appearanceBridge) {

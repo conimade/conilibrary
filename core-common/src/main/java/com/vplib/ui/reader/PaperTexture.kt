@@ -1,6 +1,8 @@
 package com.vplib.ui.reader
 
+import android.content.res.AssetManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
@@ -11,15 +13,35 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.scale
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Procedural paper-grain overlay mirroring the Rust `paper_baker` pipeline.
+ * Holds the Android application context so the paper texture baker can read
+ * the bundled sample paper photos from `assets/paper_samples/`.
+ */
+internal object PaperTextureAssets {
+    @Volatile
+    private var appContext: android.content.Context? = null
+
+    fun attach(context: android.content.Context) {
+        appContext = context.applicationContext
+    }
+
+    fun assets(): AssetManager? = appContext?.assets
+}
+
+/**
+ * Procedural paper-grain overlay mirroring the Rust `paper_baker` pipeline,
+ * extended with the photo-extracted paper sample library (`canvas_01` ..
+ * `newsprint_03`) coming from the bundled sample photos.
  *
- * A seamless grayscale height field (512px equivalent, baked once per material
+ * A seamless grayscale height field (256px equivalent, baked once per material
  * and cached) is encoded as black/white grain with alpha proportional to the
  * height deviation. [drawPaperTexture] tiles that bitmap across the reading
  * page and scales its opacity by the user's `texture_intensity`, so selecting
@@ -53,7 +75,21 @@ internal fun DrawScope.drawPaperTexture(
     }
 }
 
-private object PaperTextureTiles {
+/** Cached baked tile for a texture id (procedural or photo sample). */
+internal fun paperTextureBitmap(textureId: String): ImageBitmap? =
+    PaperTextureTiles.bitmapFor(textureId.trim().lowercase())
+
+/** Maps a sample texture id to its bundled JPEG asset path. */
+internal val SAMPLE_TEXTURE_ASSETS: Map<String, String> = buildMap {
+    for (n in 1..4) put("canvas_%02d".format(n), "paper_samples/canvas/%02d.jpg".format(n))
+    for (n in 1..7) put("watercolor_%02d".format(n), "paper_samples/watercolor/%02d.jpg".format(n))
+    for (n in 1..6) put("kraft_%02d".format(n), "paper_samples/kraft/%02d.jpg".format(n))
+    for (n in 1..3) put("laid_%02d".format(n), "paper_samples/laid/%02d.jpg".format(n))
+    for (n in 1..3) put("mulberry_%02d".format(n), "paper_samples/mulberry/%02d.jpg".format(n))
+    for (n in 1..3) put("newsprint_%02d".format(n), "paper_samples/newsprint/%02d.jpg".format(n))
+}
+
+internal object PaperTextureTiles {
     private const val SIZE = 256
     private val cache = HashMap<String, ImageBitmap?>()
 
@@ -67,12 +103,19 @@ private object PaperTextureTiles {
 
     private fun bake(id: String): ImageBitmap {
         val heights = FloatArray(SIZE * SIZE)
-        when (id) {
-            "xuan" -> bakeXuan(heights)
-            "laid" -> bakeLaid(heights)
-            "linen" -> bakeLinen(heights)
-            "kraft" -> bakeKraft(heights)
-            else -> bakeCotton(heights)
+        val isSample = if (SAMPLE_TEXTURE_ASSETS.containsKey(id)) {
+            bakeSample(id, heights)
+        } else {
+            false
+        }
+        if (!isSample) {
+            when (id) {
+                "xuan" -> bakeXuan(heights)
+                "laid" -> bakeLaid(heights)
+                "linen" -> bakeLinen(heights)
+                "kraft" -> bakeKraft(heights)
+                else -> bakeCotton(heights)
+            }
         }
         normalize(heights)
         val pixels = IntArray(SIZE * SIZE)
@@ -85,6 +128,127 @@ private object PaperTextureTiles {
         val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
         bitmap.setPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
         return bitmap.asImageBitmap()
+    }
+
+    /** Decodes a bundled photo sample and runs the high-pass + seamless tile pipeline. */
+    private fun bakeSample(id: String, heights: FloatArray): Boolean {
+        val path = SAMPLE_TEXTURE_ASSETS[id] ?: return false
+        val assets = PaperTextureAssets.assets() ?: return false
+        val source = runCatching {
+            assets.open(path).use { BitmapFactory.decodeStream(it) }
+        }.getOrNull() ?: return false
+        val scaled = if (source.width == SIZE && source.height == SIZE) {
+            source
+        } else {
+            Bitmap.createScaledBitmap(source, SIZE, SIZE, true)
+        }
+        val pixels = IntArray(SIZE * SIZE)
+        scaled.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+        val luma = FloatArray(SIZE * SIZE)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val r = srgbToLinear((p shr 16) and 0xFF)
+            val g = srgbToLinear((p shr 8) and 0xFF)
+            val b = srgbToLinear(p and 0xFF)
+            luma[i] = (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
+        }
+        val highPass = removeIllumination(luma)
+        val tile = diamondSeamless(highPass)
+        tile.copyInto(heights)
+        return true
+    }
+
+    private fun srgbToLinear(v: Int): Float {
+        val c = v / 255f
+        return if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).let {
+            Math.pow(it.toDouble(), 2.4).toFloat()
+        }
+    }
+
+    private fun reflect101(index: Int, len: Int): Int {
+        if (len <= 1) return 0
+        val period = 2 * (len - 1)
+        val m = Math.floorMod(index, period)
+        return if (m >= len) period - m else m
+    }
+
+    private fun removeIllumination(luma: FloatArray): FloatArray {
+        val sigma = (16f * SIZE / 512f).coerceAtLeast(1f)
+        val radius = ceil(3f * sigma).toInt()
+        val kernel = FloatArray(radius * 2 + 1)
+        val inv = 1f / (2f * sigma * sigma)
+        var sum = 0f
+        for (i in -radius..radius) {
+            val x = i.toFloat()
+            val w = exp(-(x * x) * inv)
+            kernel[i + radius] = w
+            sum += w
+        }
+        if (sum > 0f) for (i in kernel.indices) kernel[i] /= sum
+
+        val tmp = FloatArray(SIZE * SIZE)
+        val low = FloatArray(SIZE * SIZE)
+        for (y in 0 until SIZE) {
+            val row = y * SIZE
+            for (x in 0 until SIZE) {
+                var acc = 0f
+                for (k in kernel.indices) {
+                    val sx = reflect101(x + k - radius, SIZE)
+                    acc += luma[row + sx] * kernel[k]
+                }
+                tmp[row + x] = acc
+            }
+        }
+        for (y in 0 until SIZE) {
+            for (x in 0 until SIZE) {
+                var acc = 0f
+                for (k in kernel.indices) {
+                    val sy = reflect101(y + k - radius, SIZE)
+                    acc += tmp[sy * SIZE + x] * kernel[k]
+                }
+                low[y * SIZE + x] = acc
+            }
+        }
+        val field = FloatArray(SIZE * SIZE) { i -> (luma[i] - low[i]).coerceIn(-0.5f, 0.5f) }
+        var mean = 0f
+        for (v in field) mean += v
+        mean /= field.size
+        for (i in field.indices) field[i] = (field[i] - mean).coerceIn(-0.5f, 0.5f)
+        return field
+    }
+
+    private fun smoothstepDesc(edgeHi: Float, edgeLo: Float, x: Float): Float {
+        val t = ((x - edgeHi) / (edgeLo - edgeHi)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun diamondSeamless(field: FloatArray): FloatArray {
+        val alpha = 0.3f
+        val half = SIZE / 2
+        val out = FloatArray(SIZE * SIZE)
+        for (y in 0 until SIZE) {
+            val dy = abs((2f * y / SIZE) - 1f)
+            val sy = (y + half) % SIZE
+            for (x in 0 until SIZE) {
+                val dx = abs((2f * x / SIZE) - 1f)
+                val d = maxOf(dx, dy)
+                val w = smoothstepDesc(1f, 1f - alpha, d)
+                val sx = (x + half) % SIZE
+                val orig = field[y * SIZE + x]
+                val shifted = field[sy * SIZE + sx]
+                val denom = sqrt(w * w + (1f - w) * (1f - w))
+                out[y * SIZE + x] = if (denom > 1e-6f) {
+                    ((w * orig + (1f - w) * shifted) / denom).coerceIn(-0.5f, 0.5f)
+                } else {
+                    0f
+                }
+            }
+        }
+        var mean = 0f
+        for (v in out) mean += v
+        mean /= out.size
+        for (i in out.indices) out[i] = (out[i] - mean).coerceIn(-0.5f, 0.5f)
+        return out
     }
 
     private fun normalize(heights: FloatArray) {
@@ -218,7 +382,7 @@ private object PaperTextureTiles {
         val iy = cy.roundToInt()
         for (dy in -r..r) {
             for (dx in -r..r) {
-                val dist = kotlin.math.sqrt(
+                val dist = sqrt(
                     (ix + dx - cx) * (ix + dx - cx) + (iy + dy - cy) * (iy + dy - cy),
                 )
                 if (dist > radius) continue

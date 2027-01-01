@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/papertex",
     "crates/vplib-common",
     "crates/vplib-renderer",
     "crates/vplib-scene",
@@ -84,6 +85,7 @@ windows = { version = "0.58", features = ["Foundation", "Data_Pdf", "Storage_Str
 softbuffer = "0.4"
 
 # Internal crates
+papertex = { path = "crates/papertex", default-features = false, features = ["image-io"] }
 vplib-common = { path = "crates/vplib-common" }
 vplib-renderer = { path = "crates/vplib-renderer" }
 vplib-scene = { path = "crates/vplib-scene" }
