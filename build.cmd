@@ -17,12 +17,7 @@ for %%A in (%*) do (
 
 rem V2.0 targets: 1=All(Windows+Android) 2=Windows full NSIS 3-component installer
 rem               3=Android dual APK 4=Windows library only 5=Windows reader only
-if not "%CHOICE%"=="" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\build-v2.ps1" -Choice %CHOICE%
-    set "EXIT_CODE=%ERRORLEVEL%"
-    exit /b %EXIT_CODE%
-)
-
+if not "%CHOICE%"=="" goto :direct_choice
 if "%CHECK_ONLY%"=="0" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\fetch_classifier_model.ps1"
     if errorlevel 1 (
@@ -36,5 +31,9 @@ if not exist "%PS1%" (
     exit /b 1
 )
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
-set "EXIT_CODE=%ERRORLEVEL%"
-exit /b %EXIT_CODE%
+exit /b %ERRORLEVEL%
+
+:direct_choice
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\build-v2.ps1" -Choice %CHOICE%
+exit /b %ERRORLEVEL%
+

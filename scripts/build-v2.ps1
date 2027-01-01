@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 <#
 .SYNOPSIS
     ConiLibrary & ConiReader V2.0 build driver.
@@ -125,6 +125,92 @@ function Build-NsisInstaller {
     Write-Host "[build-v2] Installer -> $installer"
 }
 
+function Resolve-AndroidSdkDir {
+    $localProperties = Join-Path $RepoRoot "local.properties"
+    if (Test-Path -LiteralPath $localProperties -PathType Leaf) {
+        foreach ($line in [System.IO.File]::ReadAllLines($localProperties)) {
+            if ($line -match '^\s*sdk\.dir\s*=\s*(.+?)\s*$') {
+                $raw = $Matches[1]
+                $sb = New-Object System.Text.StringBuilder
+                for ($i = 0; $i -lt $raw.Length; $i++) {
+                    if ($raw[$i] -eq '\' -and ($i + 1) -lt $raw.Length) {
+                        $i++
+                        [void]$sb.Append($raw[$i])
+                    } else {
+                        [void]$sb.Append($raw[$i])
+                    }
+                }
+                $value = $sb.ToString()
+                if ($value -and (Test-Path -LiteralPath $value -PathType Container)) { return $value }
+            }
+        }
+    }
+    foreach ($envName in @("ANDROID_HOME", "ANDROID_SDK_ROOT")) {
+        $value = [Environment]::GetEnvironmentVariable($envName)
+        if ($value -and (Test-Path -LiteralPath $value -PathType Container)) { return $value }
+    }
+    $default = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+    if (Test-Path -LiteralPath $default -PathType Container) { return $default }
+    return $null
+}
+
+function Resolve-JdkHome {
+    if ($env:JAVA_HOME) {
+        $javac = Join-Path $env:JAVA_HOME "bin\javac.exe"
+        if (Test-Path -LiteralPath $javac -PathType Leaf) { return $env:JAVA_HOME }
+    }
+    $javaCmd = Get-Command "java.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($javaCmd -and $javaCmd.Source) {
+        $parent = Split-Path -Parent (Split-Path -Parent $javaCmd.Source)
+        if ($parent -and (Test-Path -LiteralPath (Join-Path $parent "bin\javac.exe") -PathType Leaf)) { return $parent }
+    }
+    foreach ($base in @("C:\Program Files\Eclipse Adoptium", "C:\Program Files\Java", "C:\Program Files\Microsoft\jdk")) {
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
+        $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        foreach ($d in $dirs) {
+            if (Test-Path -LiteralPath (Join-Path $d.FullName "bin\javac.exe") -PathType Leaf) { return $d.FullName }
+        }
+    }
+    return $null
+}
+
+function Resolve-DebugApkPath {
+    param([string]$Module)
+    $debugDir = Join-Path $RepoRoot ("{0}\build\outputs\apk\debug" -f $Module)
+    $expected = Join-Path $debugDir ("{0}-debug.apk" -f $Module)
+    if ((Test-Path -LiteralPath $expected -PathType Leaf) -and ((Get-Item -LiteralPath $expected).Length -gt 0)) {
+        return $expected
+    }
+    if (Test-Path -LiteralPath $debugDir -PathType Container) {
+        $candidate = Get-ChildItem -LiteralPath $debugDir -Filter "*.apk" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike "*androidTest*" -and $_.Length -gt 0 } |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($candidate) {
+            if ($candidate.FullName -ne $expected) {
+                Copy-Item -LiteralPath $candidate.FullName -Destination $expected -Force
+                Write-Host ("[build-v2] Normalized APK name {0} -> {1}" -f $candidate.Name, (Split-Path -Leaf $expected))
+            }
+            return $expected
+        }
+    }
+    return $null
+}
+
+function Assert-AndroidApks {
+    $apkLibrary = Resolve-DebugApkPath "app-library"
+    $apkReader = Resolve-DebugApkPath "app-reader"
+    $missing = @()
+    if (-not $apkLibrary) { $missing += "app-library\build\outputs\apk\debug\app-library-debug.apk" }
+    if (-not $apkReader) { $missing += "app-reader\build\outputs\apk\debug\app-reader-debug.apk" }
+    if ($missing.Count -gt 0) {
+        throw ("Android 构建完成但未生成预期 APK：" + [Environment]::NewLine + ($missing -join [Environment]::NewLine))
+    }
+    foreach ($apk in @($apkLibrary, $apkReader)) {
+        $sizeMb = "{0:N2}" -f ((Get-Item -LiteralPath $apk).Length / 1MB)
+        Write-Host ("[build-v2] APK -> {0} ({1} MB)" -f $apk, $sizeMb)
+    }
+}
+
 function Build-Android {
     $libSo = Join-Path $RepoRoot "app-library\src\main\jniLibs\arm64-v8a\libvplib_library.so"
     $readerSo = Join-Path $RepoRoot "app-reader\src\main\jniLibs\arm64-v8a\libvplib_reader.so"
@@ -133,9 +219,28 @@ function Build-Android {
         $rustCode = Invoke-Native "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $rustScript, "-Component", "all") $RepoRoot
         if ($rustCode -ne 0) { throw "Android Rust build failed ($rustCode)" }
     }
+    $sdkDir = Resolve-AndroidSdkDir
+    if ($sdkDir) {
+        $env:ANDROID_HOME = $sdkDir
+        $env:ANDROID_SDK_ROOT = $sdkDir
+    }
+    $jdkHome = Resolve-JdkHome
+    if ($jdkHome) {
+        $env:JAVA_HOME = $jdkHome
+        $jdkBin = Join-Path $jdkHome "bin"
+        if (($env:PATH -split ';') -notcontains $jdkBin) { $env:PATH = $jdkBin + ";" + $env:PATH }
+    }
     $gradlew = Join-Path $RepoRoot "gradlew.bat"
     $code = Invoke-Native $gradlew @(":app-library:assembleDebug", ":app-reader:assembleDebug") $RepoRoot
     if ($code -ne 0) { throw "Android Gradle build failed ($code)" }
+    $apkLibrary = Resolve-DebugApkPath "app-library"
+    $apkReader = Resolve-DebugApkPath "app-reader"
+    if (-not $apkLibrary -or -not $apkReader) {
+        Write-Host "[build-v2] APK missing after Gradle assembleDebug; re-running package tasks..."
+        $code = Invoke-Native $gradlew @(":app-library:assembleDebug", ":app-reader:assembleDebug", "--rerun-tasks") $RepoRoot
+        if ($code -ne 0) { throw "Android Gradle rebuild failed ($code)" }
+    }
+    Assert-AndroidApks
 }
 
 Write-Host "[build-v2] Repo root: $RepoRoot"
