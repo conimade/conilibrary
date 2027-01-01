@@ -212,13 +212,15 @@ function Assert-AndroidApks {
 }
 
 function Build-Android {
-    $libSo = Join-Path $RepoRoot "app-library\src\main\jniLibs\arm64-v8a\libvplib_library.so"
-    $readerSo = Join-Path $RepoRoot "app-reader\src\main\jniLibs\arm64-v8a\libvplib_reader.so"
-    if (-not (Test-Path -LiteralPath $libSo) -or -not (Test-Path -LiteralPath $readerSo)) {
-        $rustScript = Join-Path $PSScriptRoot "build-rust.ps1"
-        $rustCode = Invoke-Native "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $rustScript, "-Component", "all") $RepoRoot
-        if ($rustCode -ne 0) { throw "Android Rust build failed ($rustCode)" }
-    }
+    # Always rebuild the Rust FFI libraries before assembling the APKs. The
+    # previous implementation only built them when the .so files were missing,
+    # so changing vplib.udl / Rust sources could silently ship stale native
+    # libraries whose UniFFI checksums no longer match the regenerated Kotlin
+    # bindings ("Rust 排版引擎未初始化" on device). Cargo is incremental, so an
+    # unchanged workspace only relinks/copies.
+    $rustScript = Join-Path $PSScriptRoot "build-rust.ps1"
+    $rustCode = Invoke-Native "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $rustScript, "-Component", "all") $RepoRoot
+    if ($rustCode -ne 0) { throw "Android Rust build failed ($rustCode)" }
     $sdkDir = Resolve-AndroidSdkDir
     if ($sdkDir) {
         $env:ANDROID_HOME = $sdkDir
