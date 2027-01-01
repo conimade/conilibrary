@@ -103,7 +103,7 @@ pub const READER_PAGE_FONT_FAMILY: &str = "conireader-page-font";
 /// (`code_block_wrap = true`, `show_code_line_numbers = false`,
 /// `font_family = None` / bundled WenJin) without rewriting or discarding the
 /// existing fields, so migration is lossless.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReaderSettings {
     pub code_block_wrap: bool,
@@ -111,6 +111,8 @@ pub struct ReaderSettings {
     /// Installed system font family selected for book body text; `None`
     /// selects the bundled WenJin Mincho default.
     pub font_family: Option<String>,
+    /// Reading font size (sp); shared globally across all books.
+    pub font_size: f32,
     /// Blank lines reserved at the top/bottom of each page content box.
     pub top_blank_lines: u32,
     pub bottom_blank_lines: u32,
@@ -122,6 +124,7 @@ impl Default for ReaderSettings {
             code_block_wrap: DEFAULT_CODE_BLOCK_WRAP,
             show_code_line_numbers: DEFAULT_SHOW_CODE_LINE_NUMBERS,
             font_family: None,
+            font_size: DEFAULT_READER_FONT_SIZE,
             top_blank_lines: DEFAULT_READER_BLANK_LINES,
             bottom_blank_lines: DEFAULT_READER_BLANK_LINES,
         }
@@ -134,6 +137,12 @@ impl ReaderSettings {
             .font_family
             .map(|family| family.trim().to_owned())
             .filter(|family| !family.is_empty());
+        self.font_size = if self.font_size.is_finite() {
+            self.font_size
+                .clamp(MIN_READER_FONT_SIZE, MAX_READER_FONT_SIZE)
+        } else {
+            DEFAULT_READER_FONT_SIZE
+        };
         self.top_blank_lines = self.top_blank_lines.min(MAX_READER_BLANK_LINES);
         self.bottom_blank_lines = self.bottom_blank_lines.min(MAX_READER_BLANK_LINES);
         self
@@ -756,7 +765,7 @@ pub fn build_reader_session(context: ReaderOpenContext) -> Result<ReaderSession,
     } else {
         paginator_book.chapters[chapter_index].start_char_offset
     };
-    let layout = AdaptiveSpreadLayout::new(viewport[0], viewport[1], DEFAULT_READER_FONT_SIZE)
+    let layout = AdaptiveSpreadLayout::new(viewport[0], viewport[1], settings.font_size)
         .with_blank_lines(
             settings.top_blank_lines,
             settings.bottom_blank_lines,
@@ -1054,12 +1063,18 @@ impl ReaderHud {
     fn apply_reader_settings(&mut self) {
         let wrap = self.settings.code_block_wrap;
         let show_numbers = self.settings.show_code_line_numbers;
+        let font_size = self.settings.font_size;
         let top_blank = self.settings.top_blank_lines;
         let bottom_blank = self.settings.bottom_blank_lines;
         self.reset_code_pan();
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        let size_changed = (session.layout.font_size() - font_size).abs() > 0.01
+            && session
+                .layout
+                .set_font_size(&session.paginator, font_size)
+                .is_some();
         let code_changed = session
             .layout
             .set_code_layout(&session.paginator, wrap, show_numbers)
@@ -1068,7 +1083,7 @@ impl ReaderHud {
             .layout
             .set_blank_lines(&session.paginator, top_blank, bottom_blank)
             .is_some();
-        if code_changed || blank_changed {
+        if size_changed || code_changed || blank_changed {
             session.selection = None;
         }
         if code_changed {
@@ -1435,7 +1450,7 @@ impl ReaderHud {
         self.session
             .as_ref()
             .map(|session| session.layout.font_size())
-            .unwrap_or(DEFAULT_READER_FONT_SIZE)
+            .unwrap_or(self.settings.font_size)
     }
 
     /// Visible `(side, page layout)` pairs in the current chapter.
@@ -1675,27 +1690,34 @@ impl ReaderHud {
         } else {
             DEFAULT_READER_FONT_SIZE
         };
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        if (session.layout.font_size() - clamped).abs() <= 0.01 {
-            return;
+        let settings_changed = (self.settings.font_size - clamped).abs() > 0.01;
+        if settings_changed {
+            self.settings.font_size = clamped;
         }
-        let locked_anchor = session.paginator.current_anchor();
-        if let Some(reflow) = session.layout.set_font_size(&session.paginator, clamped) {
-            debug_assert_eq!(reflow.relocation.anchor, locked_anchor);
-            session.selection = None;
-            session.code_pan_x = 0.0;
-            session.code_pan_drag = None;
-            self.zoom = MIN_READER_ZOOM;
-            self.pan = Vec2::ZERO;
-            self.pan_drag = None;
-            self.last_zoom_click = None;
-            session.notice = Some(format!("字号 {:.0}", clamped));
-            // Recompute the whole-book total immediately if background
-            // pagination has already finished, otherwise the UI keeps showing
-            // the chapter-local page indicator until `total_pages()` is ready.
-            let _ = session.paginator.total_pages();
+        let mut reflowed = false;
+        if let Some(session) = self.session.as_mut() {
+            if (session.layout.font_size() - clamped).abs() > 0.01 {
+                let locked_anchor = session.paginator.current_anchor();
+                if let Some(reflow) = session.layout.set_font_size(&session.paginator, clamped) {
+                    debug_assert_eq!(reflow.relocation.anchor, locked_anchor);
+                    session.selection = None;
+                    session.code_pan_x = 0.0;
+                    session.code_pan_drag = None;
+                    self.zoom = MIN_READER_ZOOM;
+                    self.pan = Vec2::ZERO;
+                    self.pan_drag = None;
+                    self.last_zoom_click = None;
+                    session.notice = Some(format!("字号 {:.0}", clamped));
+                    // Recompute the whole-book total immediately if background
+                    // pagination has already finished, otherwise the UI keeps showing
+                    // the chapter-local page indicator until `total_pages()` is ready.
+                    let _ = session.paginator.total_pages();
+                    reflowed = true;
+                }
+            }
+        }
+        if settings_changed || reflowed {
+            self.persist_reader_settings();
         }
     }
 
@@ -4954,6 +4976,7 @@ func main() {
             code_block_wrap: false,
             show_code_line_numbers: true,
             font_family: Some("Microsoft YaHei".to_owned()),
+            font_size: 24.0,
             top_blank_lines: 2,
             bottom_blank_lines: 3,
         };
@@ -4963,6 +4986,7 @@ func main() {
             code_block_wrap: true,
             show_code_line_numbers: false,
             font_family: None,
+            font_size: DEFAULT_READER_FONT_SIZE,
             top_blank_lines: 1,
             bottom_blank_lines: 1,
         };
@@ -4980,9 +5004,40 @@ func main() {
         assert!(!loaded.code_block_wrap);
         assert!(!loaded.show_code_line_numbers);
         assert_eq!(loaded.font_family, None);
+        assert_eq!(loaded.font_size, DEFAULT_READER_FONT_SIZE);
         assert_eq!(loaded.top_blank_lines, DEFAULT_READER_BLANK_LINES);
         assert_eq!(loaded.bottom_blank_lines, DEFAULT_READER_BLANK_LINES);
         assert_eq!(fs::read_to_string(store.path()).unwrap(), partial);
+    }
+
+    #[test]
+    fn font_size_persists_globally_across_opened_books() {
+        let mut fixture = setup_code_reader(
+            "第一段中文正文，用于验证字号切换后阅读锚点保持不变。\n第二段中文正文。",
+            None,
+            [800.0, 900.0],
+        );
+        let store = fixture.store.clone();
+        fixture.hud.set_font_size(26.0);
+        assert!((fixture.hud.font_size() - 26.0).abs() < 0.01);
+        assert!((store.load().font_size - 26.0).abs() < 0.01);
+
+        // Opening a new book with a fresh HUD (or after restart) must restore
+        // the saved global font size instead of defaulting to 18sp.
+        let mut reopened = ReaderHud::new()
+            .with_settings_store(store.clone())
+            .with_reader_cache_dir(fixture._dir.path().join("cache").join("reader"));
+        reopened.resize(800.0, 900.0);
+        reopened
+            .open_book(1, &fixture.books_dir, &fixture.database)
+            .unwrap();
+        assert!((reopened.font_size() - 26.0).abs() < 0.01);
+        assert!((reopened.settings().font_size - 26.0).abs() < 0.01);
+
+        // Even without an active session the global choice is persisted.
+        let mut idle = ReaderHud::new().with_settings_store(store.clone());
+        idle.set_font_size(22.0);
+        assert!((store.load().font_size - 22.0).abs() < 0.01);
     }
 
     #[test]

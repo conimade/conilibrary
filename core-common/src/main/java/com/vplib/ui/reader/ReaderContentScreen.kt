@@ -224,7 +224,10 @@ fun ReaderContentScreen(
     val appearanceStore = remember(context, appearanceBridge) {
         AppearanceStore(context, appearanceBridge)
     }
-    var appearance by remember(appearanceStore) {
+    // Reader settings are global for every book: reload the persisted values
+    // whenever a different book is mounted in the same composition instead of
+    // carrying or resetting stale in-memory defaults.
+    var appearance by remember(appearanceStore, bookId) {
         mutableStateOf(
             runCatching { appearanceStore.load() }
                 .getOrElse { ReaderAppearanceBridge.default() },
@@ -251,13 +254,13 @@ fun ReaderContentScreen(
         appearance = saved
     }
     val scope = rememberCoroutineScope()
-    var fontSizeSp by remember { mutableStateOf(fontStore.loadFontSizeSp()) }
-    var selectedFontId by remember { mutableStateOf(fontStore.loadFontId()) }
-    var codeBlockWrap by remember { mutableStateOf(fontStore.loadCodeBlockWrap()) }
-    var showCodeLineNumbers by remember { mutableStateOf(fontStore.loadShowCodeLineNumbers()) }
-    var topBlankLines by remember { mutableIntStateOf(fontStore.loadTopBlankLines()) }
-    var bottomBlankLines by remember { mutableIntStateOf(fontStore.loadBottomBlankLines()) }
-    var fonts by remember { mutableStateOf(fontStore.listFonts()) }
+    var fontSizeSp by remember(bookId) { mutableStateOf(fontStore.loadFontSizeSp()) }
+    var selectedFontId by remember(bookId) { mutableStateOf(fontStore.loadFontId()) }
+    var codeBlockWrap by remember(bookId) { mutableStateOf(fontStore.loadCodeBlockWrap()) }
+    var showCodeLineNumbers by remember(bookId) { mutableStateOf(fontStore.loadShowCodeLineNumbers()) }
+    var topBlankLines by remember(bookId) { mutableIntStateOf(fontStore.loadTopBlankLines()) }
+    var bottomBlankLines by remember(bookId) { mutableIntStateOf(fontStore.loadBottomBlankLines()) }
+    var fonts by remember(bookId) { mutableStateOf(fontStore.listFonts()) }
     var showMenu by remember { mutableStateOf(false) }
     val view = LocalView.current
     val readerActivity = remember(view) { view.context.findActivity() }

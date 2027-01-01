@@ -51,13 +51,15 @@ class ReaderFontStore(context: Context) {
         prefs.getInt(KEY_FONT_SIZE, DEFAULT_FONT_SIZE_SP).coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
 
     fun saveFontSizeSp(sizeSp: Int) {
-        prefs.edit().putInt(KEY_FONT_SIZE, sizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)).apply()
+        prefs.edit()
+            .putInt(KEY_FONT_SIZE, sizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP))
+            .commit()
     }
 
     fun loadFontId(): String = prefs.getString(KEY_FONT_ID, BUILTIN_FONTS.first().id) ?: BUILTIN_FONTS.first().id
 
     fun saveFontId(fontId: String) {
-        prefs.edit().putString(KEY_FONT_ID, fontId).apply()
+        prefs.edit().putString(KEY_FONT_ID, fontId).commit()
     }
 
     /** Code wrapping is on by default; existing reader prefs keep old keys. */
@@ -65,7 +67,7 @@ class ReaderFontStore(context: Context) {
         prefs.getBoolean(KEY_CODE_BLOCK_WRAP, DEFAULT_CODE_BLOCK_WRAP)
 
     fun saveCodeBlockWrap(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_CODE_BLOCK_WRAP, enabled).apply()
+        prefs.edit().putBoolean(KEY_CODE_BLOCK_WRAP, enabled).commit()
     }
 
     /** Code line numbers are off by default (non-selectable gutter metadata). */
@@ -73,7 +75,7 @@ class ReaderFontStore(context: Context) {
         prefs.getBoolean(KEY_SHOW_CODE_LINE_NUMBERS, DEFAULT_SHOW_CODE_LINE_NUMBERS)
 
     fun saveShowCodeLineNumbers(show: Boolean) {
-        prefs.edit().putBoolean(KEY_SHOW_CODE_LINE_NUMBERS, show).apply()
+        prefs.edit().putBoolean(KEY_SHOW_CODE_LINE_NUMBERS, show).commit()
     }
 
     /** Blank lines kept clear at the top/bottom of each page (default 1). */
@@ -81,14 +83,18 @@ class ReaderFontStore(context: Context) {
         prefs.getInt(KEY_TOP_BLANK_LINES, DEFAULT_BLANK_LINES).coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES)
 
     fun saveTopBlankLines(lines: Int) {
-        prefs.edit().putInt(KEY_TOP_BLANK_LINES, lines.coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES)).apply()
+        prefs.edit()
+            .putInt(KEY_TOP_BLANK_LINES, lines.coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES))
+            .commit()
     }
 
     fun loadBottomBlankLines(): Int =
         prefs.getInt(KEY_BOTTOM_BLANK_LINES, DEFAULT_BLANK_LINES).coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES)
 
     fun saveBottomBlankLines(lines: Int) {
-        prefs.edit().putInt(KEY_BOTTOM_BLANK_LINES, lines.coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES)).apply()
+        prefs.edit()
+            .putInt(KEY_BOTTOM_BLANK_LINES, lines.coerceIn(MIN_BLANK_LINES, MAX_BLANK_LINES))
+            .commit()
     }
 
     /** Built-in fonts first, then imported fonts sorted by display label. */
@@ -172,7 +178,7 @@ class ReaderFontStore(context: Context) {
             // Preserve the exact user-visible font name (including CJK and
             // underscores) instead of trying to recover it from the sanitized
             // on-disk filename later.
-            prefs.edit().putString(labelPrefKey(target.name), label).apply()
+            prefs.edit().putString(labelPrefKey(target.name), label).commit()
             ReaderFontOption(id = IMPORT_PREFIX + target.name, label = label, file = target)
         } catch (error: Throwable) {
             temp.delete()

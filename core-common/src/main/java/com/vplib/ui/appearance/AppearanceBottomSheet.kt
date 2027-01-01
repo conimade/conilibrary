@@ -901,13 +901,13 @@ class AppearanceStore(context: Context, private val bridge: ReaderAppearanceBrid
 
     fun save(config: ReaderAppearanceDto): ReaderAppearanceDto {
         bridge?.let { b -> runCatching { b.update(config) }.getOrNull() }?.let { return it }
-        prefs.edit().putString(KEY_CONFIG, encode(config)).apply()
+        prefs.edit().putString(KEY_CONFIG, encode(config)).commit()
         return config
     }
 
     fun applyRemote(remote: ReaderAppearanceDto): ReaderAppearanceDto {
         bridge?.let { b -> runCatching { b.applyRemote(remote) }.getOrNull() }?.let { return it }
-        prefs.edit().putString(KEY_CONFIG, encode(remote)).apply()
+        prefs.edit().putString(KEY_CONFIG, encode(remote)).commit()
         return remote
     }
 
@@ -917,7 +917,7 @@ class AppearanceStore(context: Context, private val bridge: ReaderAppearanceBrid
             runCatching { decode(JSONObject(raw)) }.getOrNull()?.let { return it }
         }
         val current = ReaderAppearanceBridge.default()
-        prefs.edit().putString(KEY_CONFIG, encode(current)).apply()
+        prefs.edit().putString(KEY_CONFIG, encode(current)).commit()
         return current
     }
 

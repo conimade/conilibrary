@@ -404,6 +404,52 @@ class ReaderContentScreenTest {
     }
 
     @Test
+    fun globalTypographySettingsReloadWhenSwitchingToNewBook() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear()
+            .putInt(ReaderFontStore.KEY_FONT_SIZE, 23)
+            .putString(ReaderFontStore.KEY_FONT_ID, "system:serif")
+            .commit()
+        try {
+            var bookId by mutableStateOf(1uL)
+            composeRule.setContent {
+                MaterialTheme {
+                    ReaderContentScreen(
+                        bookTitle = "全局设置测试",
+                        pages = samplePages,
+                        pageIndex = 0,
+                        loading = false,
+                        error = null,
+                        onPageChange = {},
+                        bookId = bookId,
+                    )
+                }
+            }
+            composeRule.onNodeWithTag("reader_content_page").performTouchInput {
+                click(Offset(width * 0.5f, height * 0.5f))
+            }
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag("reader_settings_gear").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("reader_settings_gear").performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag("reader_settings_title").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("reader_font_size_value").assertTextContains("23sp")
+
+            // Opening another book in the same composition reloads the latest
+            // persisted global settings instead of keeping defaults.
+            prefs.edit().putInt(ReaderFontStore.KEY_FONT_SIZE, 25).commit()
+            bookId = 2uL
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("reader_font_size_value").assertTextContains("25sp")
+        } finally {
+            prefs.edit().clear().commit()
+        }
+    }
+
+    @Test
     fun longPressOnCodeBlockStillSelectsCleanedCodeWithNumbersAndNoWrap() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefs = context.getSharedPreferences(ReaderFontStore.PREFS_NAME, Context.MODE_PRIVATE)
