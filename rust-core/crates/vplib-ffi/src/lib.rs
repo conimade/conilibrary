@@ -64,6 +64,10 @@ pub struct VplibRuntime {
     appearance_callbacks: Mutex<HashMap<u64, Arc<dyn AppearanceChangedCallback>>>,
     reader_theme: Mutex<ReaderThemeDto>,
     reader_appearance: Mutex<ReaderAppearanceConfig>,
+    /// Shared SQLite database attached by the host for appearance persistence.
+    /// `None` keeps the legacy in-memory behavior for tests/hosts that never call
+    /// `attach_database`.
+    database: Mutex<Option<vplib_common::db::Database>>,
 }
 
 impl Default for VplibRuntime {
@@ -80,60 +84,193 @@ impl VplibRuntime {
             appearance_callbacks: Mutex::new(HashMap::new()),
             reader_theme: Mutex::new(ReaderThemeDto::parchment_default()),
             reader_appearance: Mutex::new(ReaderAppearanceConfig::default()),
+            database: Mutex::new(None),
+        }
+    }
+
+    /// Attaches the host SQLite database (`vplib_library.db`) and loads the
+    /// persisted reader appearance row into memory. Opening uses
+    /// [`vplib_common::db::Database::open_shared`] so Android Room's schema
+    /// version and tables are left untouched; only the additive
+    /// `reader_preferences` table/columns are ensured on demand.
+    pub fn attach_database(&self, db_path: String) -> bool {
+        let trimmed = db_path.trim();
+        if trimmed.is_empty() {
+            log::warn!("attach_database called with an empty path");
+            return false;
+        }
+        match vplib_common::db::Database::open_shared(trimmed) {
+            Ok(database) => {
+                match vplib_common::db::settings::load_reader_appearance(database.connection()) {
+                    Ok(config) => {
+                        if let Ok(mut slot) = self.database.lock() {
+                            *slot = Some(database);
+                        }
+                        if let Ok(mut current) = self.reader_appearance.lock() {
+                            *current = config;
+                        }
+                        true
+                    }
+                    Err(error) => {
+                        log::warn!("attach_database: failed to load appearance: {error}");
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!("attach_database: failed to open {trimmed}: {error}");
+                false
+            }
+        }
+    }
+
+    fn load_config_from_store(&self) -> ReaderAppearanceConfig {
+        let loaded = match self.database.lock() {
+            Ok(guard) => guard.as_ref().map(|database| {
+                vplib_common::db::settings::load_reader_appearance(database.connection())
+            }),
+            Err(_) => None,
+        };
+        match loaded {
+            Some(Ok(config)) => {
+                if let Ok(mut current) = self.reader_appearance.lock() {
+                    *current = config.clone();
+                }
+                config
+            }
+            Some(Err(error)) => {
+                log::warn!("load_reader_appearance failed: {error}");
+                self.reader_appearance
+                    .lock()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default()
+            }
+            None => self
+                .reader_appearance
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn persist_config(&self, config: &ReaderAppearanceConfig) {
+        if let Ok(guard) = self.database.lock() {
+            if let Some(database) = guard.as_ref() {
+                if let Err(error) = vplib_common::db::settings::save_reader_appearance(
+                    database.connection(),
+                    config,
+                ) {
+                    log::warn!("save_reader_appearance failed: {error}");
+                }
+            }
         }
     }
 
     /// Current V2.2 reader appearance configuration.
     pub fn get_reader_appearance(&self) -> ReaderAppearanceDto {
-        let config = self
-            .reader_appearance
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
+        let config = self.load_config_from_store();
         reader_api::config_to_dto(&config)
     }
 
-    /// Apply a local appearance edit (normalized, timestamp advanced) and
-    /// notify every registered appearance callback.
+    /// Apply a local appearance edit (normalized, timestamp advanced),
+    /// persist it to the attached SQLite database and notify every registered
+    /// appearance callback.
     pub fn update_reader_appearance(&self, config: ReaderAppearanceDto) -> ReaderAppearanceDto {
         let next = reader_api::dto_to_config(&config);
-        let updated = match self.reader_appearance.lock() {
-            Ok(mut current) => {
-                let updated = reader_api::apply_local_update(&current, next);
-                *current = updated.clone();
-                updated
-            }
-            Err(_) => next,
-        };
+        let current = self.load_config_from_store();
+        let updated = reader_api::apply_local_update(&current, next);
+        self.persist_config(&updated);
+        if let Ok(mut guard) = self.reader_appearance.lock() {
+            *guard = updated.clone();
+        }
         let dto = reader_api::config_to_dto(&updated);
         self.emit_appearance_changed(dto.clone());
         dto
     }
 
     /// Merge an appearance config received over LAN sync with Last-Write-Wins.
-    /// When the remote side is newer, the local state is replaced and host UI +
-    /// renderer callbacks are notified for a hot appearance update.
+    /// When the remote side is newer, the local state is replaced/persisted and
+    /// host UI + renderer callbacks are notified for a hot appearance update.
     pub fn apply_remote_reader_appearance(
         &self,
         remote: ReaderAppearanceDto,
     ) -> ReaderAppearanceDto {
         let remote_config = reader_api::dto_to_config(&remote);
-        let (winner, applied_remote) = match self.reader_appearance.lock() {
-            Ok(mut current) => {
-                let (winner, applied) =
-                    reader_api::merge_remote_appearance(&current, &remote_config);
-                if applied {
-                    *current = winner.clone();
-                }
-                (winner, applied)
-            }
-            Err(_) => (remote_config, true),
+        let current = self.load_config_from_store();
+        #[cfg(feature = "library")]
+        let (winner, applied_remote) = {
+            let merged =
+                vplib_sync::sync_payload::merge_appearance_lww(&current, &remote_config);
+            (merged.config, merged.applied_remote)
         };
+        #[cfg(not(feature = "library"))]
+        let (winner, applied_remote) =
+            reader_api::merge_remote_appearance(&current, &remote_config);
+        if applied_remote {
+            self.persist_config(&winner);
+            if let Ok(mut guard) = self.reader_appearance.lock() {
+                *guard = winner.clone();
+            }
+        }
         let dto = reader_api::config_to_dto(&winner);
         if applied_remote {
             self.emit_appearance_changed(dto.clone());
         }
         dto
+    }
+
+    /// Encodes the current appearance as a MessagePack `SyncPayload::Preferences`
+    /// frame ready for the LAN sync control stream. Returns an empty vector
+    /// when built without the `library` sync feature or on encode failure.
+    pub fn export_appearance_sync_payload(&self, device_id: String) -> Vec<u8> {
+        let config = self.load_config_from_store();
+        #[cfg(feature = "library")]
+        {
+            match vplib_sync::sync_payload::SyncPayload::preferences(device_id, config)
+                .encode_msgpack()
+            {
+                Ok(bytes) => return bytes,
+                Err(error) => {
+                    log::warn!("export_appearance_sync_payload failed: {error}");
+                    return Vec::new();
+                }
+            }
+        }
+        #[cfg(not(feature = "library"))]
+        {
+            let _ = (device_id, config);
+            Vec::new()
+        }
+    }
+
+    /// Decodes a `SyncPayload::Preferences` frame, merges its appearance with
+    /// Last-Write-Wins and persists/emits when the remote side wins.
+    pub fn apply_appearance_sync_payload(
+        &self,
+        device_id: String,
+        payload: Vec<u8>,
+    ) -> ReaderAppearanceDto {
+        #[cfg(feature = "library")]
+        {
+            match vplib_sync::sync_payload::SyncPayload::decode_msgpack(&payload) {
+                Ok(sync) => {
+                    if let Some(remote) = sync.appearance() {
+                        log::info!("appearance sync payload received from {device_id}");
+                        let dto = reader_api::config_to_dto(remote);
+                        return self.apply_remote_reader_appearance(dto);
+                    }
+                }
+                Err(error) => {
+                    log::warn!("apply_appearance_sync_payload decode failed: {error}");
+                }
+            }
+            self.get_reader_appearance()
+        }
+        #[cfg(not(feature = "library"))]
+        {
+            let _ = (device_id, payload);
+            self.get_reader_appearance()
+        }
     }
 
     pub fn paper_color_presets(&self) -> Vec<PaperColorPresetDto> {

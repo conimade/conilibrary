@@ -193,3 +193,133 @@ fn sync_payload_roundtrip_and_lww_merge() {
     assert_eq!(ab.config, ba.config);
     assert_eq!(ab.applied_remote, !ba.applied_remote);
 }
+
+#[test]
+fn open_shared_preserves_room_schema_version_and_appearance_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vplib_library.db");
+    {
+        let db = Database::open(&db_path).unwrap();
+        // Simulate an Android Room database already migrated to schema v2.
+        db.connection()
+            .execute_batch("PRAGMA user_version = 2;")
+            .unwrap();
+    }
+    let shared = Database::open_shared(&db_path).unwrap();
+    let version: i64 = shared
+        .connection()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2, "open_shared must not rewrite Room user_version");
+
+    let mut config = ReaderAppearanceConfig::default();
+    config.set_paper_color("#1E2022");
+    config.set_text_color("#E5DEC9");
+    config.updated_at_ms = 42;
+    save_reader_appearance(shared.connection(), &config).unwrap();
+    let loaded = load_reader_appearance(shared.connection()).unwrap();
+    assert_eq!(loaded.paper_color_hex, "#1E2022");
+    assert_eq!(loaded.text_color_hex, "#E5DEC9");
+
+    let other = Database::open_shared(&db_path).unwrap();
+    assert_eq!(load_reader_appearance(other.connection()).unwrap(), loaded);
+}
+
+#[test]
+fn ffi_runtime_persists_appearance_through_attached_sqlite() {
+    use vplib_ffi::VplibRuntime;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vplib_library.db");
+    let path_string = db_path.to_string_lossy().to_string();
+
+    let runtime = VplibRuntime::new();
+    assert!(runtime.attach_database(path_string.clone()));
+    let mut edited = runtime.get_reader_appearance();
+    edited.paper_color_preset = None;
+    edited.paper_color_hex = "#1E2022".to_string();
+    edited.text_color_preset = None;
+    edited.text_color_hex = "#E5DEC9".to_string();
+    edited.paper_texture_id = "laid".to_string();
+    edited.texture_intensity = 0.65;
+    edited.texture_scale = 1.5;
+    let saved = runtime.update_reader_appearance(edited);
+    assert_eq!(saved.paper_color_hex, "#1E2022");
+    assert_eq!(saved.text_color_hex, "#E5DEC9");
+    assert_eq!(saved.paper_texture_id, "laid");
+    drop(runtime);
+
+    // New process/runtime instance attaches the same DB and sees persisted state.
+    let reopened = VplibRuntime::new();
+    assert!(reopened.attach_database(path_string.clone()));
+    let loaded = reopened.get_reader_appearance();
+    assert_eq!(loaded.paper_color_hex, "#1E2022");
+    assert_eq!(loaded.text_color_hex, "#E5DEC9");
+    assert_eq!(loaded.paper_texture_id, "laid");
+    assert!((loaded.texture_intensity - 0.65f32 as f64).abs() < 1e-6);
+    assert!((loaded.texture_scale - 1.5).abs() < 1e-6);
+
+    let direct = Database::open_shared(&db_path).unwrap();
+    let stored = load_reader_appearance(direct.connection()).unwrap();
+    assert_eq!(stored.paper_color_hex, "#1E2022");
+    assert_eq!(stored.text_color_hex, "#E5DEC9");
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn ffi_appearance_sync_payload_merges_lww_and_persists() {
+    use vplib_ffi::VplibRuntime;
+
+    let dir = tempfile::tempdir().unwrap();
+    let phone_path = dir.path().join("phone.db").to_string_lossy().to_string();
+    let desktop_path = dir.path().join("desktop.db").to_string_lossy().to_string();
+
+    let phone = VplibRuntime::new();
+    assert!(phone.attach_database(phone_path.clone()));
+    let mut phone_cfg = phone.get_reader_appearance();
+    phone_cfg.paper_color_hex = "#1E2022".to_string();
+    phone_cfg.paper_color_preset = None;
+    phone_cfg.text_color_hex = "#C8CCD0".to_string();
+    phone_cfg.text_color_preset = None;
+    phone_cfg.paper_texture_id = "linen".to_string();
+    let phone_saved = phone.update_reader_appearance(phone_cfg);
+    let old_frame = phone.export_appearance_sync_payload("android-phone".to_string());
+    assert!(!old_frame.is_empty());
+
+    let desktop = VplibRuntime::new();
+    assert!(desktop.attach_database(desktop_path.clone()));
+    let applied = desktop.apply_appearance_sync_payload("android-phone".to_string(), old_frame.clone());
+    assert_eq!(applied.paper_color_hex, "#1E2022");
+    assert_eq!(applied.text_color_hex, "#C8CCD0");
+    assert_eq!(applied.paper_texture_id, "linen");
+
+    // Desktop now makes a newer local edit, then the stale phone frame arrives.
+    let mut desktop_cfg = desktop.get_reader_appearance();
+    desktop_cfg.paper_color_hex = "#F3E9D2".to_string();
+    desktop_cfg.paper_color_preset = None;
+    desktop_cfg.text_color_hex = "#3B2E22".to_string();
+    desktop_cfg.text_color_preset = None;
+    desktop_cfg.updated_at_ms = phone_saved.updated_at_ms.saturating_add(10_000);
+    let desktop_saved = desktop.update_reader_appearance(desktop_cfg);
+    let after_stale = desktop.apply_appearance_sync_payload("android-phone".to_string(), old_frame);
+    assert_eq!(after_stale.paper_color_hex, "#F3E9D2");
+    assert_eq!(after_stale.text_color_hex, "#3B2E22");
+    assert!(desktop_saved.updated_at_ms >= after_stale.updated_at_ms);
+
+    // Export desktop's newer state and apply it back to the phone.
+    let new_frame = desktop.export_appearance_sync_payload("windows-desktop".to_string());
+    let phone_merged = phone.apply_appearance_sync_payload("windows-desktop".to_string(), new_frame);
+    assert_eq!(phone_merged.paper_color_hex, "#F3E9D2");
+    assert_eq!(phone_merged.text_color_hex, "#3B2E22");
+
+    drop(phone);
+    let phone_db = Database::open_shared(&phone_path).unwrap();
+    let persisted = load_reader_appearance(phone_db.connection()).unwrap();
+    assert_eq!(persisted.paper_color_hex, "#F3E9D2");
+    assert_eq!(persisted.text_color_hex, "#3B2E22");
+
+    // Malformed payload is a no-op and keeps the local config intact.
+    let fallback = desktop.apply_appearance_sync_payload("broken".to_string(), vec![0xFF, 0x00, 0x13]);
+    assert_eq!(fallback.paper_color_hex, "#F3E9D2");
+    assert_eq!(fallback.text_color_hex, "#3B2E22");
+}

@@ -342,9 +342,12 @@ class ReaderActivity : ComponentActivity() {
                 System.setProperty("uniffi.component.vplib.libraryOverride", "vplib_reader")
                 VplibRuntime().also { runtime ->
                     runtimeCallbackHandle = runtime.registerEventCallback(eventBus.asRustCallback())
+                    val dbPath = context.applicationContext
+                        .getDatabasePath(AppDatabase.DATABASE_NAME).absolutePath
+                    val attached = runCatching { runtime.attachDatabase(dbPath) }.getOrDefault(false)
                     Log.i(
                         "VplibRuntime",
-                        "ConiReader initialized api_version=${runtime.apiVersion()} callback=$runtimeCallbackHandle",
+                        "ConiReader initialized api_version=${runtime.apiVersion()} callback=$runtimeCallbackHandle appearance_db=$attached",
                     )
                 }
             }.onFailure { error ->
@@ -473,6 +476,7 @@ private fun ReaderOnlyHost(
                     showCodeLineNumbers = showCodeLineNumbers,
                 )
             },
+            runtime = viewModel.runtime,
         )
     } else {
         val recent = remember(state.books) {

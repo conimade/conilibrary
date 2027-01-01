@@ -274,9 +274,12 @@ class MainActivity : ComponentActivity() {
                 )
                 VplibRuntime().also { runtime ->
                     runtimeCallbackHandle = runtime.registerEventCallback(eventBus.asRustCallback())
+                    val dbPath = context.applicationContext
+                        .getDatabasePath(AppDatabase.DATABASE_NAME).absolutePath
+                    val attached = runCatching { runtime.attachDatabase(dbPath) }.getOrDefault(false)
                     Log.i(
                         "VplibRuntime",
-                        "initialized api_version=${runtime.apiVersion()} callback=$runtimeCallbackHandle",
+                        "initialized api_version=${runtime.apiVersion()} callback=$runtimeCallbackHandle appearance_db=$attached",
                     )
                 }
             }.onFailure { error ->

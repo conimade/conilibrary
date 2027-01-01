@@ -63,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -70,6 +71,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
@@ -109,10 +111,16 @@ import com.vplib.data.parser.ReaderFontStore
 import com.vplib.ui.library3d.UserActivityNotifier
 import com.vplib.data.parser.ReaderPage
 import com.vplib.data.parser.ReaderTextAlign
+import com.vplib.reader.ReaderAppearanceBridge
+import com.vplib.ui.appearance.AppearanceBottomSheet
+import com.vplib.ui.appearance.AppearanceStore
+import com.vplib.ui.appearance.parseHex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.vplib.ReaderAppearanceDto
 import uniffi.vplib.TextSelectionDto
+import uniffi.vplib.VplibRuntimeInterface
 
 /** Parchment reading palette used by the L3 reader page renderer. */
 val READER_PARCHMENT = Color(0xFFF3E7D3)
@@ -157,6 +165,7 @@ private enum class ReaderSettingsPage(val label: String, val tag: String) {
     FONT("字体", "font"),
     IMPORT_FONT("导入字体", "import_font"),
     CODE("代码", "code"),
+    APPEARANCE("外观", "appearance"),
 }
 
 /**
@@ -187,6 +196,7 @@ fun ReaderContentScreen(
         codeBlockWrap: Boolean,
         showCodeLineNumbers: Boolean,
     ) -> Unit)? = null,
+    runtime: VplibRuntimeInterface? = null,
 ) {
     val changePage by rememberUpdatedState(onPageChange)
     val notifyTextSelected by rememberUpdatedState(onTextSelected)
@@ -211,6 +221,36 @@ fun ReaderContentScreen(
 
     val context = LocalContext.current
     val fontStore = remember(context) { ReaderFontStore(context) }
+    val appearanceBridge = remember(runtime) { runtime?.let { ReaderAppearanceBridge(it) } }
+    val appearanceStore = remember(context, appearanceBridge) {
+        AppearanceStore(context, appearanceBridge)
+    }
+    var appearance by remember(appearanceStore) {
+        mutableStateOf(
+            runCatching { appearanceStore.load() }
+                .getOrElse { ReaderAppearanceBridge.default() },
+        )
+    }
+    DisposableEffect(appearanceBridge) {
+        val handle = appearanceBridge?.let { bridge ->
+            runCatching { bridge.observe { updated -> appearance = updated } }.getOrNull()
+        }
+        onDispose {
+            if (handle != null) {
+                runCatching { appearanceBridge?.stopObserving(handle) }
+            }
+        }
+    }
+    val paperColor = parseHex(appearance.paperColorHex) ?: READER_PARCHMENT
+    val inkColor = parseHex(appearance.textColorHex) ?: READER_INK
+    val textureId = appearance.paperTextureId
+    val textureIntensity = appearance.textureIntensity.toFloat()
+    val textureScale = appearance.textureScale.toFloat()
+    var showAppearanceSheet by remember { mutableStateOf(false) }
+    fun updateAppearance(config: ReaderAppearanceDto) {
+        val saved = runCatching { appearanceStore.save(config) }.getOrElse { config }
+        appearance = saved
+    }
     val scope = rememberCoroutineScope()
     var fontSizeSp by remember { mutableStateOf(fontStore.loadFontSizeSp()) }
     var selectedFontId by remember { mutableStateOf(fontStore.loadFontId()) }
@@ -374,7 +414,10 @@ fun ReaderContentScreen(
         modifier = modifier
             .fillMaxSize()
             .clipToBounds()
-            .background(READER_PARCHMENT)
+            .drawBehind {
+                drawRect(paperColor)
+                drawPaperTexture(textureId, textureIntensity, textureScale)
+            }
             .testTag("reader_content_page")
             .pointerInput(safeIndex, pages.size, showMenu, leftPlacements, rightPlacements) {
                 awaitEachGesture {
@@ -692,7 +735,7 @@ fun ReaderContentScreen(
                             Spacer(Modifier.height(12.dp))
                             Text(
                                 text = "正在排版正文…",
-                                color = READER_INK,
+                                color = inkColor,
                                 fontSize = 15.sp,
                                 modifier = Modifier.testTag("reader_loading_text"),
                             )
@@ -705,7 +748,7 @@ fun ReaderContentScreen(
                         ) {
                             Text(
                                 text = "无法打开正文",
-                                color = READER_INK,
+                                color = inkColor,
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -733,6 +776,8 @@ fun ReaderContentScreen(
                                         topBlankLines = topBlankLines,
                                         bottomBlankLines = bottomBlankLines,
                                         availableWidthPx = availableWidthPx,
+                                        inkColor = inkColor,
+                                        paperColor = paperColor,
                                     )
                                 }
                                 Canvas(
@@ -766,6 +811,8 @@ fun ReaderContentScreen(
                                         topBlankLines = topBlankLines,
                                         bottomBlankLines = bottomBlankLines,
                                         availableWidthPx = availableWidthPx,
+                                        inkColor = inkColor,
+                                        paperColor = paperColor,
                                     )
                                 }
                             }
@@ -780,6 +827,8 @@ fun ReaderContentScreen(
                                 topBlankLines = topBlankLines,
                                 bottomBlankLines = bottomBlankLines,
                                 availableWidthPx = availableWidthPx,
+                                inkColor = inkColor,
+                                paperColor = paperColor,
                             )
                         }
                     }
@@ -898,7 +947,7 @@ fun ReaderContentScreen(
                     ) {
                         Text(
                             text = "目录索引",
-                            color = READER_INK,
+                            color = inkColor,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.testTag("reader_index_title"),
@@ -956,7 +1005,7 @@ fun ReaderContentScreen(
                                 ) {
                                     Text(
                                         text = entry.title,
-                                        color = READER_INK,
+                                        color = inkColor,
                                         fontSize = 15.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -990,7 +1039,7 @@ fun ReaderContentScreen(
                         }
                         Text(
                             text = "阅读设置",
-                            color = READER_INK,
+                            color = inkColor,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.testTag("reader_settings_title"),
@@ -1023,7 +1072,7 @@ fun ReaderContentScreen(
                         ) {
                             Text(
                                 text = page.label,
-                                color = if (selected) READER_INK else Color(0xFF9A8468),
+                                color = if (selected) inkColor else Color(0xFF9A8468),
                                 fontSize = 15.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             )
@@ -1041,7 +1090,7 @@ fun ReaderContentScreen(
                         ) {
                             Text(
                                 text = "字号",
-                                color = READER_INK,
+                                color = inkColor,
                                 fontSize = 15.sp,
                                 modifier = Modifier.padding(end = 12.dp),
                             )
@@ -1059,7 +1108,7 @@ fun ReaderContentScreen(
                             }
                             Text(
                                 text = "${fontSizeSp}sp",
-                                color = READER_INK,
+                                color = inkColor,
                                 fontSize = 16.sp,
                                 modifier = Modifier
                                     .padding(horizontal = 8.dp)
@@ -1093,7 +1142,7 @@ fun ReaderContentScreen(
                         ) {
                             Text(
                                 text = "顶部留白",
-                                color = READER_INK,
+                                color = inkColor,
                                 fontSize = 15.sp,
                                 modifier = Modifier.padding(end = 12.dp),
                             )
@@ -1112,7 +1161,7 @@ fun ReaderContentScreen(
                             }
                             Text(
                                 text = "${topBlankLines} 行",
-                                color = READER_INK,
+                                color = inkColor,
                                 fontSize = 16.sp,
                                 modifier = Modifier
                                     .padding(horizontal = 8.dp)
@@ -1138,7 +1187,7 @@ fun ReaderContentScreen(
                         ) {
                             Text(
                                 text = "底部留白",
-                                color = READER_INK,
+                                color = inkColor,
                                 fontSize = 15.sp,
                                 modifier = Modifier.padding(end = 12.dp),
                             )
@@ -1158,7 +1207,7 @@ fun ReaderContentScreen(
                             }
                             Text(
                                 text = "${bottomBlankLines} 行",
-                                color = READER_INK,
+                                color = inkColor,
                                 fontSize = 16.sp,
                                 modifier = Modifier
                                     .padding(horizontal = 8.dp)
@@ -1183,7 +1232,7 @@ fun ReaderContentScreen(
                     ReaderSettingsPage.FONT -> {
                         Text(
                             text = "字体",
-                            color = READER_INK,
+                            color = inkColor,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -1217,7 +1266,7 @@ fun ReaderContentScreen(
                                     ) {
                                         Text(
                                             text = option.label,
-                                            color = READER_INK,
+                                            color = inkColor,
                                             fontFamily = previewFamily,
                                             fontSize = 17.sp,
                                         )
@@ -1238,7 +1287,7 @@ fun ReaderContentScreen(
                     ReaderSettingsPage.IMPORT_FONT -> {
                         Text(
                             text = "导入字体",
-                            color = READER_INK,
+                            color = inkColor,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -1286,7 +1335,7 @@ fun ReaderContentScreen(
                     ReaderSettingsPage.CODE -> {
                         Text(
                             text = "代码显示",
-                            color = READER_INK,
+                            color = inkColor,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -1299,7 +1348,7 @@ fun ReaderContentScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "代码块折行 / 横向滚动",
-                                    color = READER_INK,
+                                    color = inkColor,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -1328,7 +1377,7 @@ fun ReaderContentScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "显示代码行号",
-                                    color = READER_INK,
+                                    color = inkColor,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -1347,6 +1396,45 @@ fun ReaderContentScreen(
                                     Log.i(READER_LOG_TAG, "VplibReader: show_code_line_numbers=$checked")
                                 },
                                 modifier = Modifier.testTag("reader_code_line_numbers_switch"),
+                            )
+                        }
+                    }
+
+                    ReaderSettingsPage.APPEARANCE -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(520.dp)
+                                .testTag("reader_appearance_panel"),
+                        ) {
+                            AppearanceBottomSheet(
+                                config = appearance,
+                                onConfigChange = { updated -> updateAppearance(updated) },
+                                onDismissRequest = {},
+                                previewContent = {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(paperColor)
+                                            .padding(20.dp),
+                                    ) {
+                                        Text(
+                                            text = bookTitle.ifBlank { "阅读预览" },
+                                            color = inkColor,
+                                            fontSize = 17.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = pages.getOrNull(safeIndex)?.text
+                                                ?.take(120)
+                                                ?: "纸色、文字颜色与纸纹会实时应用到正文页面。",
+                                            color = inkColor,
+                                            fontSize = 14.sp,
+                                            lineHeight = 22.sp,
+                                        )
+                                    }
+                                },
                             )
                         }
                     }
@@ -1388,6 +1476,8 @@ private fun ReaderPageBlocks(
     topBlankLines: Int,
     bottomBlankLines: Int,
     availableWidthPx: Float,
+    inkColor: Color,
+    paperColor: Color,
 ) {
     val density = LocalDensity.current
     val pageSegments = remember(page, codeBlockWrap, showCodeLineNumbers) {
@@ -1410,6 +1500,8 @@ private fun ReaderPageBlocks(
                 fontSizeSp = fontSizeSp.toFloat(),
                 codeBlockWrap = codeBlockWrap,
                 placements = placements,
+                inkColor = inkColor,
+                paperColor = paperColor,
             )
         } else {
             pageSegments.forEachIndexed { segmentIndex, segment ->
@@ -1419,7 +1511,7 @@ private fun ReaderPageBlocks(
                         val key = "prose_$segmentIndex"
                         Text(
                             text = prose,
-                            color = READER_INK,
+                            color = inkColor,
                             fontFamily = fontFamily,
                             fontSize = fontSizeSp.sp,
                             lineHeight = (fontSizeSp * READER_LINE_HEIGHT_MULTIPLIER).sp,
@@ -1453,6 +1545,8 @@ private fun ReaderPageBlocks(
                             showLineNumbers = showCodeLineNumbers,
                             registry = placements,
                             keyPrefix = "code_$segmentIndex",
+                            inkColor = inkColor,
+                            paperColor = paperColor,
                         )
                     }
                 }
@@ -1471,12 +1565,14 @@ private fun ReaderCodeBlockView(
     showLineNumbers: Boolean,
     registry: ReaderTextPlacementRegistry,
     keyPrefix: String,
+    inkColor: Color,
+    paperColor: Color,
 ) {
     val density = LocalDensity.current
     val gutterDp = with(density) { layout.gutterWidthPx.toDp() }
     val codeLineHeight = (fontSizeSp * 1.45f).sp
-    val codeBackground = Color(0xFFEDE0CB)
-    val numberColor = Color(0xFF8A735A)
+    val codeBackground = androidx.compose.ui.graphics.lerp(paperColor, inkColor, 0.06f)
+    val numberColor = androidx.compose.ui.graphics.lerp(inkColor, paperColor, 0.45f)
     val horizontalScroll = rememberScrollState()
 
     Column(
@@ -1516,7 +1612,7 @@ private fun ReaderCodeBlockView(
                     }
                     Text(
                         text = line.text.ifEmpty { " " },
-                        color = READER_INK,
+                        color = inkColor,
                         fontFamily = FontFamily.Monospace,
                         fontSize = fontSizeSp.sp,
                         lineHeight = codeLineHeight,
@@ -1574,7 +1670,7 @@ private fun ReaderCodeBlockView(
                             val lineKey = "${keyPrefix}_line_$index"
                             Text(
                                 text = line.text.ifEmpty { " " },
-                                color = READER_INK,
+                                color = inkColor,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = fontSizeSp.sp,
                                 lineHeight = codeLineHeight,
@@ -1759,6 +1855,8 @@ private fun ReaderBlocksContent(
     fontSizeSp: Float,
     codeBlockWrap: Boolean,
     placements: ReaderTextPlacementRegistry,
+    inkColor: Color,
+    paperColor: Color,
 ) {
     val density = LocalDensity.current
     var charCursor = 0
@@ -1773,7 +1871,7 @@ private fun ReaderBlocksContent(
                         .fillMaxWidth()
                         .padding(vertical = 10.dp)
                         .height(1.dp)
-                        .background(Color(0x557A5230)),
+                        .background(inkColor.copy(alpha = 0.25f)),
                 )
             }
             "image" -> {
@@ -1781,6 +1879,7 @@ private fun ReaderBlocksContent(
                     block = block,
                     fontSizeSp = fontSizeSp,
                     fontFamily = fontFamily,
+                    inkColor = inkColor,
                 )
             }
             else -> {
@@ -1789,7 +1888,7 @@ private fun ReaderBlocksContent(
                 val annotated = buildAnnotatedString {
                     block.spans.forEach { span ->
                         val spanColor = if (span.colorHex.isNotBlank()) {
-                            readerColor(span.colorHex, READER_INK)
+                            readerColor(span.colorHex, inkColor)
                         } else {
                             Color.Unspecified
                         }
@@ -1838,7 +1937,10 @@ private fun ReaderBlocksContent(
                 if (isCode) {
                     textModifier = textModifier
                         .padding(top = topPadding)
-                        .background(Color(0xFFE9DFCF), RoundedCornerShape(6.dp))
+                        .background(
+                            androidx.compose.ui.graphics.lerp(paperColor, inkColor, 0.06f),
+                            RoundedCornerShape(6.dp),
+                        )
                         .padding(
                             start = padStart,
                             top = padTop,
@@ -1855,7 +1957,7 @@ private fun ReaderBlocksContent(
                 } else if (isBlockquote) {
                     textModifier = textModifier
                         .padding(top = topPadding, bottom = bottomPadding)
-                        .background(Color(0x147A5230), RoundedCornerShape(2.dp))
+                        .background(inkColor.copy(alpha = 0.07f), RoundedCornerShape(2.dp))
                         .padding(
                             start = borderLeft + padStart,
                             top = padTop,
@@ -1889,7 +1991,7 @@ private fun ReaderBlocksContent(
                     softWrap = true,
                     overflow = TextOverflow.Visible,
                     style = TextStyle(
-                        color = READER_INK,
+                        color = inkColor,
                         fontFamily = if (isCode) FontFamily.Monospace else fontFamily,
                         fontSize = blockFontSizeSp.sp,
                         lineHeight = (blockFontSizeSp * READER_LINE_HEIGHT_MULTIPLIER).sp,
@@ -1925,6 +2027,7 @@ private fun ReaderImageBlock(
     block: ReaderBlock,
     fontSizeSp: Float,
     fontFamily: FontFamily,
+    inkColor: Color,
 ) {
     val density = LocalDensity.current
     val topPadding = with(density) { (fontSizeSp * block.marginTopEm).sp.toDp() }
@@ -1957,7 +2060,7 @@ private fun ReaderImageBlock(
     } else {
         Text(
             text = block.text,
-            color = READER_INK,
+            color = inkColor,
             fontFamily = fontFamily,
             fontSize = fontSizeSp.sp,
             lineHeight = (fontSizeSp * READER_LINE_HEIGHT_MULTIPLIER).sp,
@@ -1974,5 +2077,64 @@ private fun readerColor(hex: String, fallback: Color): Color {
     if (raw.length != 6) return fallback
     val value = raw.toLongOrNull(16) ?: return fallback
     return Color(0xFF000000L or value)
+}
+
+/**
+ * Procedural paper-grain overlay for the Android reader page. Mirrors the
+ * neutral grain texture baked on Windows (`PaperTextureId` + intensity + scale)
+ * without shipping bitmap assets: a deterministic seeded pattern of faint
+ * fibers/dots tiled across the page, blended over the paper color.
+ */
+private fun DrawScope.drawPaperTexture(
+    textureId: String,
+    intensity: Float,
+    scale: Float,
+) {
+    if (intensity <= 0.001f || textureId == "none") return
+    val clampedIntensity = intensity.coerceIn(0f, 1f)
+    val clampedScale = scale.coerceIn(0.5f, 3f)
+    val tile = 96f * clampedScale
+    val cols = ((size.width + tile - 1f) / tile).toInt().coerceAtLeast(1).coerceAtMost(64)
+    val rows = ((size.height + tile - 1f) / tile).toInt().coerceAtLeast(1).coerceAtMost(96)
+    val seedBase = when (textureId) {
+        "linen" -> 131
+        "parchment" -> 733
+        "rice_paper", "rice" -> 977
+        "sand", "kraft" -> 1571
+        else -> 17
+    }
+    val lightAlpha = clampedIntensity * 0.10f
+    val darkAlpha = clampedIntensity * 0.08f
+    for (row in 0 until rows) {
+        for (col in 0 until cols) {
+            val h = (seedBase * 31 + row * 73856093 + col * 19349663) xor (row shl 16)
+            val jitterX = ((h ushr 3) and 0xFF) / 255f
+            val jitterY = ((h ushr 11) and 0xFF) / 255f
+            val tone = ((h ushr 19) and 0x1) == 1
+            val x = col * tile + jitterX * tile
+            val y = row * tile + jitterY * tile
+            val len = tile * (0.10f + (((h ushr 5) and 0xF) / 15f) * 0.16f)
+            val isFiber = ((h ushr 23) and 0x3) != 0
+            val color = if (tone) {
+                Color.White.copy(alpha = lightAlpha)
+            } else {
+                Color.Black.copy(alpha = darkAlpha)
+            }
+            if (isFiber) {
+                drawLine(
+                    color = color,
+                    start = Offset(x, y),
+                    end = Offset(x + len, y + len * 0.25f),
+                    strokeWidth = 1.2f,
+                )
+            } else {
+                drawCircle(
+                    color = color,
+                    radius = 1.4f,
+                    center = Offset(x, y),
+                )
+            }
+        }
+    }
 }
 

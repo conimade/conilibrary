@@ -149,6 +149,22 @@ impl Database {
         Ok(Self { conn, path })
     }
 
+    /// Open an existing shared database (for example Android Room's
+    /// `vplib_library.db`) without running the desktop V2 schema bootstrap or
+    /// touching `PRAGMA user_version`. Only concurrency pragmas are applied so
+    /// the host app's own migration chain stays authoritative (AGENTS.md 1.1).
+    pub fn open_shared(path: impl AsRef<Path>) -> CommonResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(io_err)?;
+            }
+        }
+        let conn = Connection::open(&path).map_err(db_err)?;
+        configure_connection(&conn)?;
+        Ok(Self { conn, path })
+    }
+
     /// Open the default shared V2 database, first migrating a legacy V1 DB
     /// losslessly when present and the V2 DB does not yet exist.
     pub fn open_default() -> CommonResult<Self> {

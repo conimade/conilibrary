@@ -113,6 +113,15 @@ class LibraryViewModelTest {
             remote: uniffi.vplib.ReaderAppearanceDto,
         ): uniffi.vplib.ReaderAppearanceDto = error("unused in test")
 
+        override fun applyAppearanceSyncPayload(
+            deviceId: String,
+            payload: ByteArray,
+        ): uniffi.vplib.ReaderAppearanceDto = error("unused in test")
+
+        override fun attachDatabase(dbPath: String): Boolean = false
+
+        override fun exportAppearanceSyncPayload(deviceId: String): ByteArray = ByteArray(0)
+
         override fun checkAppearanceContrast(
             paperHex: String,
             textHex: String,

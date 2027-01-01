@@ -830,6 +830,12 @@ internal open class UniffiVTableCallbackInterfaceLibraryEventCallback(
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -859,15 +865,21 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_vplib_ffi_fn_method_vplibruntime_api_version(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_apply_appearance_sync_payload(`ptr`: Pointer,`deviceId`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_vplib_ffi_fn_method_vplibruntime_apply_incremental_sync(`ptr`: Pointer,`bookIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_vplib_ffi_fn_method_vplibruntime_apply_remote_reader_appearance(`ptr`: Pointer,`remote`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_attach_database(`ptr`: Pointer,`dbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_vplib_ffi_fn_method_vplibruntime_check_appearance_contrast(`ptr`: Pointer,`paperHex`: RustBuffer.ByValue,`textHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_vplib_ffi_fn_method_vplibruntime_classify_books_batch(`ptr`: Pointer,`inputs`: RustBuffer.ByValue,`modelDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_vplib_ffi_fn_method_vplibruntime_current_reader_theme(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_vplib_ffi_fn_method_vplibruntime_export_appearance_sync_payload(`ptr`: Pointer,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_vplib_ffi_fn_method_vplibruntime_get_reader_appearance(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1019,15 +1031,21 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_api_version(
     ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_apply_appearance_sync_payload(
+    ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_apply_incremental_sync(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_apply_remote_reader_appearance(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_attach_database(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_check_appearance_contrast(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_classify_books_batch(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_current_reader_theme(
+    ): Short
+    fun uniffi_vplib_ffi_checksum_method_vplibruntime_export_appearance_sync_payload(
     ): Short
     fun uniffi_vplib_ffi_checksum_method_vplibruntime_get_reader_appearance(
     ): Short
@@ -1095,10 +1113,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_api_version() != 41756.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_apply_appearance_sync_payload() != 45210.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_apply_incremental_sync() != 56090.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_apply_remote_reader_appearance() != 22934.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_attach_database() != 11801.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_check_appearance_contrast() != 21861.toShort()) {
@@ -1108,6 +1132,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_current_reader_theme() != 11419.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_export_appearance_sync_payload() != 8079.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_vplib_ffi_checksum_method_vplibruntime_get_reader_appearance() != 12419.toShort()) {
@@ -1606,15 +1633,21 @@ public interface VplibRuntimeInterface {
     
     fun `apiVersion`(): kotlin.String
     
+    fun `applyAppearanceSyncPayload`(`deviceId`: kotlin.String, `payload`: kotlin.ByteArray): ReaderAppearanceDto
+    
     fun `applyIncrementalSync`(`bookIds`: List<kotlin.ULong>)
     
     fun `applyRemoteReaderAppearance`(`remote`: ReaderAppearanceDto): ReaderAppearanceDto
+    
+    fun `attachDatabase`(`dbPath`: kotlin.String): kotlin.Boolean
     
     fun `checkAppearanceContrast`(`paperHex`: kotlin.String, `textHex`: kotlin.String): AppearanceContrastReportDto
     
     fun `classifyBooksBatch`(`inputs`: List<BookClassificationInputDto>, `modelDir`: kotlin.String?): List<BookClassificationResultDto>
     
     fun `currentReaderTheme`(): ReaderThemeDto
+    
+    fun `exportAppearanceSyncPayload`(`deviceId`: kotlin.String): kotlin.ByteArray
     
     fun `getReaderAppearance`(): ReaderAppearanceDto
     
@@ -1751,6 +1784,18 @@ open class VplibRuntime: Disposable, AutoCloseable, VplibRuntimeInterface {
     }
     
 
+    override fun `applyAppearanceSyncPayload`(`deviceId`: kotlin.String, `payload`: kotlin.ByteArray): ReaderAppearanceDto {
+            return FfiConverterTypeReaderAppearanceDto.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_apply_appearance_sync_payload(
+        it, FfiConverterString.lower(`deviceId`),FfiConverterByteArray.lower(`payload`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `applyIncrementalSync`(`bookIds`: List<kotlin.ULong>)
         = 
     callWithPointer {
@@ -1768,6 +1813,18 @@ open class VplibRuntime: Disposable, AutoCloseable, VplibRuntimeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_apply_remote_reader_appearance(
         it, FfiConverterTypeReaderAppearanceDto.lower(`remote`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `attachDatabase`(`dbPath`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_attach_database(
+        it, FfiConverterString.lower(`dbPath`),_status)
 }
     }
     )
@@ -1804,6 +1861,18 @@ open class VplibRuntime: Disposable, AutoCloseable, VplibRuntimeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_current_reader_theme(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `exportAppearanceSyncPayload`(`deviceId`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_vplib_ffi_fn_method_vplibruntime_export_appearance_sync_payload(
+        it, FfiConverterString.lower(`deviceId`),_status)
 }
     }
     )

@@ -1,4 +1,4 @@
-package com.conimade.conireader.ui.settings
+package com.vplib.ui.appearance
 
 import android.content.Context
 import android.content.Intent
@@ -883,35 +883,41 @@ internal fun pushHistory(history: List<String>, hex: String): List<String> {
 // ---------------------------------------------------------------------------
 
 /**
- * Persists the appearance config in SharedPreferences (JSON) and pushes local
- * edits / remote LAN-sync arrivals through [ReaderAppearanceBridge].
+ * Persists the appearance config. When a [ReaderAppearanceBridge] backed by
+ * the Rust FFI runtime is available, SQLite (`reader_preferences`) is the
+ * single source of truth and SharedPreferences is never dual-written; the
+ * SharedPreferences JSON path remains only as an offline fallback when the
+ * native runtime could not be loaded.
  */
 class AppearanceStore(context: Context, private val bridge: ReaderAppearanceBridge? = null) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): ReaderAppearanceDto {
-        val raw = prefs.getString(KEY_CONFIG, null)
-        if (raw != null) {
-            return runCatching { decode(JSONObject(raw)) }.getOrNull()
-                ?: bridge?.current()
-                ?: ReaderAppearanceBridge.default()
-        }
-        val current = bridge?.current() ?: ReaderAppearanceBridge.default()
-        prefs.edit().putString(KEY_CONFIG, encode(current)).apply()
-        return current
+        bridge?.let { b -> runCatching { b.current() }.getOrNull() }?.let { return it }
+        return loadFromPrefs()
     }
 
     fun save(config: ReaderAppearanceDto): ReaderAppearanceDto {
-        val updated = bridge?.update(config) ?: config
-        prefs.edit().putString(KEY_CONFIG, encode(updated)).apply()
-        return updated
+        bridge?.let { b -> runCatching { b.update(config) }.getOrNull() }?.let { return it }
+        prefs.edit().putString(KEY_CONFIG, encode(config)).apply()
+        return config
     }
 
     fun applyRemote(remote: ReaderAppearanceDto): ReaderAppearanceDto {
-        val merged = bridge?.applyRemote(remote) ?: remote
-        prefs.edit().putString(KEY_CONFIG, encode(merged)).apply()
-        return merged
+        bridge?.let { b -> runCatching { b.applyRemote(remote) }.getOrNull() }?.let { return it }
+        prefs.edit().putString(KEY_CONFIG, encode(remote)).apply()
+        return remote
+    }
+
+    private fun loadFromPrefs(): ReaderAppearanceDto {
+        val raw = prefs.getString(KEY_CONFIG, null)
+        if (raw != null) {
+            runCatching { decode(JSONObject(raw)) }.getOrNull()?.let { return it }
+        }
+        val current = ReaderAppearanceBridge.default()
+        prefs.edit().putString(KEY_CONFIG, encode(current)).apply()
+        return current
     }
 
     companion object {

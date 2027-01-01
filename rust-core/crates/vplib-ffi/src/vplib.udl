@@ -283,9 +283,12 @@ interface VplibRuntime {
         sequence<BookClassificationInputDto> inputs,
         string? model_dir
     );
+    boolean attach_database(string db_path);
     ReaderAppearanceDto get_reader_appearance();
     ReaderAppearanceDto update_reader_appearance(ReaderAppearanceDto config);
     ReaderAppearanceDto apply_remote_reader_appearance(ReaderAppearanceDto remote);
+    bytes export_appearance_sync_payload(string device_id);
+    ReaderAppearanceDto apply_appearance_sync_payload(string device_id, bytes payload);
     sequence<PaperColorPresetDto> paper_color_presets();
     sequence<TextColorPresetDto> text_color_presets();
     sequence<QuickAppearancePresetDto> quick_appearance_presets();

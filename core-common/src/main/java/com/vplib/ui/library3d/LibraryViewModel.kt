@@ -245,7 +245,7 @@ internal fun BookEntity.toLibraryBook(): LibraryBook = LibraryBook(
  */
 class LibraryViewModel(
     private val database: AppDatabase,
-    private val runtime: VplibRuntimeInterface? = null,
+    val runtime: VplibRuntimeInterface? = null,
     private val eventBus: LibraryEventBus? = null,
     private val deviceId: String = DEFAULT_LOCAL_DEVICE_ID,
     private val clock: () -> Long = { System.currentTimeMillis() },
@@ -1230,6 +1230,7 @@ fun LibraryViewModelHost(
                                 showCodeLineNumbers = showCodeLineNumbers,
                             )
                         },
+                        runtime = runtime,
                     )
                 }
                 ReaderOverlayHost(

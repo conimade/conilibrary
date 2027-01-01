@@ -623,6 +623,10 @@ pub struct ReaderHud {
     reader_cache_dir: PathBuf,
     /// GPU textures for decoded EPUB images keyed like `ReaderSession::image_sources`.
     image_textures: std::collections::HashMap<String, egui::TextureHandle>,
+    /// Tiled paper texture overlay for the active appearance config. The cache
+    /// key includes the texture id and quantized intensity so changing either
+    /// forces a rebuild while sibling color edits reuse the uploaded texture.
+    paper_texture: Option<(String, egui::TextureHandle)>,
     /// Pointer press origin and drag flag used to distinguish page-turn clicks
     /// from text-selection drags in L3.
     press_origin: Option<[f32; 2]>,
@@ -663,6 +667,7 @@ pub struct ReaderOpenContext {
     reader_cache_dir: PathBuf,
     viewport: [f32; 2],
     settings: ReaderSettings,
+    appearance: vplib_common::config::ReaderAppearanceConfig,
 }
 
 /// Parses and paginates a book from a [`ReaderOpenContext`]. This is pure CPU
@@ -677,6 +682,7 @@ pub fn build_reader_session(context: ReaderOpenContext) -> Result<ReaderSession,
         reader_cache_dir,
         viewport,
         settings,
+        appearance,
     } = context;
     let (path, format) = find_managed_book(&books_dir, &book.content_hash).ok_or_else(|| {
         ReaderError::Message(format!(
@@ -774,7 +780,7 @@ pub fn build_reader_session(context: ReaderOpenContext) -> Result<ReaderSession,
         book: book_arc,
         paginator,
         layout,
-        theme: ReaderTheme::parchment(),
+        theme: ReaderTheme::from_appearance(&appearance),
         notes,
         bookmarks,
         selection: None,
@@ -803,6 +809,7 @@ impl ReaderHud {
             available_fonts: None,
             reader_cache_dir: default_reader_cache_dir(),
             image_textures: std::collections::HashMap::new(),
+            paper_texture: None,
             press_origin: None,
             press_moved: false,
             menu_visible: false,
@@ -1219,6 +1226,10 @@ impl ReaderHud {
                 .into_iter()
                 .filter(|bookmark| bookmark.book_id == book_id && !bookmark.is_deleted)
                 .collect();
+            let appearance =
+                vplib_common::db::settings::load_reader_appearance(database.connection())
+                    .unwrap_or_default();
+            self.appearance_config = appearance.clone();
             Ok(ReaderOpenContext {
                 book_id,
                 book,
@@ -1228,6 +1239,7 @@ impl ReaderHud {
                 reader_cache_dir: self.reader_cache_dir.clone(),
                 viewport: self.viewport,
                 settings: self.settings.clone(),
+                appearance,
             })
         })();
         if let Err(error) = &result {
@@ -1243,6 +1255,7 @@ impl ReaderHud {
     ) -> Result<(), ReaderError> {
         match result {
             Ok(mut session) => {
+                session.theme = ReaderTheme::from_appearance(&self.appearance_config);
                 session.layout.set_code_layout(
                     &session.paginator,
                     self.settings.code_block_wrap,
@@ -2788,6 +2801,66 @@ impl ReaderHud {
         }
     }
 
+    /// Prepares (and caches) the tiled paper texture for `config`. The overlay
+    /// encodes height deviations (`R - 128`) as subtle dark/light alpha so the
+    /// paper color underneath keeps its hue while texture is applied on top.
+    fn prepare_paper_texture(
+        &mut self,
+        ctx: &Context,
+        config: &vplib_common::config::ReaderAppearanceConfig,
+    ) -> Option<PaperTextureOverlay> {
+        use vplib_common::config::PaperTextureId;
+        if config.paper_texture_id == PaperTextureId::None
+            || !config.texture_intensity.is_finite()
+            || config.texture_intensity <= 0.001
+        {
+            return None;
+        }
+        let intensity = config.texture_intensity.clamp(0.0, 1.0);
+        let key = format!(
+            "{}:{}",
+            config.paper_texture_id.as_str(),
+            (intensity * 1000.0).round() as i32
+        );
+        if self
+            .paper_texture
+            .as_ref()
+            .map(|(cached_key, _)| cached_key.as_str())
+            != Some(key.as_str())
+        {
+            let data = vplib_reader::load_or_bake_paper_texture(
+                &self.reader_cache_dir,
+                config.paper_texture_id,
+            );
+            let size = data.size as usize;
+            if size == 0 || data.pixels.len() < size * size * 4 {
+                return None;
+            }
+            let mut rgba = vec![0u8; size * size * 4];
+            for (index, px) in data.pixels.chunks_exact(4).enumerate() {
+                let delta = px[0] as f32 - 128.0;
+                let alpha = (delta.abs() / 127.0 * intensity * 0.45).clamp(0.0, 1.0);
+                let value = if delta >= 0.0 { 255u8 } else { 0u8 };
+                let out = &mut rgba[index * 4..index * 4 + 4];
+                out[0] = value;
+                out[1] = value;
+                out[2] = value;
+                out[3] = (alpha * 255.0).round() as u8;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba);
+            let handle = ctx.load_texture(
+                format!("conilibrary-reader-paper:{key}"),
+                image,
+                egui::TextureOptions::LINEAR_REPEAT,
+            );
+            self.paper_texture = Some((key, handle));
+        }
+        self.paper_texture.as_ref().map(|(_, texture)| PaperTextureOverlay {
+            texture: texture.clone(),
+            scale: config.texture_scale.clamp(0.5, 3.0),
+        })
+    }
+
     pub fn draw(&mut self, ctx: &Context, database: &mut Database, device_id: &str) {
         self.ui_regions.clear();
         if let Some(text) = self.pending_clipboard.take() {
@@ -2820,6 +2893,9 @@ impl ReaderHud {
                 self.image_textures.insert(key, texture);
             }
         }
+
+        let appearance_for_texture = self.appearance_config.clone();
+        let paper_overlay = self.prepare_paper_texture(ctx, &appearance_for_texture);
 
         let page_layer_id =
             egui::LayerId::new(egui::Order::Background, Id::new("conilibrary_reader_page"));
@@ -2856,7 +2932,13 @@ impl ReaderHud {
             .show(ctx, |ui| {
                 let (_, painter) = ui.allocate_painter(viewport_size, egui::Sense::hover());
                 if let Some(plan) = snapshot.plan.as_ref() {
-                    paint_page_plan(&painter, plan, &self.image_textures, visible_chapter);
+                    paint_page_plan(
+                        &painter,
+                        plan,
+                        &self.image_textures,
+                        visible_chapter,
+                        paper_overlay.as_ref(),
+                    );
                 }
                 if let Some(selection) = snapshot.selection.as_ref() {
                     paint_selection_overlay(&painter, selection);
@@ -3557,9 +3639,14 @@ impl ReaderHud {
                                 database.connection(),
                             )
                             .unwrap_or_default();
+                        if let Some(session) = self.session.as_mut() {
+                            session.theme =
+                                ReaderTheme::from_appearance(&self.appearance_config);
+                        }
                         self.menu_visible = true;
                         self.settings_visible = true;
                         self.settings_page = ReaderSettingsPage::Typography;
+                        ctx.request_repaint();
                     }
                 }
                 ReaderPanelAction::ApplyAppearance(config) => {
@@ -3572,8 +3659,12 @@ impl ReaderHud {
                     ) {
                         eprintln!("ConiReader: failed to save appearance: {error}");
                     }
-                    self.appearance_config = updated;
+                    self.appearance_config = updated.clone();
+                    if let Some(session) = self.session.as_mut() {
+                        session.theme = ReaderTheme::from_appearance(&updated);
+                    }
                     self.appearance_panel_state = appearance_panel_state.clone();
+                    ctx.request_repaint();
                 }
                 ReaderPanelAction::CloseSettings => self.settings_visible = false,
                 ReaderPanelAction::SetSettingsPage(page) => {
@@ -3719,17 +3810,34 @@ fn decode_epub_image_texture(
     ))
 }
 
+struct PaperTextureOverlay {
+    texture: egui::TextureHandle,
+    scale: f32,
+}
+
 fn paint_page_plan(
     painter: &egui::Painter,
     plan: &PageRenderPlan,
     image_textures: &std::collections::HashMap<String, egui::TextureHandle>,
     chapter_index: usize,
+    paper_overlay: Option<&PaperTextureOverlay>,
 ) {
     let page_rect = egui::Rect::from_min_size(
         Pos2::ZERO,
         Vec2::new(plan.size[0].max(1.0), plan.size[1].max(1.0)),
     );
     painter.rect_filled(page_rect, 0.0, egui_color(plan.background));
+    if let Some(overlay) = paper_overlay {
+        let texture_size = overlay.texture.size();
+        let tile = (texture_size[0] as f32 * overlay.scale).max(32.0);
+        if tile > 0.0 {
+            let uv = egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(page_rect.width() / tile, page_rect.height() / tile),
+            );
+            painter.image(overlay.texture.id(), page_rect, uv, Color32::WHITE);
+        }
+    }
 
     for strip in &plan.gutter_shadow_rects {
         painter.rect_filled(rect_from_reader(&strip.rect), 0.0, egui_color(strip.color));
