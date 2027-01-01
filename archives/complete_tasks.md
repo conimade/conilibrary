@@ -1051,3 +1051,7 @@
   - **根因**：V2.2 新增外观 FFI 后，jniLibs 中的 libvplib_reader.so / libvplib_library.so 未随 UDL 重建，JNA 加载时缺少 UniFFI 符号导致 runtime 为 null。
   - **修复**：重新执行 scripts/build-rust.ps1 -Component all 生成 arm64-v8a 原生库并重新打包 APK。
   - **验证**：./gradlew :app-reader:assembleDebug :app-library:assembleDebug 通过；GM1910 真机 ConiReader 点击最近阅读书籍正常进入正文页，ConiLibrary 启动日志 runtime 初始化成功。详见 problems/20270101-android-reader-engine-not-initialized-stale-so.md。
+- [x] **Android Library 首页 L1 图书馆书架顶不显示（不可读）分类名**
+  - **根因**：分类铭牌已烘焙并绘制，但宽度按书架 AABB 推导（约 2.2–3.1m）、高度再由文字宽高比除回（约 0.6–0.8m），竖直牌面又被 58° 俯视相机按 cos58°≈0.53 压扁，手机概览下文字仅约 5–7px 高，肉眼不可读。
+  - **修复**：`l1_labels.rs` 将书架铭牌放大到统一上限（宽 8.0m / 高 2.4m，按文字宽高比自适应），并沿固定俯视相机 up 轴后仰，使牌面垂直于默认概览视线，消除纵向透视压缩；同步重建 Android `libvplib_library.so` 与 Debug APK。
+  - **验证**：`cargo check --workspace` 与 `cargo test --workspace` 全绿；`scripts/build-rust.ps1 -Component library` 与 `./gradlew :app-library:assembleDebug` 成功；GM1910 真机启动 ConiLibrary 日志显示 `L1 shelf category labels ready: shelves=21 vertices=198`，截图确认 21 个分类名清晰可读。详见 problems/20270101-android-l1-shelf-category-labels-unreadable.md。

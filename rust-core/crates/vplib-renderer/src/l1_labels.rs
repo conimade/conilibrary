@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use vplib_scene::{LibraryTopology, ShelfGroup};
+use vplib_scene::{LibraryTopology, ShelfGroup, DEFAULT_PITCH_DEGREES};
 
 use crate::atlas::SpineFont;
 
@@ -24,6 +24,11 @@ const LEGEND_FONT_PX: f32 = 38.0;
 const LABEL_PAD: u32 = 8;
 const LABEL_GAP: u32 = 8;
 const QUAD_LIFT: f32 = 0.02;
+// Shelf-head plaques are scaled for legibility at the default overview fit
+// on both a 1080px portrait phone and a 1360x910 desktop window.
+const PLAQUE_MAX_WIDTH: f32 = 8.0;
+const PLAQUE_MAX_HEIGHT: f32 = 2.4;
+const PLAQUE_STANDOFF: f32 = 0.05;
 
 // Straight-alpha plaque colours (sRGB bytes, converted to linear on bake).
 const PLATE_SRGB: [u8; 3] = [244, 228, 200];
@@ -307,8 +312,9 @@ impl ShelfLabelAtlas {
         vertices.extend_from_slice(&[tl, tr, br, tl, br, bl]);
     }
 
-    /// Upright shelf-head plaque standing on the shelf top and facing the
-    /// south (+Z) overview camera.
+    /// Upright shelf-head plaque tilted back so its face is perpendicular to
+    /// the fixed L1 overview camera (elevated `DEFAULT_PITCH_DEGREES`), keeping
+    /// the glyphs un-foreshortened and readable from the default fit.
     fn push_vertical_plaque(
         vertices: &mut Vec<L1LabelVertex>,
         center_x: f32,
@@ -323,13 +329,26 @@ impl ShelfLabelAtlas {
         let half_w = quad_w * 0.5;
         let x0 = center_x - half_w;
         let x1 = center_x + half_w;
-        let bottom_y = base_y;
-        let top_y = base_y + quad_h;
-        let z = center_z;
-        let tl = L1LabelVertex { position: [x0, top_y, z], uv: [uv[0], uv[1]] };
-        let tr = L1LabelVertex { position: [x1, top_y, z], uv: [uv[2], uv[1]] };
-        let br = L1LabelVertex { position: [x1, bottom_y, z], uv: [uv[2], uv[3]] };
-        let bl = L1LabelVertex { position: [x0, bottom_y, z], uv: [uv[0], uv[3]] };
+        let pitch = DEFAULT_PITCH_DEGREES.to_radians();
+        let up_slope = Vec3::new(0.0, pitch.cos(), -pitch.sin());
+        let bottom = Vec3::new(center_x, base_y, center_z);
+        let top = bottom + up_slope * quad_h;
+        let bl = L1LabelVertex {
+            position: [x0, bottom.y, bottom.z],
+            uv: [uv[0], uv[3]],
+        };
+        let br = L1LabelVertex {
+            position: [x1, bottom.y, bottom.z],
+            uv: [uv[2], uv[3]],
+        };
+        let tr = L1LabelVertex {
+            position: [x1, top.y, top.z],
+            uv: [uv[2], uv[1]],
+        };
+        let tl = L1LabelVertex {
+            position: [x0, top.y, top.z],
+            uv: [uv[0], uv[1]],
+        };
         vertices.extend_from_slice(&[tl, tr, br, tl, br, bl]);
     }
 
@@ -348,7 +367,6 @@ impl ShelfLabelAtlas {
                 .unwrap_or(4.0)
                 .max(0.1);
             let aabb = &group.aabb;
-            let size = aabb.size();
             let center = aabb.center();
             let top_y = aabb.max.y + QUAD_LIFT;
             // Place the plaque on the shelf arc midpoint, slightly towards
@@ -374,17 +392,15 @@ impl ShelfLabelAtlas {
             } else {
                 center.z
             };
-            let quad_w = (size.x.max(size.z) * 0.62).clamp(2.2, 4.6);
-            let max_h = 1.05;
-            // Stand the plaque upright on the shelf head so its category
-            // name reads clearly from the tilted overview camera.
+            // Stand the plaque upright on the shelf head, tilted to face the
+            // overview camera, and large enough to read at the default fit.
             Self::push_vertical_plaque(
                 &mut vertices,
                 label_cx,
                 label_cz,
-                top_y + 0.05,
-                quad_w,
-                max_h,
+                top_y + PLAQUE_STANDOFF,
+                PLAQUE_MAX_WIDTH,
+                PLAQUE_MAX_HEIGHT,
                 *uv,
                 aspect,
             );
@@ -476,10 +492,10 @@ mod tests {
             1.0,
             -2.0,
             base_y,
-            4.0,
-            1.05,
+            PLAQUE_MAX_WIDTH,
+            PLAQUE_MAX_HEIGHT,
             uv,
-            4.0,
+            5.0,
         );
         assert_eq!(vertices.len(), 6);
         assert!(vertices.iter().all(|v| v.position.iter().all(|c| c.is_finite())));
@@ -492,8 +508,25 @@ mod tests {
             .map(|v| v.position[1])
             .fold(f32::NEG_INFINITY, f32::max);
         assert!((min_y - base_y).abs() < 1e-5, "plaque base = {min_y}");
-        assert!(max_y > base_y + 0.5, "plaque must stand above shelf top");
-        assert!(vertices.iter().all(|v| (v.position[2] + 2.0).abs() < 1e-5));
+        // Tall enough to remain legible at the overview fit (was ~0.7m).
+        let bottom_z = vertices
+            .iter()
+            .filter(|v| (v.position[1] - base_y).abs() < 1e-5)
+            .map(|v| v.position[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let top_z = vertices
+            .iter()
+            .filter(|v| (v.position[1] - max_y).abs() < 1e-5)
+            .map(|v| v.position[2])
+            .fold(f32::INFINITY, f32::min);
+        // Tilted back so its top edge leans north (-Z) towards the camera-up
+        // axis of the fixed 58-degree overview camera.
+        assert!(
+            top_z < bottom_z - 0.5,
+            "plaque must tilt back: top_z={top_z} bottom_z={bottom_z}"
+        );
+        let quad_height = (max_y - min_y).hypot(bottom_z - top_z);
+        assert!(quad_height >= 1.5, "plaque height = {quad_height}");
         // Top texture row maps to the upper edge of the plaque.
         let top_uv = vertices
             .iter()
