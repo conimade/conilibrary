@@ -1016,3 +1016,8 @@
   - **目标文件**：`rust-core/crates/vplib-reader/src/texture/paper_baker.rs`
   - **实现**：新增 `texture::paper_baker` 模块（512×512 RGBA8Unorm）：周期性梯度噪声、周期 Worley 与环绕贝塞尔植物纤维；为 Cotton/Xuan/Laid/Linen/Kraft 生成零均值高度（R）、切线微法线（G/B）、粗糙度（A）；版本化二进制缓存 `paper_tex_v1_<id>.bin`（魔数+版本+确定性种子+BLAKE3 校验，`.tmp -> fsync -> rename` 原子写入）；`load_or_bake_paper_texture` 优先读缓存。
   - **验证**：`cargo test -p vplib-reader texture::` 5 项通过（四边无缝梯度连续性、高度通道均值 127..129、None 中性贴图、缓存往返/损坏拒绝/种子不匹配拒绝/无残留临时文件、load_or_bake 缓存命中）；`cargo check --workspace` 通过（仅存量无关警告）。
+
+- [x] **T-2205：构建 `PaperTextureManager` GPU 纹理缓存与 Uniform 绑定组**
+  - **目标文件**：`rust-core/crates/vplib-reader/src/texture/gpu_paper.rs`
+  - **实现**：新增 `PaperTextureManager`（Repeat 采样 + 线性三线性 Mipmap、CPU 2×2 盒滤波 Mip 链上传、最多 2 张活跃纹理 LRU 缓存与淘汰释放）；`#[repr(C)] PaperAppearanceUniform`（64 字节：线性纸色/字色/派生次文字色 + 强度/缩放/宽高比/深色纸标记），`update_uniform`/`update_appearance` 仅 `queue.write_buffer` 原地更新 64 字节。
+  - **验证**：`cargo test -p vplib-reader texture::` 12 项通过（Uniform 64 字节布局与线性派生色、深色纸标记与非法宽高比回退、原地更新地址不变、LRU 保留最近 2 张并淘汰最旧、512 含 Mip 显存 ~1.33MB ≤ 4MB、Mip 盒滤波尺寸与均值）；`cargo check --workspace` 通过（仅存量无关警告）。

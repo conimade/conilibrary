@@ -15,13 +15,6 @@
 
 ## 阶段二：`vplib-reader` 程序化纸纹烘焙与 `wgpu` 渲染管线
 
-- [ ] **T-2205：构建 `PaperTextureManager` GPU 纹理缓存与 Uniform 绑定组**
-  - **目标文件**：`rust-core/crates/vplib-reader/src/texture/gpu_paper.rs`
-  - **实现细节**：
-    - 管理 `wgpu::Texture`（开启 `AddressMode::Repeat` + 三线性过滤 Mipmap）与最多 2 张活跃纹理的 LRU 显存缓存（单张 ≤ 4MB）。
-    - 定义 `#[repr(C)]` `PaperAppearanceUniform`（包含线性 `paper_color`、`text_color`、`secondary_text_color`、`texture_intensity`、`texture_scale`、`page_aspect_ratio`、`is_dark_paper`），支持拖动手柄时 0 重排实时更新 Buffer。
-  - **验收标准**：切换纸纹与调节滑块时无内存泄漏，单张纹理显存占用 ≤ 4MB。
-
 - [ ] **T-2206：改造 `page_curl.wgsl` 与正文文本着色器实现物理级纸纹融合**
   - **目标文件**：`rust-core/crates/vplib-reader/src/shaders/page_curl.wgsl`、`rust-core/crates/vplib-reader/src/renderer/page_pass.rs`
   - **实现细节**：

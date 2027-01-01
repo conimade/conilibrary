@@ -104,11 +104,14 @@ pub use selection::{
     DEFAULT_HANDLE_TIP_LENGTH,
 };
 pub use texture::{
-    bake_paper_texture, bake_paper_texture_sized, decode_paper_texture_cache,
+    bake_paper_texture, bake_paper_texture_sized, build_mip_chain, decode_paper_texture_cache,
     encode_paper_texture_cache, load_or_bake_paper_texture, load_paper_texture_cache,
-    paper_texture_cache_dir, paper_texture_cache_file, save_paper_texture_cache, texture_seed,
-    PaperTextureData, PAPER_TEXTURE_CACHE_DIR, PAPER_TEXTURE_CACHE_MAGIC,
-    PAPER_TEXTURE_CACHE_VERSION, PAPER_TEXTURE_SEED, PAPER_TEXTURE_SIZE,
+    mip_level_count, paper_texture_cache_dir, paper_texture_cache_file,
+    paper_texture_vram_bytes, save_paper_texture_cache, texture_seed, MipLevel,
+    PaperAppearanceUniform, PaperTextureData, PaperTextureLru, PaperTextureManager,
+    MAX_ACTIVE_PAPER_TEXTURES, PAPER_APPEARANCE_UNIFORM_SIZE, PAPER_TEXTURE_CACHE_DIR,
+    PAPER_TEXTURE_CACHE_MAGIC, PAPER_TEXTURE_CACHE_VERSION, PAPER_TEXTURE_SEED,
+    PAPER_TEXTURE_SIZE, PAPER_TEXTURE_VRAM_LIMIT_BYTES,
 };
 pub use txt_loader::{decode_text, load_txt, TextEncoding, TxtBook, TxtChapter};
 
