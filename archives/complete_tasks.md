@@ -1046,3 +1046,8 @@
   - **目标文件**：`rust-core/crates/vplib-ffi/tests/reader_appearance_test.rs`、`docs/v2.2/PRD.md`、`docs/v2.2/TECH_SPEC.md`
   - **实现**：新增 5 项端到端集成测试（三向独立切换与 4 格 LRU 历史、SQLite 重启持久化、低对比度检测与 AA 修复/ReaderTheme 同步、5 种纸纹离线缓存生成复用、同步 MessagePack 往返与 LWW 合并）；PRD 验收项勾选并追加 V2.2.0 归档记录，TECH_SPEC 追加实现归档表；版本号更新至 `v2.2.0`（Android `app-reader`/`app-library` versionName、桌面端 `Cargo.toml`、NSIS `APP_VERSION`、`scripts/build-v2.ps1`、README）。
   - **验证**：`cargo test -p vplib-ffi --test reader_appearance_test` 5 项通过；`build.cmd 2 -CheckOnly` 实际执行完整 Windows 构建成功（release 编译 + `dist/ConiLibrary-V2.0-Setup.exe` 生成，退出码 0）。
+
+- [x] **Android Reader 打开书籍提示“Rust 排版引擎未初始化”**
+  - **根因**：V2.2 新增外观 FFI 后，jniLibs 中的 libvplib_reader.so / libvplib_library.so 未随 UDL 重建，JNA 加载时缺少 UniFFI 符号导致 runtime 为 null。
+  - **修复**：重新执行 scripts/build-rust.ps1 -Component all 生成 arm64-v8a 原生库并重新打包 APK。
+  - **验证**：./gradlew :app-reader:assembleDebug :app-library:assembleDebug 通过；GM1910 真机 ConiReader 点击最近阅读书籍正常进入正文页，ConiLibrary 启动日志 runtime 初始化成功。详见 problems/20270101-android-reader-engine-not-initialized-stale-so.md。
