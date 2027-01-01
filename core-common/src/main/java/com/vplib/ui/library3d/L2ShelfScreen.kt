@@ -912,6 +912,7 @@ fun L2ShelfScreen(
                                                 ) {
                                                     for (placement in spines) {
                                                         ShelfSpine(
+                                                            zoom = zoom,
                                                             placement = placement,
                                                             categoryColor = color,
                                                             unitYaw = unitYaw * 0.45f,
@@ -1001,6 +1002,7 @@ fun L2ShelfScreen(
 
 @Composable
 private fun ShelfSpine(
+    zoom: Float = 1f,
     placement: SpinePlacement,
     categoryColor: Color,
     unitYaw: Float,
@@ -1141,9 +1143,9 @@ private fun ShelfSpine(
                         Text(
                             text = rotatedTitleText,
                             color = Color(0xFFF6EBDC),
-                            fontSize = 8.sp,
-                            lineHeight = 8.sp,
-                            letterSpacing = (-0.3).sp,
+                            fontSize = (8f / zoom).sp,
+                            lineHeight = (8f / zoom).sp,
+                            letterSpacing = (-0.3f / zoom).sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             softWrap = false,
@@ -1159,8 +1161,8 @@ private fun ShelfSpine(
                             Text(
                                 text = ch.toString(),
                                 color = Color(0xFFF6EBDC),
-                                fontSize = 8.sp,
-                                lineHeight = 7.4.sp,
+                                fontSize = (8f / zoom).sp,
+                                lineHeight = (7.4f / zoom).sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )

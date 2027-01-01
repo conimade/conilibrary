@@ -343,11 +343,11 @@ pub fn spine_title_rotates(title: &str) -> bool {
         .any(|ch| ch.is_alphabetic() && !is_cjk_char(ch))
 }
 
-/// Snaps the spine title size to a small set of even pixel sizes. Egui caches
-/// galleys by the exact f32 point size, so unquantized per-book widths made
-/// every real spine a cache miss and re-laid out thousands of glyphs per frame.
-fn spine_font_size(spine_width: f32) -> f32 {
-    (((spine_width * 0.58).clamp(8.0, 15.0) * 0.5).round() * 2.0).clamp(8.0, 14.0)
+/// Fixed spine title size. The font size must not follow the wheel zoom: the
+/// shelf (and its spines) scale with zoom, but the title stays one constant
+/// size so it remains legible and the galley cache stays stable.
+fn spine_font_size() -> f32 {
+    8.0
 }
 
 const SPINE_TITLE_COLOR: Color32 = Color32::from_rgb(255, 250, 238);
@@ -593,7 +593,7 @@ fn draw_spine_titles(
     {
         let shelf_cache = cache.shelf_mut(shelf_id, revision);
         for (index, spine) in spines.iter().enumerate() {
-            let font_size = spine_font_size(spine.rect.width());
+            let font_size = spine_font_size();
             let row_height = row_height_for(font_size);
             let Some((key, row_height)) =
                 spine_text_key(spine.book_id, spine.title, spine.rect, font_size, row_height)
@@ -894,15 +894,8 @@ mod tests {
     }
 
     #[test]
-    fn spine_font_size_is_quantized_to_bounded_even_sizes() {
-        let mut sizes: Vec<f32> = (0..=100)
-            .map(|width| spine_font_size(width as f32 * 0.5))
-            .collect();
-        sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        sizes.dedup();
-        assert!(sizes.len() <= 4, "unbounded spine sizes: {sizes:?}");
-        assert_eq!(sizes.first().copied(), Some(8.0));
-        assert!(sizes.iter().all(|size| (size * 0.5).fract() == 0.0));
+    fn spine_font_size_is_fixed() {
+        assert_eq!(spine_font_size(), 8.0);
     }
 
     fn count_text_in_shape(shape: &egui::Shape) -> usize {
@@ -934,7 +927,7 @@ mod tests {
                     egui::Id::new("stacked_spine_test"),
                 ));
                 let spine = Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(18.0, 300.0));
-                let font_size = spine_font_size(spine.width());
+                let font_size = spine_font_size();
                 let row_height = spine_line_height(font_size);
                 let (key, row_height) =
                     spine_text_key(1, "黑暗物质三部曲", spine, font_size, row_height)
