@@ -1036,3 +1036,8 @@
   - **目标文件**：`rust-core/crates/vplib-desktop-reader/src/ui/appearance_panel.rs`
   - **实现**：新增 `appearance_panel` 模块（快捷组合胶囊栏、三标签切换、HSV 网格色盘 + 色相条 + HEX 输入 + 4 格历史、文字色页 `A` 预览与低对比告警/一键优化、纸纹 2×3 预览卡片与强度/大小滑块）；接入 `reader_hud` 新增“纸张与色彩”设置页，配置从 SQLite `reader_preferences` 读取并原子保存。
   - **验证**：`cargo check -p vplib-desktop-reader` 通过；`cargo test -p vplib-desktop-reader appearance_panel` 4 项通过（HSV 往返、三标签离屏绘制无 panic、低对比告警与修复达 AA、全部材质预览生成）。未进行窗口实操与帧率测量。
+
+- [x] **T-2209：Android 移动端（`app-reader` / Jetpack Compose）外观设置面板实现**
+  - **目标文件**：`app-reader/src/main/java/com/conimade/conireader/ui/settings/AppearanceBottomSheet.kt`
+  - **实现**：半屏底部抽屉（上方保留 56% 实时预览区）、快捷组合胶囊栏、纸张/文字/纸纹三标签、预设色块与 A 字预览、HSV 滑杆 + HEX 取色弹窗与 4 格历史、6 种程序化纸纹微距预览网格、强度/大小滑块、WCAG 低对比提示条与一键优化；`AppearanceStore` 负责 SharedPreferences JSON 持久化、`ReaderAppearanceBridge` 推送及 `ConiLibrary` 跳转 Intent 外观参数读写。
+  - **验证**：`./gradlew :app-reader:assembleDebug` 构建通过。未在真机/模拟器检查暗黑、横屏双页布局。

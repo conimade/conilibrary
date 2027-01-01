@@ -19,13 +19,6 @@
 
 ## 阶段三：跨平台 FFI 桥接与桌面/移动端 UI 交互
 
-- [ ] **T-2209：Android 移动端（`app-reader` / Jetpack Compose）外观设置面板实现**
-  - **目标文件**：`app-reader/src/main/java/com/conimade/conireader/ui/settings/AppearanceBottomSheet.kt`
-  - **实现细节**：
-    - 实现与桌面端一致的三段式底部半屏抽屉（保留上方 ≥ 55% 实时阅读预览区），包含预设色块、自定义 HSV/HEX 取色弹窗、4 格最近自定义历史、6 种纸纹微距预览网格与双调节滑块。
-    - 接入 WCAG 对比度提示条与一键优化交互，并将配置持久化与 `ConiLibrary` 跳转启动参数打通。
-  - **验收标准**：`./gradlew :app-reader:assembleDebug` 构建通过，暗黑/浅色模式及横屏双页下布局正常。
-
 - [ ] **T-2210：全链路回归测试与 V2.2 版本文档归档**
   - **目标文件**：`tests/reader_appearance_test.rs`、`docs/v2.2/PRD.md`、`docs/v2.2/TECH_SPEC.md`
   - **实现细节**：
