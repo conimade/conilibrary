@@ -29,6 +29,8 @@ mock-library/
 *.pdf
 *.mobi
 *.azw3
+app-library/src/main/jniLibs/arm64-v8a/libvplib_library.so
+app-reader/src/main/jniLibs/arm64-v8a/libvplib_reader.so
 
 # 分类引擎大型模型资产：由 scripts/fetch_classifier_model.ps1 在构建期拉取，不入库
 assets/models/*.onnx
