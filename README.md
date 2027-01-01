@@ -44,8 +44,8 @@ conilibrary/
 ├── TASKS.md                      # 当前未完成的原子任务清单（已完成任务见 archives/complete_tasks.md）
 ├── README.md                     # 项目总览与 AI Agent 导航入口
 ├── core-common/                  # Android Library：共享 data/Room/parser/ui/state/uniFFI 绑定与 IPC 契约
-├── app-library/                  # ConiLibrary 3D 图书馆 App（com.conimade.conilibrary v2.0.0）
-├── app-reader/                   # ConiReader 纯阅读 App（com.conimade.conireader v2.0.0）
+├── app-library/                  # ConiLibrary 3D 图书馆 App（com.conimade.conilibrary v2.2.0）
+├── app-reader/                   # ConiReader 纯阅读 App（com.conimade.conireader v2.2.0）
 ├── rust-core/                    # Rust Workspace
 │   └── crates/
 │       ├── vplib-common/         # V2.0 跨端共享模型、URI 编解码、SQLite(WAL) 与命名管道协议

@@ -118,7 +118,7 @@ function Build-NsisInstaller {
     }
     $nsi = Join-Path $RepoRoot "installer\ConiLibrary.nsi"
     New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
-    $code = Invoke-Native $makensis @("/DAPP_VERSION=2.0.0", $nsi) $RepoRoot
+    $code = Invoke-Native $makensis @("/DAPP_VERSION=2.2.0", $nsi) $RepoRoot
     if ($code -ne 0) { throw "makensis failed ($code)" }
     $installer = Join-Path $DistDir "ConiLibrary-V2.0-Setup.exe"
     if (-not (Test-Path -LiteralPath $installer)) { throw "Expected installer missing: $installer" }

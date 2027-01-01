@@ -257,3 +257,19 @@ fn fs_page_curl(in: VertexOutput) -> @location(0) vec4<f32> {
 
 - 从**阶段一**（`T-2201 ~ T-2203`：`vplib-common` 配置结构、线性色彩/WCAG 对比度数学与 SQLite 迁移）开始。
 - 直接编写**阶段二**（`T-2204 ~ T-2206`：程序化无缝纸纹烘焙器 `paper_baker.rs` 与 `page_curl.wgsl` 融合代码）。
+
+---
+
+## 8. V2.2.0 实现归档（T-2201 ~ T-2210）
+
+| 模块 | 文件 | 说明 |
+| --- | --- | --- |
+| `vplib-common` | `src/config/appearance.rs`、`src/config/color_math.rs`、`src/db/settings.rs` | 三向解耦配置、线性色彩/WCAG 对比度与一键修复、`reader_preferences` 增量迁移与原子持久化 |
+| `vplib-reader` | `src/texture/paper_baker.rs`、`src/texture/gpu_paper.rs`、`shaders/page_curl.wgsl`、`src/render_pass.rs` | 512×512 周期性程序化纸纹烘焙与 BLAKE3 版本化磁盘缓存、GPU LRU 纹理管理器与 64 字节 Uniform、翻页/页面着色器纸纹采样 |
+| `vplib-sync` | `src/sync_payload.rs` | `SyncPayload::Preferences` MessagePack 载荷与 `merge_appearance_lww` 确定性 LWW 合并 |
+| `vplib-ffi` | `src/{reader_api.rs,dto.rs,vplib.udl}` | UniFFI 外观 DTO/预设/对比度 API、远端合并与回调流 |
+| Android | `core-common/.../ReaderAppearanceBridge.kt`、`app-reader/.../ui/settings/AppearanceBottomSheet.kt` | Compose 半屏外观抽屉、HSV/HEX 取色、纸纹网格、对比度横幅、SharedPreferences 持久化与跳转 Intent 参数 |
+| Windows | `vplib-desktop-reader/src/ui/{appearance_panel.rs,reader_hud.rs}` | egui 外观设置页（快捷预设、三标签、HSV 色盘、历史色、纸纹卡片与双滑块），接入 HUD 与 SQLite 持久化 |
+| 测试 | `rust-core/crates/vplib-ffi/tests/reader_appearance_test.rs` | 端到端回归：独立切换、重启持久化、低对比修复、离线纸纹缓存、同步合并 |
+
+版本号已更新至 `v2.2.0`；未在真机与 Windows 窗口内完成人工帧率/布局验收。

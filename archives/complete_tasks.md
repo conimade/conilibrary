@@ -1041,3 +1041,8 @@
   - **目标文件**：`app-reader/src/main/java/com/conimade/conireader/ui/settings/AppearanceBottomSheet.kt`
   - **实现**：半屏底部抽屉（上方保留 56% 实时预览区）、快捷组合胶囊栏、纸张/文字/纸纹三标签、预设色块与 A 字预览、HSV 滑杆 + HEX 取色弹窗与 4 格历史、6 种程序化纸纹微距预览网格、强度/大小滑块、WCAG 低对比提示条与一键优化；`AppearanceStore` 负责 SharedPreferences JSON 持久化、`ReaderAppearanceBridge` 推送及 `ConiLibrary` 跳转 Intent 外观参数读写。
   - **验证**：`./gradlew :app-reader:assembleDebug` 构建通过。未在真机/模拟器检查暗黑、横屏双页布局。
+
+- [x] **T-2210：全链路回归测试与 V2.2 版本文档归档**
+  - **目标文件**：`rust-core/crates/vplib-ffi/tests/reader_appearance_test.rs`、`docs/v2.2/PRD.md`、`docs/v2.2/TECH_SPEC.md`
+  - **实现**：新增 5 项端到端集成测试（三向独立切换与 4 格 LRU 历史、SQLite 重启持久化、低对比度检测与 AA 修复/ReaderTheme 同步、5 种纸纹离线缓存生成复用、同步 MessagePack 往返与 LWW 合并）；PRD 验收项勾选并追加 V2.2.0 归档记录，TECH_SPEC 追加实现归档表；版本号更新至 `v2.2.0`（Android `app-reader`/`app-library` versionName、桌面端 `Cargo.toml`、NSIS `APP_VERSION`、`scripts/build-v2.ps1`、README）。
+  - **验证**：`cargo test -p vplib-ffi --test reader_appearance_test` 5 项通过；`build.cmd 2 -CheckOnly` 实际执行完整 Windows 构建成功（release 编译 + `dist/ConiLibrary-V2.0-Setup.exe` 生成，退出码 0）。

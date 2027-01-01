@@ -10,7 +10,7 @@
 ; Staging layout is produced by scripts\build-v2.ps1 under dist\staging.
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.0"
+  !define APP_VERSION "2.2.0"
 !endif
 
 !define APP_NAME "ConiLibrary"
