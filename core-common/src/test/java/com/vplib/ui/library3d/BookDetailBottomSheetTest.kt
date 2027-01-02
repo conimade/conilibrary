@@ -280,13 +280,13 @@ class BookDetailBottomSheetTest {
         assertFalse(movedLayout.isSlotOccupied(13, 17))
 
         // Out-of-range or unknown moves are no-ops.
-        assertEquals(movedLayout, movedLayout.moveBookToSlot(dragged, 30))
+        assertEquals(movedLayout, movedLayout.moveBookToSlot(dragged, 225))
         assertEquals(movedLayout, movedLayout.moveBookToSlot(dragged, -1))
         assertEquals(movedLayout, movedLayout.moveBookToSlot(dragged.copy(id = 999uL), 7))
 
         // An out-of-range stored slot falls back to automatic placement.
         val fallback = LibraryShelfLayout.build(
-            listOf(sampleBooks[0].copy(shelfSlot = 99)),
+            listOf(sampleBooks[0].copy(shelfSlot = 999)),
             allCategories,
         )
         assertEquals(0, fallback.placementOf(101uL)!!.slotIndex)

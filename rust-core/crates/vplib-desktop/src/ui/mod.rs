@@ -437,7 +437,7 @@ impl LibraryCatalog {
     }
 }
 
-/// Canonical shelf bay grid shared with Android (5 columns x 6 tiers) so
+/// Canonical shelf bay grid shared with Android (15 columns x 15 tiers) so
 /// persisted tier-major `shelf_slot` indices mean the same cell on both ends.
 pub const CANONICAL_SHELF_SLOTS: i32 = (L2_SHELF_COLUMNS * L2_SHELF_TIERS) as i32;
 
@@ -472,7 +472,7 @@ fn shelf_spines(catalog: &LibraryCatalog, category_id: u32) -> Vec<SpineBook> {
     spines
 }
 
-/// Uses the canonical 5x6 shelf grid shared with Android so persisted
+/// Uses the canonical 15x15 shelf grid shared with Android so persisted
 /// tier-major `shelf_slot` indices map to the same cell on both platforms.
 fn choose_shelf_config(_topology: &LibraryTopology, _catalog: &LibraryCatalog) -> ShelfLayoutConfig {
     ShelfLayoutConfig {
@@ -497,7 +497,7 @@ pub enum WorkspaceError {
     BookDeleted(i64),
     #[error("category {0} is not one of the 21 fixed categories")]
     UnknownCategory(i32),
-    #[error("shelf slot {0} is outside the canonical 0..30 bay grid")]
+    #[error("shelf slot {0} is outside the canonical 0..225 bay grid")]
     InvalidShelfSlot(i32),
     #[error("this action is not available in the current scene state")]
     InvalidScene,
@@ -2309,20 +2309,20 @@ mod tests {
             .status_message
             .as_deref()
             .unwrap()
-            .contains("移动到第 2 层第 3 列"));
+            .contains("移动到第 1 层第 8 列"));
 
         // Out-of-range slot is rejected without touching the database.
         let invalid = controller.move_book_to_slot(
             &mut database,
             "desktop-test",
             201,
-            30,
+            225,
             600,
             &mut overlay,
         );
         assert!(matches!(
             invalid,
-            Err(WorkspaceError::InvalidShelfSlot(30))
+            Err(WorkspaceError::InvalidShelfSlot(225))
         ));
         assert_eq!(
             database.load_book(201).unwrap().unwrap().shelf_slot,

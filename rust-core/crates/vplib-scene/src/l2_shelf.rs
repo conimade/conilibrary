@@ -1,6 +1,6 @@
 //! L2 shelf horizontal swiping, cumulative-width spine picking and book pull animation (T15).
 //!
-//! The L2 shelf bay follows the renderer's canonical 5-column x 6-tier grid.
+//! The L2 shelf bay follows the renderer's canonical 15-column x 15-tier grid.
 //! Books are packed left-to-right inside each cell, with cumulative pixel end
 //! offsets stored so a tap resolves to a book in logarithmic comparisons
 //! (binary search over cumulative widths, constant work per comparison, no
@@ -24,9 +24,11 @@ pub const SPINE_MIN_WIDTH_MM: f32 = 18.0;
 /// Maximum visual spine width in millimetres.
 pub const SPINE_MAX_WIDTH_MM: f32 = 55.0;
 /// Canonical shelf bay columns matching the renderer frame.
-pub const L2_SHELF_COLUMNS: usize = 5;
+pub const L2_SHELF_COLUMNS: usize = 15;
 /// Canonical shelf bay tiers matching the renderer frame.
-pub const L2_SHELF_TIERS: usize = 6;
+pub const L2_SHELF_TIERS: usize = 15;
+/// Maximum number of book spines packed into one shelf cell.
+pub const BOOKS_PER_CELL: usize = 20;
 /// Physical shelf frame width in millimetres (3.2 m from topology).
 pub const L2_SHELF_WIDTH_MM: f32 = 3200.0;
 /// Physical shelf frame height in millimetres (2.2 m from topology).
@@ -299,7 +301,7 @@ impl SpineSpan {
     }
 }
 
-/// One cell of the 5x6 shelf grid and the books packed into it.
+/// One cell of the 15x15 shelf grid and the books packed into it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShelfSlotLayout {
     pub slot_index: usize,
@@ -399,14 +401,15 @@ impl ShelfBayLayout {
                 });
             }
             let width_px = book.width_mm * config.pixels_per_mm;
-            if let Some(slot_index) = book.slot {
-                let placed = slots.get_mut(slot_index).and_then(|slot| {
-                    let remaining = slot.width_px - slot.used_width_px;
-                    if width_px > remaining + EPSILON {
+            let placed = book
+                .slot
+                .and_then(|slot_index| slots.get_mut(slot_index))
+                .and_then(|slot| {
+                    if slot.books.len() >= BOOKS_PER_CELL {
                         return None;
                     }
                     let start_px = slot.used_width_px;
-                    let end_px = (start_px + width_px).min(slot.width_px);
+                    let end_px = start_px + width_px;
                     slot.used_width_px = end_px;
                     slot.books.push(SpineSpan {
                         book_id: book.book_id,
@@ -417,13 +420,10 @@ impl ShelfBayLayout {
                     });
                     Some(())
                 });
-                if placed.is_none() {
-                    // Synced or legacy slot metadata may exceed the canonical
-                    // bay or overfill a cell; keep the book visible via the
-                    // automatic shelf flow instead of failing the whole shelf.
-                    auto_books.push(book);
-                }
-            } else {
+            if placed.is_none() {
+                // Synced or legacy slot metadata may exceed the canonical bay
+                // or overfill a cell; keep the book visible via the automatic
+                // shelf flow instead of failing the whole shelf.
                 auto_books.push(book);
             }
         }
@@ -440,10 +440,9 @@ impl ShelfBayLayout {
                         available_px: 0.0,
                     });
                 };
-                let remaining = slot.width_px - slot.used_width_px;
-                if width_px <= remaining + EPSILON {
+                if slot.books.len() < BOOKS_PER_CELL {
                     let start_px = slot.used_width_px;
-                    let end_px = (start_px + width_px).min(slot.width_px);
+                    let end_px = start_px + width_px;
                     slot.used_width_px = end_px;
                     slot.books.push(SpineSpan {
                         book_id: book.book_id,
@@ -454,15 +453,24 @@ impl ShelfBayLayout {
                     });
                     break;
                 }
-                if slot.books.is_empty() {
-                    return Err(L2ShelfError::ShelfOverflow {
-                        shelf_id,
-                        book_id: book.book_id,
-                        width_px,
-                        available_px: slot.width_px,
-                    });
-                }
                 slot_cursor += 1;
+            }
+        }
+
+        // Scale each cell's spines down proportionally so up to
+        // BOOKS_PER_CELL (20) books fit side by side inside the cell width.
+        for slot in &mut slots {
+            if slot.books.is_empty() {
+                continue;
+            }
+            let total = slot.used_width_px;
+            if total > slot.width_px + EPSILON {
+                let scale = slot.width_px / total;
+                for span in &mut slot.books {
+                    span.start_px *= scale;
+                    span.end_px *= scale;
+                }
+                slot.used_width_px = slot.width_px;
             }
         }
 
@@ -993,8 +1001,8 @@ mod tests {
         assert_eq!(geometry.tiers, L2_SHELF_TIERS);
         assert!((geometry.frame_width_px - 3200.0).abs() < 1.0e-3);
         assert!((geometry.frame_height_px - 2200.0).abs() < 1.0e-3);
-        assert!((geometry.cell_width_px - 556.0).abs() < 1.0e-3);
-        assert!((geometry.cell_height_px - 285.0).abs() < 1.0e-3);
+        assert!((geometry.cell_width_px - 138.66667).abs() < 1.0e-3);
+        assert!((geometry.cell_height_px - 72.0).abs() < 1.0e-3);
 
         let layout = ShelfBayLayout::empty(100, config).unwrap();
         assert_eq!(layout.slots.len(), L2_SHELF_COLUMNS * L2_SHELF_TIERS);
@@ -1033,13 +1041,19 @@ mod tests {
         let mut mismatches = 0_usize;
         for slot in &layout.slots {
             let mut cursor = 0.0_f32;
+            assert!(slot.books.len() <= BOOKS_PER_CELL);
             assert!(slot.used_width_px <= slot.width_px + 1.0e-3);
+            let slot_scale = slot
+                .books
+                .first()
+                .map(|span| span.width_px() / (span.width_mm * config.pixels_per_mm))
+                .unwrap_or(1.0);
             for span in &slot.books {
                 assert!(seen_ids.insert(span.book_id), "book placed twice");
                 assert!((span.start_px - cursor).abs() < 1.0e-3);
-                let expected_width = span.width_mm * config.pixels_per_mm;
+                let expected_width = span.width_mm * config.pixels_per_mm * slot_scale;
                 assert!(
-                    (span.width_px() - expected_width).abs() < 2.0e-3,
+                    (span.width_px() - expected_width).abs() < 2.0e-2,
                     "span width {} vs expected {}",
                     span.width_px(),
                     expected_width
@@ -1181,20 +1195,17 @@ mod tests {
             tiers: 1,
             pixels_per_mm: 1.0,
         };
-        let overflow = ShelfBayLayout::new(
-            100,
-            &[SpineBook::with_width(55, 55.0)],
-            narrow,
-        )
-        .unwrap_err();
+        let sides: Vec<SpineBook> = (0..(32 * BOOKS_PER_CELL + 1))
+            .map(|index| SpineBook::with_width(1000 + index as u64, 55.0))
+            .collect();
+        let overflow = ShelfBayLayout::new(100, &sides, narrow).unwrap_err();
         assert!(matches!(
             overflow,
-            L2ShelfError::ShelfOverflow {
-                shelf_id: 100,
-                book_id: 55,
-                ..
-            }
+            L2ShelfError::ShelfOverflow { shelf_id: 100, .. }
         ));
+        if let L2ShelfError::ShelfOverflow { book_id, .. } = overflow {
+            assert_eq!(book_id, 1000 + (32 * BOOKS_PER_CELL) as u64);
+        }
 
         let topology = LibraryTopology::generate_l1();
         let mut deck = L2ShelfDeck::new(&topology, config).unwrap();

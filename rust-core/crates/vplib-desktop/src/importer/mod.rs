@@ -33,8 +33,9 @@ pub const DEFAULT_DEVICE_ID: &str = "windows-desktop";
 pub const REASON_DUPLICATE: &str = "DUPLICATE";
 pub const REASON_UNSUPPORTED: &str = "UNSUPPORTED_FORMAT";
 pub const HASH_BUFFER_BYTES: usize = 64 * 1024;
-pub const SHELF_COLUMNS: u32 = 5;
-pub const SHELF_TIERS: u32 = 6;
+pub const SHELF_COLUMNS: u32 = 15;
+pub const SHELF_TIERS: u32 = 15;
+pub const BOOKS_PER_CELL: u32 = 20;
 pub const SLOTS_PER_SHELF_GROUP: u32 = SHELF_COLUMNS * SHELF_TIERS;
 
 const EPUB_CHARS_PER_PAGE: u64 = 500;
@@ -158,7 +159,8 @@ impl SpineSizing {
     }
 }
 
-/// 0-based slot assignment matching the L2 5-column x 6-tier shelf bay.
+/// 0-based slot assignment matching the L2 15-column x 15-tier shelf bay
+/// (20 books per cell).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShelfSlot {
     pub category_id: i32,
@@ -168,7 +170,7 @@ pub struct ShelfSlot {
     pub tier: u32,
 }
 
-/// Allocates dense next-free slots per category using the 5 x 6 L2 grid.
+/// Allocates dense next-free slots per category using the 15 x 15 L2 grid.
 #[derive(Debug, Clone, Default)]
 pub struct ShelfSlotAllocator {
     counts: HashMap<i32, u32>,
@@ -184,13 +186,14 @@ impl ShelfSlotAllocator {
     pub fn allocate(&mut self, category_id: i32) -> ShelfSlot {
         let ordinal = self.counts.get(&category_id).copied().unwrap_or(0);
         self.counts.insert(category_id, ordinal.saturating_add(1));
-        let cell = ordinal % SLOTS_PER_SHELF_GROUP;
+        let cell_ordinal = ordinal / BOOKS_PER_CELL;
+        let cell = cell_ordinal % SLOTS_PER_SHELF_GROUP;
         ShelfSlot {
             category_id,
-            slot_index: ordinal,
-            shelf_group_index: ordinal / SLOTS_PER_SHELF_GROUP,
-            column: cell / SHELF_TIERS,
-            tier: cell % SHELF_TIERS,
+            slot_index: cell,
+            shelf_group_index: cell_ordinal / SLOTS_PER_SHELF_GROUP,
+            column: cell % SHELF_COLUMNS,
+            tier: cell / SHELF_COLUMNS,
         }
     }
 

@@ -23,7 +23,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -80,11 +82,18 @@ private val SHELF_WOOD_HIGHLIGHT = Color(0xFFF2CE94)
 private val SHELF_BACK_WALL = Color(0xFF4A2A14)
 private val SHELF_INTERIOR_TOP = Color(0xFF36200F)
 private val SHELF_INTERIOR_BOTTOM = Color(0xFF5B371B)
-private const val SHELF_UNITS = 5
-private const val SHELF_TIERS = 6
-private const val TIER_WIDTH_BUDGET_DP = 64f
+private const val SHELF_UNITS = 15
+private const val SHELF_TIERS = 15
+private const val BOOKS_PER_CELL = 20
+private const val CELL_COUNT = SHELF_UNITS * SHELF_TIERS
+private const val NATURAL_SPINE_WIDTH_SUM_DP = 19.5f
+/** Minimum rendered cell size so spine titles stay readable at the default view. */
+private const val CELL_MIN_WIDTH_DP = 220f
+private const val CELL_MIN_HEIGHT_DP = 120f
+private const val BOOKCASE_WIDTH_DP = SHELF_UNITS * CELL_MIN_WIDTH_DP
+private const val BOOKCASE_HEIGHT_DP = SHELF_TIERS * CELL_MIN_HEIGHT_DP
 private const val MIN_ZOOM = 0.85f
-private const val MAX_ZOOM = 3.2f
+private const val MAX_ZOOM = 20f
 private val SHELF_UNIT_SPACING = 5.dp
 private val SHELF_BOARD_HEIGHT = 7.dp
 
@@ -106,10 +115,11 @@ private data class SpinePlacement(
     val book: LibraryBook,
     val unit: Int,
     val tier: Int,
-    val widthDp: Float,
+    /** Fraction of the cell width, sized so 20 books fit in one cell. */
+    val widthFraction: Float,
     val heightFraction: Float,
 ) {
-    /** Tier-major persisted shelf bay slot shared with Windows (0..29). */
+    /** Tier-major persisted shelf bay slot shared with Windows (0..224). */
     val slotIndex: Int get() = tier * SHELF_UNITS + unit
 }
 
@@ -124,61 +134,43 @@ private fun stableHash(text: String, salt: Int = 0): Int {
 }
 
 private fun layoutSpines(books: List<LibraryBook>): List<List<SpinePlacement>> {
-    // Stored column-major as [unit * SHELF_TIERS + tier] to preserve the 5x6
+    // Stored column-major as [unit * SHELF_TIERS + tier] to preserve the
     // Compose grid order, while persisted `shelfSlot` is tier-major (slot =
     // tier * SHELF_UNITS + unit), matching the Windows client.
-    val tiers = MutableList(SHELF_UNITS * SHELF_TIERS) { mutableListOf<SpinePlacement>() }
-    val cellWidths = FloatArray(SHELF_UNITS * SHELF_TIERS)
+    val tiers = MutableList(CELL_COUNT) { mutableListOf<SpinePlacement>() }
     fun makePlacement(book: LibraryBook, unit: Int, tier: Int): SpinePlacement {
         val seed = stableHash(book.title + book.id, book.id.toInt())
         val widthDp = 15f + (abs(seed) % 7).toFloat()
         val heightFraction = 0.82f + ((abs(seed / 7) % 17).toFloat() / 100f)
-        return SpinePlacement(book, unit, tier, widthDp, heightFraction)
+        val widthFraction = widthDp / (BOOKS_PER_CELL * NATURAL_SPINE_WIDTH_SUM_DP)
+        return SpinePlacement(book, unit, tier, widthFraction, heightFraction)
     }
     val autoBooks = ArrayList<LibraryBook>(books.size)
     for (book in books) {
         val slot = book.shelfSlot
-        if (slot != null && slot in 0 until SHELF_UNITS * SHELF_TIERS) {
+        if (slot != null && slot in 0 until CELL_COUNT) {
             val unit = slot % SHELF_UNITS
             val tier = slot / SHELF_UNITS
             val cellIndex = unit * SHELF_TIERS + tier
-            val placement = makePlacement(book, unit, tier)
-            tiers[cellIndex].add(placement)
-            cellWidths[cellIndex] += placement.widthDp
+            tiers[cellIndex].add(makePlacement(book, unit, tier))
         } else {
             autoBooks.add(book)
         }
     }
     var unit = 0
     var tier = 0
-    var cursor = 0
-    var usedWidth = cellWidths[0]
-    fun advance() {
-        tier += 1
-        if (tier >= SHELF_TIERS) {
-            tier = 0
-            unit += 1
-        }
-        cursor = unit * SHELF_TIERS + tier
-        usedWidth = if (cursor in cellWidths.indices) cellWidths[cursor] else 0f
-    }
+    var cellIndex = 0
     for (book in autoBooks) {
-        if (unit >= SHELF_UNITS) break
-        val seed = stableHash(book.title + book.id, book.id.toInt())
-        val widthDp = 15f + (abs(seed) % 7).toFloat()
-        while (unit < SHELF_UNITS &&
-            usedWidth > 0f &&
-            usedWidth + widthDp > TIER_WIDTH_BUDGET_DP
-        ) {
-            advance()
+        while (unit < SHELF_UNITS && tiers[cellIndex].size >= BOOKS_PER_CELL) {
+            tier += 1
+            if (tier >= SHELF_TIERS) {
+                tier = 0
+                unit += 1
+            }
+            cellIndex = unit * SHELF_TIERS + tier
         }
         if (unit >= SHELF_UNITS) break
-        val heightFraction = 0.82f + ((abs(seed / 7) % 17).toFloat() / 100f)
-        val placement = SpinePlacement(book, unit, tier, widthDp, heightFraction)
-        val cellIndex = unit * SHELF_TIERS + tier
-        tiers[cellIndex].add(placement)
-        cellWidths[cellIndex] += widthDp
-        usedWidth = cellWidths[cellIndex]
+        tiers[cellIndex].add(makePlacement(book, unit, tier))
     }
     return tiers
 }
@@ -206,7 +198,7 @@ private fun generateFillerSpines(
     val spines = ArrayList<FillerSpine>(16)
     var cursor = 0f
     var index = 0
-    while (cursor < 130f && index < 24) {
+    while (cursor < CELL_MIN_WIDTH_DP + 10f && index < 32) {
         val seed = stableHash("f-$index", cellSeed)
         val width = 6.4f + (stablePositive(seed) % 5) * 0.85f
         val height = 0.72f + (stablePositive(seed / 7) % 24) / 100f
@@ -428,14 +420,15 @@ private fun spineColor(categoryColor: Color, seed: Int): Color {
 }
 
 /**
- * L2 front shelf view: five warm-wood shelf units, each six tiers high, showing
+ * L2 front shelf view: fifteen straight warm-wood shelf units spread over
+ * fifteen tiers, each cell holding up to twenty books, showing
  * only upright book spines (side faces) with vertical spine titles, bands and
  * status ribbon.
  *
- * The bookcase is rendered with 3D perspective (tilted shelf plane plus per-unit
- * yaw and camera parallax) and supports two-finger pinch zoom / pan for finding
- * books, double-tap to reset zoom, and single-finger horizontal swipe to switch
- * to the adjacent category shelf while at default zoom.
+ * The bookcase is drawn as a straight, level 15x15 grid (no per-unit yaw or
+ * tilted plane) and supports two-finger pinch zoom / pan for finding books,
+ * double-tap to reset zoom, and single-finger horizontal swipe to switch to the
+ * adjacent category shelf while at default zoom.
  */
 @Composable
 fun L2ShelfScreen(
@@ -466,8 +459,16 @@ fun L2ShelfScreen(
     }
     val tiers = remember(categoryBooks) { layoutSpines(categoryBooks) }
     val laidOutCount = remember(tiers) { tiers.sumOf { it.size } }
-    val density = LocalDensity.current
     val focusRequester = remember { FocusRequester() }
+    val density = LocalDensity.current
+    val contentCenter = remember(density) {
+        with(density) {
+            Offset(
+                BOOKCASE_WIDTH_DP.dp.toPx() * 0.5f,
+                BOOKCASE_HEIGHT_DP.dp.toPx() * 0.5f,
+            )
+        }
+    }
 
     var zoom by remember(categoryId) { mutableStateOf(1f) }
     var pan by remember(categoryId) { mutableStateOf(Offset.Zero) }
@@ -487,7 +488,7 @@ fun L2ShelfScreen(
         val target = dragTargetSlot
         draggingBookId = null
         dragTargetSlot = null
-        if (commit && target != null && target in 0 until SHELF_UNITS * SHELF_TIERS) {
+        if (commit && target != null && target in 0 until CELL_COUNT) {
             android.util.Log.i(
                 "VplibL2",
                 "spine drop book=${book.id} category=$categoryId slot=$target",
@@ -544,8 +545,9 @@ fun L2ShelfScreen(
         android.util.Log.i(
             "VplibL2",
             "L2 shelf front view category=$categoryId name=$categoryName zone=$zone " +
-                "5x6 grid slots=30 books=${categoryBooks.size} laid_out=$laidOutCount " +
-                "spine_only=true perspective3d=true spines rendered",
+                "15x15 grid slots=$CELL_COUNT books_per_cell=$BOOKS_PER_CELL " +
+                "books=${categoryBooks.size} laid_out=$laidOutCount " +
+                "spine_only=true straight_grid=true spines rendered",
         )
     }
 
@@ -635,7 +637,7 @@ fun L2ShelfScreen(
                             modifier = Modifier.weight(1f).padding(start = 12.dp),
                         ) {
                             Text(
-                                text = "${categoryBooks.size} 本藏书 · 5列 × 6层" +
+                                text = "${categoryBooks.size} 本藏书 · 15列 × 15层" +
                                     if (!importStatus.isNullOrBlank()) " · $importStatus" else "",
                                 color = Color(0xFFFFE0B2),
                                 fontSize = 11.sp,
@@ -645,9 +647,9 @@ fun L2ShelfScreen(
                             )
                             Text(
                                 text = if (zoom > 1.02f) {
-                                    "已放大 ${"%.1f".format(zoom)}x · 双指移动 / 双击复位"
+                                    "已放大 ${"%.1f".format(zoom)}x · 拖动平移 / 双击复位"
                                 } else {
-                                    "双指缩放查找 · 双击放大 · 左右滑动换架"
+                                    "拖动平移书架 · 双指缩放(最大20x) · 双击放大"
                                 },
                                 color = Color(0xFFE8C9A6).copy(alpha = 0.8f),
                                 fontSize = 9.sp,
@@ -683,7 +685,7 @@ fun L2ShelfScreen(
 
             Spacer(Modifier.height(6.dp))
 
-            // 3D bookcase: five vertical shelf units with perspective tilt and pinch zoom.
+            // Straight bookcase: fifteen vertical shelf units with pinch zoom.
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -692,16 +694,23 @@ fun L2ShelfScreen(
                     .pointerInput(categoryId) {
                         detectTapGestures(
                             onTap = { LibrarySurfaceView.notifyActiveUserActivity() },
-                            onDoubleTap = {
+                            onDoubleTap = { tap ->
                                 LibrarySurfaceView.notifyActiveUserActivity()
                                 if (zoom > 1.02f) {
                                     zoom = 1f
                                     pan = Offset.Zero
                                     android.util.Log.i("VplibL2", "L2 pinch zoom=1.00 reset")
                                 } else {
-                                    zoom = 2.0f
-                                    pan = Offset.Zero
-                                    android.util.Log.i("VplibL2", "L2 pinch zoom=2.00 double_tap")
+                                    val newZoom = 4.0f
+                                    val ratio = newZoom / zoom
+                                    pan = Offset(
+                                        tap.x - contentCenter.x -
+                                            (tap.x - pan.x - contentCenter.x) * ratio,
+                                        tap.y - contentCenter.y -
+                                            (tap.y - pan.y - contentCenter.y) * ratio,
+                                    )
+                                    zoom = newZoom
+                                    android.util.Log.i("VplibL2", "L2 pinch zoom=4.00 double_tap")
                                 }
                             },
                         )
@@ -711,7 +720,6 @@ fun L2ShelfScreen(
                             awaitFirstDown(requireUnconsumed = false)
                             LibrarySurfaceView.notifyActiveUserActivity()
                             var mode = 0 // 0 = undecided, 1 = single pointer, 2 = transform
-                            var swipeTotal = 0f
                             var lastLog = 0L
                             do {
                                 val event = awaitPointerEvent()
@@ -722,13 +730,19 @@ fun L2ShelfScreen(
                                 if (pressed.size >= 2) {
                                     mode = 2
                                     val zoomFactor = event.calculateZoom()
-                                    val panDelta = event.calculatePan()
-                                    if (zoomFactor != 1f || panDelta != Offset.Zero) {
+                                    val centroid = event.calculateCentroid()
+                                    val prevCentroid = event.calculateCentroid(useCurrent = false)
+                                    if (zoomFactor != 1f || centroid != prevCentroid) {
                                         val newZoom = (zoom * zoomFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                                        val ratio = newZoom / zoom
+                                        // Keep the content point under the pinch centroid fixed.
+                                        pan = Offset(
+                                            centroid.x - contentCenter.x -
+                                                (prevCentroid.x - pan.x - contentCenter.x) * ratio,
+                                            centroid.y - contentCenter.y -
+                                                (prevCentroid.y - pan.y - contentCenter.y) * ratio,
+                                        )
                                         zoom = newZoom
-                                        // Unlimited pan: never clamp the shelf offset so it can be
-                                        // dragged freely past any edge at every zoom level.
-                                        pan = Offset(pan.x + panDelta.x, pan.y + panDelta.y)
                                         val now = System.currentTimeMillis()
                                         if (now - lastLog > 350L) {
                                             lastLog = now
@@ -752,48 +766,41 @@ fun L2ShelfScreen(
                                     if (mode == 1 && draggingBookId == null && !change.isConsumed) {
                                         val dx = change.position.x - change.previousPosition.x
                                         val dy = change.position.y - change.previousPosition.y
-                                        if (zoom > 1.02f) {
-                                            // Unlimited drag pan without boundary clamping.
-                                            pan = Offset(pan.x + dx, pan.y + dy)
-                                            change.consume()
-                                        } else {
-                                            swipeTotal += dx
-                                        }
+                                        // The bookcase is larger than the viewport, so a
+                                        // single-finger drag always pans it freely.
+                                        pan = Offset(pan.x + dx, pan.y + dy)
+                                        change.consume()
                                     }
                                 }
                             } while (event.changes.any { it.pressed })
-                            if (mode == 1 && zoom <= 1.02f) {
-                                if (swipeTotal < -120f) switchBy(1)
-                                else if (swipeTotal > 120f) switchBy(-1)
-                            }
                         }
                     },
                 shape = RoundedCornerShape(4.dp),
                 color = SHELF_WOOD_MID,
                 tonalElevation = 2.dp,
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    SHELF_WOOD_LIGHT,
-                                    SHELF_WOOD_MID,
-                                    SHELF_WOOD_DARK,
+                Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+                    Box(
+                        modifier = Modifier
+                            .wrapContentSize(Alignment.TopStart, unbounded = true)
+                            .requiredSize(BOOKCASE_WIDTH_DP.dp, BOOKCASE_HEIGHT_DP.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        SHELF_WOOD_LIGHT,
+                                        SHELF_WOOD_MID,
+                                        SHELF_WOOD_DARK,
+                                    ),
                                 ),
-                            ),
-                        )
-                        .graphicsLayer {
-                            scaleX = zoom
-                            scaleY = zoom
-                            translationX = pan.x
-                            translationY = pan.y
-                            rotationX = if (zoom > 1.4f) 1.5f else 6f
-                            cameraDistance = 14f * density.density
-                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
-                        },
-                ) {
+                            )
+                            .graphicsLayer {
+                                scaleX = zoom
+                                scaleY = zoom
+                                translationX = pan.x
+                                translationY = pan.y
+                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
+                            },
+                    ) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -823,20 +830,10 @@ fun L2ShelfScreen(
                             horizontalArrangement = Arrangement.spacedBy(SHELF_UNIT_SPACING),
                         ) {
                             for (unit in 0 until SHELF_UNITS) {
-                                // Per-unit yaw gives the bookcase a curved 3D front elevation.
-                                val unitYaw = (unit - 2) * -6f
                                 Column(
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight()
-                                        .graphicsLayer {
-                                            rotationY = unitYaw
-                                            cameraDistance = 16f * density.density
-                                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
-                                                if (unit < 2) 0f else if (unit > 2) 1f else 0.5f,
-                                                0.5f,
-                                            )
-                                        }
                                         .background(
                                             Brush.verticalGradient(
                                                 listOf(
@@ -891,9 +888,12 @@ fun L2ShelfScreen(
                                                         ),
                                                     ),
                                             ) {
-                                                // Dense decorative filler spines cover the whole cell.
-                                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                                    drawFillerSpines(fillers)
+                                                // Decorative filler spines only show in cells that
+                                                // are not full (fewer than 20 real books).
+                                                if (spines.size < BOOKS_PER_CELL) {
+                                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                                        drawFillerSpines(fillers)
+                                                    }
                                                 }
                                                 if (spines.isEmpty()) {
                                                     Box(
@@ -903,39 +903,42 @@ fun L2ShelfScreen(
                                                     )
                                                 }
                                                 // Real books sit in front of the filler row.
-                                                Row(
+                                                BoxWithConstraints(
                                                     modifier = Modifier
                                                         .fillMaxSize()
-                                                        .padding(horizontal = 2.dp, vertical = 1.dp),
-                                                    verticalAlignment = Alignment.Bottom,
-                                                    horizontalArrangement = Arrangement.spacedBy(1.dp),
+                                                        .padding(vertical = 1.dp),
                                                 ) {
-                                                    for (placement in spines) {
-                                                        ShelfSpine(
-                                                            zoom = zoom,
-                                                            placement = placement,
-                                                            categoryColor = color,
-                                                            unitYaw = unitYaw * 0.45f,
-                                                            highlighted = placement.book.id == highlightedBookId,
-                                                            dragging = draggingBookId == placement.book.id,
-                                                            onClick = {
-                                                                android.util.Log.i(
-                                                                    "VplibL2",
-                                                                    "spine selected book=${placement.book.id} category=$categoryId",
-                                                                )
-                                                                onBookClick(placement.book)
-                                                            },
-                                                            onDragStart = {
-                                                                draggingBookId = placement.book.id
-                                                                dragTargetSlot = placement.slotIndex
-                                                            },
-                                                            onDragMove = { rootPosition ->
-                                                                updateDragTarget(rootPosition)
-                                                            },
-                                                            onDragEnd = { commit ->
-                                                                finishSpineDrag(commit, placement.book)
-                                                            },
-                                                        )
+                                                    val cellWidthDp = maxWidth.value
+                                                    Row(
+                                                        modifier = Modifier.fillMaxSize(),
+                                                        verticalAlignment = Alignment.Bottom,
+                                                    ) {
+                                                        for (placement in spines) {
+                                                            ShelfSpine(
+                                                                placement = placement,
+                                                                cellWidthDp = cellWidthDp,
+                                                                categoryColor = color,
+                                                                highlighted = placement.book.id == highlightedBookId,
+                                                                dragging = draggingBookId == placement.book.id,
+                                                                onClick = {
+                                                                    android.util.Log.i(
+                                                                        "VplibL2",
+                                                                        "spine selected book=${placement.book.id} category=$categoryId",
+                                                                    )
+                                                                    onBookClick(placement.book)
+                                                                },
+                                                                onDragStart = {
+                                                                    draggingBookId = placement.book.id
+                                                                    dragTargetSlot = placement.slotIndex
+                                                                },
+                                                                onDragMove = { rootPosition ->
+                                                                    updateDragTarget(rootPosition)
+                                                                },
+                                                                onDragEnd = { commit ->
+                                                                    finishSpineDrag(commit, placement.book)
+                                                                },
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -990,6 +993,7 @@ fun L2ShelfScreen(
                                 ),
                             ),
                     )
+                    }
                 }
             }
         }
@@ -1002,10 +1006,9 @@ fun L2ShelfScreen(
 
 @Composable
 private fun ShelfSpine(
-    zoom: Float = 1f,
     placement: SpinePlacement,
+    cellWidthDp: Float,
     categoryColor: Color,
-    unitYaw: Float,
     highlighted: Boolean,
     dragging: Boolean,
     onClick: () -> Unit,
@@ -1026,7 +1029,10 @@ private fun ShelfSpine(
     val rotatedTitle = isRotatedSpineTitle(book.title)
     val titleChars = book.title.take(12)
     val rotatedTitleText = book.title.trim().take(24)
-    val density = LocalDensity.current
+    val spineWidthDp = (cellWidthDp * placement.widthFraction).coerceAtLeast(1f)
+    val titleFontSize = (spineWidthDp * 0.62f).coerceAtLeast(2f).sp
+    val titleLineHeight = (titleFontSize.value * 0.80f).sp
+    val titleLetterSpacing = (titleFontSize.value * -0.045f).sp
     var dragOffset by remember(book.id) { mutableStateOf(Offset.Zero) }
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val currentOnDragStart by rememberUpdatedState(onDragStart)
@@ -1035,13 +1041,11 @@ private fun ShelfSpine(
 
     Box(
         modifier = Modifier
-            .width(placement.widthDp.dp)
+            .width(spineWidthDp.dp)
             .fillMaxHeight(placement.heightFraction)
             .zIndex(if (dragging) 10f else 0f)
             .onGloballyPositioned { coordinates = it }
             .graphicsLayer {
-                rotationY = unitYaw
-                cameraDistance = 12f * density.density
                 translationX = dragOffset.x
                 translationY = dragOffset.y
                 scaleX = if (dragging) 1.08f else 1f
@@ -1115,8 +1119,8 @@ private fun ShelfSpine(
             if (ribbonColor != null) {
                 Box(
                     modifier = Modifier
-                        .width(3.dp)
-                        .height(14.dp)
+                        .width(1.dp)
+                        .height(8.dp)
                         .align(Alignment.TopEnd)
                         .background(ribbonColor)
                         .testTag("l2_book_ribbon_${book.id}"),
@@ -1125,7 +1129,7 @@ private fun ShelfSpine(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 6.dp, bottom = 5.dp, start = 1.dp, end = 1.5.dp),
+                    .padding(top = 2.dp, bottom = 1.5.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (rotatedTitle) {
@@ -1143,9 +1147,9 @@ private fun ShelfSpine(
                         Text(
                             text = rotatedTitleText,
                             color = Color(0xFFF6EBDC),
-                            fontSize = (8f / zoom).sp,
-                            lineHeight = (8f / zoom).sp,
-                            letterSpacing = (-0.3f / zoom).sp,
+                            fontSize = titleFontSize,
+                            lineHeight = titleFontSize,
+                            letterSpacing = titleLetterSpacing,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             softWrap = false,
@@ -1161,8 +1165,8 @@ private fun ShelfSpine(
                             Text(
                                 text = ch.toString(),
                                 color = Color(0xFFF6EBDC),
-                                fontSize = (8f / zoom).sp,
-                                lineHeight = (7.4f / zoom).sp,
+                                fontSize = titleFontSize,
+                                lineHeight = titleLineHeight,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )

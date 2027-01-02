@@ -12,9 +12,9 @@ use glam::{Vec2, Vec3};
 use vplib_scene::{Aabb, SHELF_HEIGHT, SHELF_WIDTH};
 
 /// Number of book columns in the canonical L2 shelf bay.
-pub const SHELF_COLUMNS: usize = 5;
+pub const SHELF_COLUMNS: usize = 15;
 /// Number of horizontal book tiers in the canonical L2 shelf bay.
-pub const SHELF_ROWS: usize = 6;
+pub const SHELF_ROWS: usize = 15;
 
 /// Canonical shelf bay visual dimensions, aligned with the L1 topology AABB.
 pub const SHELF_FRAME_WIDTH: f32 = SHELF_WIDTH;
@@ -499,8 +499,9 @@ mod tests {
     fn shelf_frame_mesh_is_valid_and_matches_canonical_dimensions() {
         let mesh = build_shelf_frame_mesh();
         assert_eq!(mesh.validate(), Ok(()));
-        assert_eq!(mesh.triangle_count(), 34 * 12);
-        assert_eq!(mesh.vertex_count(), 34 * 24);
+        let boxes = 5 + (SHELF_COLUMNS - 1) + (SHELF_ROWS - 1) * SHELF_COLUMNS;
+        assert_eq!(mesh.triangle_count(), boxes * 12);
+        assert_eq!(mesh.vertex_count(), boxes * 24);
         assert_eq!(mesh.indices.len(), mesh.triangle_count() * 3);
 
         let bounds = mesh.bounds().expect("shelf bounds");
@@ -522,7 +523,7 @@ mod tests {
             for row in 0..SHELF_ROWS {
                 let cell = shelf_cell_bounds(column, row).expect("valid shelf cell");
                 assert!(bounds.contains_aabb(&cell));
-                assert!(cell.size().x > 0.4 && cell.size().y > 0.2);
+                assert!(cell.size().x > 0.05 && cell.size().y > 0.03);
                 let center = cell.center();
                 let key = (
                     (center.x * 1000.0).round() as i32,

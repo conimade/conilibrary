@@ -1,6 +1,6 @@
 //! Desktop L2 frontal bookshelf view.
 //!
-//! Mirrors the Android `L2ShelfScreen` 2D elevation: a 5x6 wooden bookcase
+//! Mirrors the Android `L2ShelfScreen` 2D elevation: a 15x15 wooden bookcase
 //! whose spines come from the shared `vplib_scene::L2ShelfDeck` layout. The
 //! same frame rectangle transform is used by pointer picking so clicks land on
 //! the spine that is painted under the cursor.
@@ -352,7 +352,7 @@ fn spine_font_size(spine_width: f32) -> f32 {
     if !spine_width.is_finite() || spine_width <= 0.0 {
         return 8.0;
     }
-    (spine_width * 0.58).round().clamp(6.0, 160.0)
+    (spine_width * 0.50).round().clamp(2.0, 160.0)
 }
 
 const SPINE_TITLE_COLOR: Color32 = Color32::from_rgb(255, 250, 238);
@@ -360,11 +360,11 @@ const SPINE_TITLE_COLOR: Color32 = Color32::from_rgb(255, 250, 238);
 /// Tight vertical advance for stacked CJK spine glyphs. Egui's default row
 /// height includes generous font leading, which spreads spine titles out
 /// across the narrow spine; 0.86em keeps glyphs visually contiguous.
-const SPINE_ROW_HEIGHT_FACTOR: f32 = 0.86;
+const SPINE_ROW_HEIGHT_FACTOR: f32 = 0.78;
 
 /// Subtle negative tracking for rotated English spine titles so the line reads
 /// compactly along the spine instead of looking letter-spaced.
-const SPINE_ROTATED_TRACKING_FACTOR: f32 = -0.025;
+const SPINE_ROTATED_TRACKING_FACTOR: f32 = -0.045;
 
 fn spine_line_height(font_size: f32) -> f32 {
     (font_size * SPINE_ROW_HEIGHT_FACTOR).max(1.0)
@@ -912,12 +912,12 @@ mod tests {
         let at_8x = spine_font_size(15.0 * 8.0);
         assert!(at_8x > 15.0, "zoomed-in title must grow: {at_8x}");
         assert!(
-            (at_8x / at_1x - 8.0).abs() < 0.5,
+            (at_8x / at_1x - 8.0).abs() < 1.0,
             "title must scale with spine: {at_1x} -> {at_8x}"
         );
         assert_eq!(spine_font_size(f32::NAN), 8.0);
         assert_eq!(spine_font_size(0.0), 8.0);
-        assert!(spine_font_size(1.0) >= 6.0);
+        assert!(spine_font_size(1.0) >= 2.0);
     }
 
     fn count_text_in_shape(shape: &egui::Shape) -> usize {

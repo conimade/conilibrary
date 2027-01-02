@@ -71,7 +71,7 @@ data class BookSource(
     val openStream: StreamOpener,
 )
 
-/** 0-based slot assignment matching the L2 5-column x 6-tier shelf bay. */
+/** 0-based slot assignment matching the L2 15-column x 15-tier shelf bay (20 books per cell). */
 data class ShelfSlot(
     val categoryId: Int,
     val slotIndex: Int,
@@ -176,7 +176,7 @@ object SpineSizing {
     private const val SIZE_REFERENCE_MB = 64.0
 }
 
-/** Allocates dense next-free slots per category using the 5 x 6 L2 grid. */
+/** Allocates dense next-free slots per category using the 15 x 15 L2 grid. */
 class ShelfSlotAllocator(initialCounts: Map<Int, Int> = emptyMap()) {
     private val counts = HashMap<Int, Int>(initialCounts)
 
@@ -184,14 +184,15 @@ class ShelfSlotAllocator(initialCounts: Map<Int, Int> = emptyMap()) {
     fun allocate(categoryId: Int): ShelfSlot {
         val ordinal = counts[categoryId] ?: 0
         counts[categoryId] = ordinal + 1
-        val group = ordinal / SLOTS_PER_GROUP
-        val cell = ordinal % SLOTS_PER_GROUP
+        val cellOrdinal = ordinal / BOOKS_PER_CELL
+        val group = cellOrdinal / SLOTS_PER_GROUP
+        val cell = cellOrdinal % SLOTS_PER_GROUP
         return ShelfSlot(
             categoryId = categoryId,
-            slotIndex = ordinal,
+            slotIndex = cell,
             shelfGroupIndex = group,
-            column = cell / TIERS,
-            tier = cell % TIERS,
+            column = cell % COLUMNS,
+            tier = cell / COLUMNS,
         )
     }
 
@@ -199,8 +200,9 @@ class ShelfSlotAllocator(initialCounts: Map<Int, Int> = emptyMap()) {
     fun nextOrdinal(categoryId: Int): Int = counts[categoryId] ?: 0
 
     companion object {
-        const val COLUMNS = 5
-        const val TIERS = 6
+        const val COLUMNS = 15
+        const val TIERS = 15
+        const val BOOKS_PER_CELL = 20
         const val SLOTS_PER_GROUP = COLUMNS * TIERS
     }
 }

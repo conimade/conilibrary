@@ -216,12 +216,13 @@ class BookImporterTest {
         assertEquals(50, database.syncLogDao().getAll().size)
 
         val slots = firstReport.imported.map { it.shelfSlot }
-        assertEquals((0 until 50).toList(), slots.map { it.slotIndex }.sorted())
+        assertEquals(listOf(0, 1, 2), slots.map { it.slotIndex }.distinct().sorted())
         assertTrue(firstReport.imported.all { it.categoryId == 1 })
-        assertEquals(30, slots.count { it.shelfGroupIndex == 0 })
-        assertEquals(20, slots.count { it.shelfGroupIndex == 1 })
-        assertEquals(50, slots.map { it.shelfGroupIndex to (it.column to it.tier) }.distinct().size)
-        assertTrue(slots.all { it.column in 0 until 5 && it.tier in 0 until 6 })
+        assertEquals(50, slots.count { it.shelfGroupIndex == 0 })
+        assertEquals(20, slots.count { it.slotIndex == 0 })
+        assertEquals(20, slots.count { it.slotIndex == 1 })
+        assertEquals(10, slots.count { it.slotIndex == 2 })
+        assertTrue(slots.all { it.column in 0 until 15 && it.tier in 0 until 15 })
         assertTrue(firstReport.imported.all { it.spineWidthMm in 18..55 })
 
         val secondReport = runBlocking { importer.importFiles(files) }
@@ -498,24 +499,25 @@ class BookImporterTest {
             }
         }
 
-        val allocator = ShelfSlotAllocator(mapOf(1 to 0, 13 to 29))
+        val lastOrdinalOfGroup = ShelfSlotAllocator.SLOTS_PER_GROUP * ShelfSlotAllocator.BOOKS_PER_CELL - 1
+        val allocator = ShelfSlotAllocator(mapOf(1 to 0, 13 to lastOrdinalOfGroup))
         val first = allocator.allocate(1)
         assertEquals(0, first.slotIndex)
         assertEquals(0, first.shelfGroupIndex)
         assertEquals(0, first.column)
         assertEquals(0, first.tier)
         val overflow = allocator.allocate(13)
-        assertEquals(29, overflow.slotIndex)
+        assertEquals(224, overflow.slotIndex)
         assertEquals(0, overflow.shelfGroupIndex)
-        assertEquals(4, overflow.column)
-        assertEquals(5, overflow.tier)
+        assertEquals(14, overflow.column)
+        assertEquals(14, overflow.tier)
         val nextShelf = allocator.allocate(13)
-        assertEquals(30, nextShelf.slotIndex)
+        assertEquals(0, nextShelf.slotIndex)
         assertEquals(1, nextShelf.shelfGroupIndex)
         assertEquals(0, nextShelf.column)
         assertEquals(0, nextShelf.tier)
         assertEquals(1, allocator.nextOrdinal(1))
-        assertEquals(31, allocator.nextOrdinal(13))
+        assertEquals(lastOrdinalOfGroup + 2, allocator.nextOrdinal(13))
     }
 
     @Test

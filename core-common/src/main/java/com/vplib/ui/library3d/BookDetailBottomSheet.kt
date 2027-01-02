@@ -174,6 +174,7 @@ data class LibraryShelfLayout(
         val current = placementOf(book.id) ?: return this
         val shelf = shelves[current.categoryId] ?: return this
         if (current.slotIndex == targetSlotIndex) return this
+        if (shelf.slots[targetSlotIndex].orEmpty().size >= BOOKS_PER_SLOT) return this
 
         val updatedSlots = shelf.slots.toMutableMap()
         val source = updatedSlots[current.slotIndex].orEmpty()
@@ -198,7 +199,10 @@ data class LibraryShelfLayout(
     }
 
     companion object {
-        const val SHELF_SLOT_CAPACITY = 30
+        const val SHELF_COLUMNS = 15
+        const val SHELF_TIERS = 15
+        const val BOOKS_PER_SLOT = 20
+        const val SHELF_SLOT_CAPACITY = SHELF_COLUMNS * SHELF_TIERS
 
         fun build(
             books: List<LibraryBook>,
