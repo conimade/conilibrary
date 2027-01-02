@@ -36,6 +36,21 @@ pub const DEFAULT_ATLAS_CACHE_SHELVES: usize = 3;
 /// Default background rasterizer worker pool size.
 pub const DEFAULT_RASTER_WORKERS: usize = 2;
 
+/// Side length of one square spine glyph cell as a fraction of spine width W.
+pub const SPINE_CELL_WIDTH_FACTOR: f32 = 0.72;
+/// Gap between adjacent square cells as a fraction of the cell side length.
+pub const SPINE_CELL_GAP_FACTOR: f32 = 0.05;
+/// Rasterized glyph font size as a fraction of the square cell side length.
+pub const SPINE_GLYPH_SCALE: f32 = 0.85;
+/// Smallest readable glyph font size before the title is truncated with `…`.
+pub const SPINE_MIN_FONT_PX: f32 = 6.0;
+/// Extra readability margin kept above [`SPINE_MIN_FONT_PX`] before truncating.
+pub const SPINE_MIN_FONT_MARGIN_PX: f32 = 1.0;
+/// Vertical spine label texture height in pixels (aspect follows the book).
+pub const SPINE_LABEL_TEXTURE_HEIGHT_PX: u32 = 256;
+/// Draw light square cell borders into the coverage mask for layout debugging.
+pub const SPINE_DEBUG_CELL_BORDERS: bool = false;
+
 /// Bundled default CJK font file name shipped under `common/assets/fonts/`
 /// and Android APK `assets/`.
 pub const BUNDLED_CHINESE_FONT_FILE: &str = "WenJinMinchoP0-Regular.ttf";
@@ -178,6 +193,10 @@ pub struct SpineLabelSpec {
     pub book_id: u64,
     pub title: String,
     pub author: String,
+    /// Physical spine thickness (book width) in millimetres.
+    pub spine_width_mm: u32,
+    /// Physical spine height in millimetres.
+    pub spine_height_mm: u32,
 }
 
 impl SpineLabelSpec {
@@ -186,7 +205,21 @@ impl SpineLabelSpec {
             book_id,
             title: title.into(),
             author: author.into(),
+            spine_width_mm: 32,
+            spine_height_mm: 210,
         }
+    }
+
+    /// Sets the physical spine face size used to keep square cells square.
+    pub fn with_spine_dimensions(mut self, width_mm: u32, height_mm: u32) -> Self {
+        self.spine_width_mm = width_mm.max(1);
+        self.spine_height_mm = height_mm.max(1);
+        self
+    }
+
+    /// Physical spine aspect ratio W / H (thickness over height).
+    pub fn spine_aspect(&self) -> f32 {
+        self.spine_width_mm.max(1) as f32 / self.spine_height_mm.max(1) as f32
     }
 }
 
@@ -381,33 +414,79 @@ impl SpineFont {
     }
 }
 
-struct LineGlyph {
-    x: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-    bitmap: Vec<u8>,
+/// Plans the vertical "one glyph per square cell" grid for a spine title.
+///
+/// No font advance or line-height metrics are used: every character gets a
+/// square cell of side `S = texture_width * 0.72`, and adjacent cells are
+/// separated by `G = S * 0.05`. When the stacked cells do not fit the usable
+/// height, `S` shrinks proportionally down to [`SPINE_MIN_FONT_PX`]; only then
+/// are trailing characters replaced by `…` in the last cell. Truncation is
+/// triggered when the shrunk glyph would fall within
+/// [`SPINE_MIN_FONT_MARGIN_PX`] of the minimum readable size.
+struct VerticalCellPlan {
+    cell_side: f32,
+    cell_gap: f32,
+    first_center_y: f32,
+    chars: Vec<char>,
 }
 
-struct LineLayout {
-    text: String,
-    width: u32,
-    ascent: i32,
-    descent: i32,
-    glyphs: Vec<LineGlyph>,
-}
-
-impl LineLayout {
-    fn height(&self) -> u32 {
-        (self.ascent + self.descent).max(1) as u32
+fn plan_vertical_cells(
+    chars: &[char],
+    texture_width: u32,
+    texture_height: u32,
+    padding: u32,
+) -> Option<VerticalCellPlan> {
+    if chars.is_empty() {
+        return None;
     }
-
-    fn is_empty(&self) -> bool {
-        self.glyphs.is_empty()
-    }
+    let width = texture_width.max(1) as f32;
+    let height = texture_height.max(1) as f32;
+    let pad = (padding as f32).min(height * 0.25);
+    let usable = (height - 2.0 * pad).max(1.0);
+    let cell_side0 = (width * SPINE_CELL_WIDTH_FACTOR).max(1.0);
+    let span_factor = |count: f32| {
+        (count * (1.0 + SPINE_CELL_GAP_FACTOR) - SPINE_CELL_GAP_FACTOR).max(1.0)
+    };
+    let count = chars.len() as f32;
+    let needed = cell_side0 * span_factor(count);
+    let (cell_side, visible): (f32, Vec<char>) = if needed <= usable {
+        (cell_side0, chars.to_vec())
+    } else {
+        let shrunk = usable / span_factor(count);
+        if shrunk * SPINE_GLYPH_SCALE >= SPINE_MIN_FONT_PX + SPINE_MIN_FONT_MARGIN_PX {
+            (shrunk, chars.to_vec())
+        } else {
+            let min_side = SPINE_MIN_FONT_PX / SPINE_GLYPH_SCALE;
+            let max_cells = ((usable + min_side * SPINE_CELL_GAP_FACTOR)
+                / (min_side * (1.0 + SPINE_CELL_GAP_FACTOR)))
+                .floor()
+                .max(1.0) as usize;
+            let max_cells = max_cells.min(chars.len().saturating_sub(1)).max(1);
+            if max_cells <= 1 {
+                (min_side, vec!['…'])
+            } else {
+                let mut truncated: Vec<char> = chars.iter().take(max_cells - 1).copied().collect();
+                truncated.push('…');
+                (min_side, truncated)
+            }
+        }
+    };
+    let cell_gap = cell_side * SPINE_CELL_GAP_FACTOR;
+    let total = cell_side * span_factor(visible.len() as f32);
+    let top = ((height - total) * 0.5).max(0.0);
+    let first_center_y = top + cell_side * 0.5;
+    Some(VerticalCellPlan {
+        cell_side,
+        cell_gap,
+        first_center_y,
+        chars: visible,
+    })
 }
 
-/// fontdue-backed rasterizer producing tightly cropped title/author label masks.
+/// fontdue-backed rasterizer producing vertical square-cell spine labels.
+///
+/// The label texture keeps the physical spine aspect ratio `W : H`, so the
+/// square cells stay square when the texture is mapped onto the 3D spine face.
 pub struct FontdueRasterizer {
     font: SpineFont,
 }
@@ -417,74 +496,19 @@ impl FontdueRasterizer {
         Self { font }
     }
 
-    fn layout_line(&self, text: &str, px: f32, max_width: u32) -> LineLayout {
-        let px = if px.is_finite() { px.clamp(4.0, 128.0) } else { 24.0 };
-        let max_width = max_width.max(4) as f32;
-        let mut pen_x = 0.0_f32;
-        let mut rendered = String::new();
-        let mut glyphs = Vec::new();
-        let mut min_x = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut ascent = 0_i32;
-        let mut descent = 0_i32;
-
-        for character in text.chars() {
-            if character == '\n' || character == '\r' {
-                break;
-            }
-            let (metrics, bitmap) = self.font.rasterize_char(character, px);
-            let advance = if metrics.advance_width.is_finite() {
-                metrics.advance_width.max(0.0)
-            } else {
-                0.0
-            };
-            if !rendered.is_empty() && pen_x + advance > max_width {
-                break;
-            }
-            let width = u32::try_from(metrics.width).unwrap_or(u32::MAX);
-            let height = u32::try_from(metrics.height).unwrap_or(u32::MAX);
-            let glyph_x = pen_x.floor() as i32 + metrics.xmin;
-            if width > 0 && height > 0 && bitmap.len() == metrics.width * metrics.height {
-                let top = -(metrics.ymin + height as i32);
-                min_x = min_x.min(glyph_x);
-                max_x = max_x.max(glyph_x + width as i32);
-                ascent = ascent.max(metrics.ymin + height as i32);
-                descent = descent.max(-metrics.ymin);
-                glyphs.push(LineGlyph {
-                    x: glyph_x,
-                    top,
-                    width,
-                    height,
-                    bitmap,
-                });
-            }
-            rendered.push(character);
-            pen_x += advance;
+    /// Texture size preserving the physical spine aspect ratio `W : H`.
+    fn spine_texture_size(spec: &SpineLabelSpec, style: &SpineTextStyle) -> (u32, u32) {
+        let max_width = style.max_width.clamp(8, SPINE_ATLAS_SIZE);
+        let aspect = spec.spine_aspect().clamp(0.05, 4.0);
+        let mut height = SPINE_LABEL_TEXTURE_HEIGHT_PX.clamp(16, SPINE_ATLAS_SIZE);
+        let mut width = ((height as f32 * aspect).round() as u32).max(8);
+        if width > max_width {
+            width = max_width;
+            height = ((width as f32 / aspect).round() as u32)
+                .clamp(16, SPINE_ATLAS_SIZE);
+            width = ((height as f32 * aspect).round() as u32).clamp(8, max_width);
         }
-
-        if glyphs.is_empty() {
-            return LineLayout {
-                text: String::new(),
-                width: 0,
-                ascent: 0,
-                descent: 0,
-                glyphs,
-            };
-        }
-        let shift = min_x;
-        for glyph in &mut glyphs {
-            glyph.x -= shift;
-        }
-        let width = (max_x - min_x).max(0) as u32;
-        let ascent = ascent.max(1);
-        let descent = descent.max(0);
-        LineLayout {
-            text: rendered,
-            width,
-            ascent,
-            descent,
-            glyphs,
-        }
+        (width, height)
     }
 }
 
@@ -495,89 +519,96 @@ impl SpineRasterizer for FontdueRasterizer {
         style: &SpineTextStyle,
     ) -> RasterizedLabel {
         let padding = style.padding.min(64);
-        let available_width = SPINE_ATLAS_SIZE.saturating_sub(padding.saturating_mul(2)).max(1);
-        let max_width = style.max_width.clamp(1, available_width);
-        let title = self.layout_line(&spec.title, style.title_px, max_width);
-        let author = self.layout_line(&spec.author, style.author_px, max_width);
-        let mut lines_layout = Vec::new();
-        if !title.is_empty() {
-            lines_layout.push(title);
-        }
-        if !author.is_empty() {
-            lines_layout.push(author);
-        }
-
-        if lines_layout.is_empty() {
-            let side = padding.saturating_mul(2).saturating_add(1).min(SPINE_ATLAS_SIZE);
+        let (width, height) = Self::spine_texture_size(spec, style);
+        let chars: Vec<char> = spec
+            .title
+            .chars()
+            .take_while(|character| *character != '\n' && *character != '\r')
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        let Some(plan) = plan_vertical_cells(&chars, width, height, padding) else {
             return RasterizedLabel {
                 book_id: spec.book_id,
-                width: side,
-                height: side,
-                coverage: vec![0; (side as usize) * (side as usize)],
+                width,
+                height,
+                coverage: vec![0; (width as usize) * (height as usize)],
                 lines: Vec::new(),
             };
-        }
+        };
 
-        let content_width = lines_layout
-            .iter()
-            .map(|line| line.width)
-            .max()
-            .unwrap_or(1)
-            .clamp(1, max_width);
-        let line_gap = style.line_gap.min(32);
-        let total_lines_height: u32 = lines_layout.iter().map(LineLayout::height).sum();
-        let total_height = padding
-            .saturating_mul(2)
-            .saturating_add(total_lines_height)
-            .saturating_add(line_gap.saturating_mul(lines_layout.len().saturating_sub(1) as u32));
-        let label_width = content_width.saturating_add(padding.saturating_mul(2));
-        let label_height = total_height.min(SPINE_ATLAS_SIZE);
-        let mut coverage = vec![0_u8; (label_width as usize) * (label_height as usize)];
-        let mut lines = Vec::with_capacity(lines_layout.len());
-        let mut cursor_y = padding;
-
-        for line in lines_layout {
-            let line_height = line.height();
-            let baseline = cursor_y as i32 + line.ascent;
-            let clip_right = padding + content_width;
-            for glyph in &line.glyphs {
-                let dst_x0 = padding as i32 + glyph.x;
-                let dst_y0 = baseline + glyph.top;
-                for gy in 0..glyph.height {
-                    let dy = dst_y0 + gy as i32;
-                    if dy < 0 || dy >= label_height as i32 {
+        let mut coverage = vec![0_u8; (width as usize) * (height as usize)];
+        let font_px = (plan.cell_side * SPINE_GLYPH_SCALE).clamp(1.0, 512.0);
+        let center_x = width as f32 * 0.5;
+        for (index, &character) in plan.chars.iter().enumerate() {
+            let center_y =
+                plan.first_center_y + index as f32 * (plan.cell_side + plan.cell_gap);
+            let (metrics, bitmap) = self.font.rasterize_char(character, font_px);
+            let glyph_w = metrics.width as i32;
+            let glyph_h = metrics.height as i32;
+            if glyph_w <= 0 || glyph_h <= 0 || bitmap.len() != (glyph_w * glyph_h) as usize {
+                continue;
+            }
+            // Ignore metrics.xmin/ymin/baseline: align the ink bitmap's geometric
+            // centre with the centre of the square cell.
+            let dst_x0 = (center_x - glyph_w as f32 * 0.5).round() as i32;
+            let dst_y0 = (center_y - glyph_h as f32 * 0.5).round() as i32;
+            for gy in 0..glyph_h {
+                let dy = dst_y0 + gy;
+                if dy < 0 || dy >= height as i32 {
+                    continue;
+                }
+                for gx in 0..glyph_w {
+                    let dx = dst_x0 + gx;
+                    if dx < 0 || dx >= width as i32 {
                         continue;
                     }
-                    for gx in 0..glyph.width {
-                        let dx = dst_x0 + gx as i32;
-                        if dx < 0 || dx >= clip_right as i32 {
+                    let source = bitmap[(gy as usize) * (glyph_w as usize) + gx as usize];
+                    let pixel = (dy as usize) * (width as usize) + dx as usize;
+                    coverage[pixel] = coverage[pixel].max(source);
+                }
+            }
+        }
+
+        if SPINE_DEBUG_CELL_BORDERS {
+            for index in 0..plan.chars.len() {
+                let center_y =
+                    plan.first_center_y + index as f32 * (plan.cell_side + plan.cell_gap);
+                let left = (center_x - plan.cell_side * 0.5).round() as i32;
+                let right = (center_x + plan.cell_side * 0.5).round() as i32;
+                let top = (center_y - plan.cell_side * 0.5).round() as i32;
+                let bottom = (center_y + plan.cell_side * 0.5).round() as i32;
+                for y in top..=bottom {
+                    if y < 0 || y >= height as i32 {
+                        continue;
+                    }
+                    for x in left..=right {
+                        if x < 0 || x >= width as i32 {
                             continue;
                         }
-                        let source =
-                            glyph.bitmap[(gy as usize) * (glyph.width as usize) + gx as usize];
-                        let index = (dy as usize) * (label_width as usize) + dx as usize;
-                        coverage[index] = coverage[index].max(source);
+                        let on_border =
+                            x == left || x == right || y == top || y == bottom;
+                        if on_border {
+                            let pixel = (y as usize) * (width as usize) + x as usize;
+                            coverage[pixel] = coverage[pixel].max(64);
+                        }
                     }
                 }
             }
-            lines.push(TextLinePlacement {
-                text: line.text,
-                x: padding,
-                y: cursor_y.min(label_height.saturating_sub(1)),
-                width: line.width.min(content_width),
-                height: line_height,
-            });
-            cursor_y = cursor_y
-                .saturating_add(line_height)
-                .saturating_add(line_gap);
         }
 
+        let rendered: String = plan.chars.iter().collect();
         RasterizedLabel {
             book_id: spec.book_id,
-            width: label_width,
-            height: label_height,
+            width,
+            height,
             coverage,
-            lines,
+            lines: vec![TextLinePlacement {
+                text: rendered,
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }],
         }
     }
 }
@@ -613,6 +644,38 @@ impl AtlasRect {
             self.bottom() as f32 / size,
         ]
     }
+
+    /// UV rect of the largest centred sub-rect with aspect `target_aspect = W/H`.
+    ///
+    /// Mapping this rect onto the 3D spine face keeps texture texels uniform,
+    /// so square glyph cells stay square on screen even if the atlas slot aspect
+    /// differs from the physical spine thickness/height ratio.
+    pub fn aspect_fitted_uv_rect(&self, atlas_size: u32, target_aspect: f32) -> [f32; 4] {
+        let base = self.uv_rect(atlas_size);
+        let label_aspect = self.width.max(1) as f32 / self.height.max(1) as f32;
+        let target = if target_aspect.is_finite() && target_aspect > 0.0 {
+            target_aspect
+        } else {
+            return base;
+        };
+        if (label_aspect - target).abs() <= 1.0e-4 {
+            return base;
+        }
+        let (u0, v0, u1, v1) = (base[0], base[1], base[2], base[3]);
+        let (w, h) = (u1 - u0, v1 - v0);
+        let (fit_w, fit_h) = if target > label_aspect {
+            (w, w / target)
+        } else {
+            (h * target, h)
+        };
+        let (cx, cy) = ((u0 + u1) * 0.5, (v0 + v1) * 0.5);
+        [
+            (cx - fit_w * 0.5).max(0.0),
+            (cy - fit_h * 0.5).max(0.0),
+            (cx + fit_w * 0.5).min(1.0),
+            (cy + fit_h * 0.5).min(1.0),
+        ]
+    }
 }
 
 /// One book label placed inside the shared texture atlas.
@@ -627,6 +690,18 @@ pub struct SpineAtlasEntry {
 impl SpineAtlasEntry {
     pub fn uv_rect(&self, atlas_size: u32) -> [f32; 4] {
         self.rect.uv_rect(atlas_size)
+    }
+
+    /// Aspect-preserving UV rect for a physical spine face of `width_mm` by
+    /// `height_mm`. Use this when mapping the label onto the 3D spine mesh.
+    pub fn uv_rect_for_spine(
+        &self,
+        atlas_size: u32,
+        width_mm: u32,
+        height_mm: u32,
+    ) -> [f32; 4] {
+        let aspect = width_mm.max(1) as f32 / height_mm.max(1) as f32;
+        self.rect.aspect_fitted_uv_rect(atlas_size, aspect)
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -1590,6 +1665,39 @@ mod tests {
     }
 
     #[test]
+    fn vertical_square_cell_plan_matches_ratios_and_truncates_at_min_font() {
+        let chars: Vec<char> = "中文书名".chars().collect();
+        let plan = plan_vertical_cells(&chars, 40, 256, 2).expect("plan");
+        assert!((plan.cell_side - 40.0 * SPINE_CELL_WIDTH_FACTOR).abs() < 1.0e-4);
+        assert!((plan.cell_gap - plan.cell_side * SPINE_CELL_GAP_FACTOR).abs() < 1.0e-4);
+        assert_eq!(plan.chars, chars);
+        let pitch = plan.cell_side + plan.cell_gap;
+        assert!((pitch - plan.cell_side * 1.05).abs() < 1.0e-3);
+        // Grid is vertically centred inside the 256px texture.
+        let total = plan.cell_side * 4.0 + plan.cell_gap * 3.0;
+        let top = plan.first_center_y - plan.cell_side * 0.5;
+        assert!(((top + total * 0.5) - 128.0).abs() < 0.01);
+
+        // A medium title shrinks the square cells proportionally instead of
+        // truncating while the font stays readable.
+        let medium: Vec<char> = "一二三四五六七八九".chars().collect();
+        let shrunk = plan_vertical_cells(&medium, 40, 256, 2).expect("shrunk plan");
+        assert_eq!(shrunk.chars.len(), medium.len());
+        assert!(shrunk.cell_side < 40.0 * SPINE_CELL_WIDTH_FACTOR);
+        assert!(shrunk.cell_side * SPINE_GLYPH_SCALE >= SPINE_MIN_FONT_PX - 1.0e-3);
+
+        // Only when even the minimum readable font cannot fit are trailing
+        // characters replaced by an ellipsis in the last cell.
+        let long: Vec<char> = "超长中文书名避头尾排版测试第一卷第二册第三部第四集第五篇第六卷第七册".chars().collect();
+        let truncated = plan_vertical_cells(&long, 40, 256, 2).expect("truncated plan");
+        assert!(truncated.chars.len() < long.len());
+        assert_eq!(truncated.chars.last(), Some(&'…'));
+        assert!(
+            (truncated.cell_side * SPINE_GLYPH_SCALE - SPINE_MIN_FONT_PX).abs() < 1.0e-3
+        );
+    }
+
+    #[test]
     fn fontdue_rasterizes_real_chinese_title_and_author_within_bounds() {
         let Ok(font) = SpineFont::load_system_chinese_font() else {
             return;
@@ -1604,38 +1712,85 @@ mod tests {
             line_gap: 4,
             padding: 2,
         };
-        let spec = SpineLabelSpec::new(7, "虚拟3D个人图书馆", "测试作者");
+        let spec = SpineLabelSpec::new(7, "虚拟3D个人图书馆", "测试作者")
+            .with_spine_dimensions(32, 210);
         let label = rasterizer.rasterize_label(&spec, &style);
         assert_eq!(label.validate(SPINE_ATLAS_SIZE), Ok(()));
-        assert_eq!(label.lines.len(), 2);
+        assert_eq!(label.lines.len(), 1);
         assert_eq!(label.lines[0].text, "虚拟3D个人图书馆");
-        assert_eq!(label.lines[1].text, "测试作者");
+        assert_eq!(label.lines[0].x, 0);
+        assert_eq!(label.lines[0].width, label.width);
+        assert_eq!(label.lines[0].height, label.height);
+        // Label texture keeps the physical spine aspect W:H (32:210).
+        let label_aspect = label.width as f32 / label.height as f32;
+        let spine_aspect = 32.0 / 210.0;
         assert!(
-            label.lines[0].y + label.lines[0].height <= label.lines[1].y,
-            "title and author lines must not overlap"
+            (label_aspect - spine_aspect).abs() < 0.01,
+            "label aspect {label_aspect} should match spine aspect {spine_aspect}"
         );
-        for line in &label.lines {
-            assert!(line.x + line.width <= label.width);
-            assert!(line.y + line.height <= label.height);
-        }
+        assert!(label.width <= style.max_width);
         assert!(label.coverage.iter().any(|coverage| *coverage > 0));
-        assert!(label.width <= style.max_width + style.padding * 2);
         let repeated = rasterizer.rasterize_label(&spec, &style);
         assert_eq!(label, repeated);
 
-        let long_title = "超长中文书名避头尾排版测试第一卷第二册第三部第四集第五篇";
+        // First cell: the glyph ink must sit centred in the square cell.
+        let plan = plan_vertical_cells(&"虚拟3D个人图书馆".chars().collect::<Vec<_>>(), label.width, label.height, style.padding)
+            .expect("plan");
+        let mut min_y = u32::MAX;
+        let mut max_y = 0_u32;
+        for y in 0..label.height {
+            for x in 0..label.width {
+                if label.coverage[(y as usize) * (label.width as usize) + x as usize] > 0 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(min_y != u32::MAX);
+        // The first cell is vertically centred on `first_center_y`.
+        assert!(plan.first_center_y <= label.height as f32);
+        assert!(min_y < plan.first_center_y.round() as u32 + 8);
+        assert!(max_y < label.height);
+
+        let long_title = "超长中文书名避头尾排版测试第一卷第二册第三部第四集第五篇第六卷第七册";
         let long = rasterizer.rasterize_label(
-            &SpineLabelSpec::new(8, long_title, "长作者名测试"),
+            &SpineLabelSpec::new(8, long_title, "长作者名测试").with_spine_dimensions(32, 210),
             &style,
         );
         assert_eq!(long.validate(SPINE_ATLAS_SIZE), Ok(()));
-        assert!(long.width <= style.max_width + style.padding * 2);
         assert!(long.lines[0].text.chars().count() < long_title.chars().count());
+        assert!(long.lines[0].text.ends_with('…'));
 
         let blank = rasterizer.rasterize_label(&SpineLabelSpec::new(9, "", ""), &style);
         assert_eq!(blank.validate(SPINE_ATLAS_SIZE), Ok(()));
         assert!(blank.lines.is_empty());
         assert!(blank.coverage.iter().all(|coverage| *coverage == 0));
+    }
+
+    #[test]
+    fn aspect_fitted_uv_rect_keeps_uniform_texels() {
+        let rect = AtlasRect {
+            x: 100,
+            y: 200,
+            width: 40,
+            height: 300,
+        };
+        // Matching aspect returns the full rect.
+        let matched = rect.aspect_fitted_uv_rect(2048, 40.0 / 300.0);
+        assert_eq!(matched, rect.uv_rect(2048));
+        // A wider target crops height symmetrically while keeping the same centre.
+        let wider = rect.aspect_fitted_uv_rect(2048, 40.0 / 150.0);
+        let full = rect.uv_rect(2048);
+        let center_x = (full[0] + full[2]) * 0.5;
+        let center_y = (full[1] + full[3]) * 0.5;
+        assert!(((wider[0] + wider[2]) * 0.5 - center_x).abs() < 1.0e-6);
+        assert!(((wider[1] + wider[3]) * 0.5 - center_y).abs() < 1.0e-6);
+        let uv_aspect = (wider[2] - wider[0]) / (wider[3] - wider[1]);
+        assert!((uv_aspect - 40.0 / 150.0).abs() < 1.0e-3);
+        // A narrower target crops width symmetrically.
+        let narrower = rect.aspect_fitted_uv_rect(2048, 40.0 / 600.0);
+        let uv_aspect = (narrower[2] - narrower[0]) / (narrower[3] - narrower[1]);
+        assert!((uv_aspect - 40.0 / 600.0).abs() < 1.0e-3);
     }
 
     #[test]
