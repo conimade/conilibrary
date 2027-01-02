@@ -62,7 +62,6 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -92,7 +91,7 @@ private const val CELL_MIN_WIDTH_DP = 220f
 private const val CELL_MIN_HEIGHT_DP = 120f
 private const val BOOKCASE_WIDTH_DP = SHELF_UNITS * CELL_MIN_WIDTH_DP
 private const val BOOKCASE_HEIGHT_DP = SHELF_TIERS * CELL_MIN_HEIGHT_DP
-private const val MIN_ZOOM = 0.85f
+private const val MIN_ZOOM = 0.25f
 private const val MAX_ZOOM = 20f
 private val SHELF_UNIT_SPACING = 5.dp
 private val SHELF_BOARD_HEIGHT = 7.dp
@@ -460,15 +459,9 @@ fun L2ShelfScreen(
     val tiers = remember(categoryBooks) { layoutSpines(categoryBooks) }
     val laidOutCount = remember(tiers) { tiers.sumOf { it.size } }
     val focusRequester = remember { FocusRequester() }
-    val density = LocalDensity.current
-    val contentCenter = remember(density) {
-        with(density) {
-            Offset(
-                BOOKCASE_WIDTH_DP.dp.toPx() * 0.5f,
-                BOOKCASE_HEIGHT_DP.dp.toPx() * 0.5f,
-            )
-        }
-    }
+    // Zoom scales around the bookcase top-left corner (transformOrigin 0,0),
+    // so shrinking keeps the shelf anchored at the top-left of the viewport.
+    val contentCenter = Offset.Zero
 
     var zoom by remember(categoryId) { mutableStateOf(1f) }
     var pan by remember(categoryId) { mutableStateOf(Offset.Zero) }
@@ -646,10 +639,13 @@ fun L2ShelfScreen(
                                 modifier = Modifier.testTag("l2_book_count"),
                             )
                             Text(
-                                text = if (zoom > 1.02f) {
-                                    "已放大 ${"%.1f".format(zoom)}x · 拖动平移 / 双击复位"
-                                } else {
-                                    "拖动平移书架 · 双指缩放(最大20x) · 双击放大"
+                                text = when {
+                                    zoom > 1.02f ->
+                                        "已放大 ${"%.1f".format(zoom)}x · 拖动平移 / 双击复位"
+                                    zoom < 0.98f ->
+                                        "已缩小 ${"%.2f".format(zoom)}x · 拖动平移 / 双击放大"
+                                    else ->
+                                        "拖动平移书架 · 双指缩放(0.25x–20x) · 双击放大"
                                 },
                                 color = Color(0xFFE8C9A6).copy(alpha = 0.8f),
                                 fontSize = 9.sp,
@@ -662,7 +658,7 @@ fun L2ShelfScreen(
                                 zoom = 1f
                                 pan = Offset.Zero
                             },
-                            enabled = zoom > 1.02f,
+                            enabled = abs(zoom - 1f) > 0.02f,
                             modifier = Modifier.testTag("l2_zoom_reset"),
                         ) {
                             Text("复位", color = Color.White, fontSize = 11.sp)
@@ -798,7 +794,7 @@ fun L2ShelfScreen(
                                 scaleY = zoom
                                 translationX = pan.x
                                 translationY = pan.y
-                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
+                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
                             },
                     ) {
                     Column(
@@ -909,6 +905,7 @@ fun L2ShelfScreen(
                                                         .padding(vertical = 1.dp),
                                                 ) {
                                                     val cellWidthDp = maxWidth.value
+                                                    val cellHeightDp = maxHeight.value
                                                     Row(
                                                         modifier = Modifier.fillMaxSize(),
                                                         verticalAlignment = Alignment.Bottom,
@@ -917,6 +914,7 @@ fun L2ShelfScreen(
                                                             ShelfSpine(
                                                                 placement = placement,
                                                                 cellWidthDp = cellWidthDp,
+                                                                cellHeightDp = cellHeightDp,
                                                                 categoryColor = color,
                                                                 highlighted = placement.book.id == highlightedBookId,
                                                                 dragging = draggingBookId == placement.book.id,
@@ -1008,6 +1006,7 @@ fun L2ShelfScreen(
 private fun ShelfSpine(
     placement: SpinePlacement,
     cellWidthDp: Float,
+    cellHeightDp: Float,
     categoryColor: Color,
     highlighted: Boolean,
     dragging: Boolean,
@@ -1027,12 +1026,21 @@ private fun ShelfSpine(
         else -> null
     }
     val rotatedTitle = isRotatedSpineTitle(book.title)
-    val titleChars = book.title.take(12)
-    val rotatedTitleText = book.title.trim().take(24)
     val spineWidthDp = (cellWidthDp * placement.widthFraction).coerceAtLeast(1f)
     val titleFontSize = (spineWidthDp * 0.62f).coerceAtLeast(2f).sp
-    val titleLineHeight = (titleFontSize.value * 0.80f).sp
+    val titleLineHeight = (titleFontSize.value * 0.74f).sp
     val titleLetterSpacing = (titleFontSize.value * -0.045f).sp
+    val spineHeightDp = cellHeightDp * placement.heightFraction
+    val availableTitleDp = (spineHeightDp - 2f).coerceAtLeast(titleFontSize.value)
+    val maxTitleChars = kotlin.math.floor(availableTitleDp / titleLineHeight.value)
+        .toInt().coerceAtLeast(1)
+    val cleanTitle = book.title.filterNot { it.isWhitespace() }
+    val titleChars = if (cleanTitle.length > maxTitleChars && maxTitleChars > 1) {
+        cleanTitle.take(maxTitleChars - 1) + "…"
+    } else {
+        cleanTitle.take(maxTitleChars)
+    }
+    val rotatedTitleText = book.title.trim().take(24)
     var dragOffset by remember(book.id) { mutableStateOf(Offset.Zero) }
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val currentOnDragStart by rememberUpdatedState(onDragStart)
@@ -1126,11 +1134,11 @@ private fun ShelfSpine(
                         .testTag("l2_book_ribbon_${book.id}"),
                 )
             }
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 2.dp, bottom = 1.5.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .padding(vertical = 1.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 if (rotatedTitle) {
                     // English and mixed Chinese-English titles read top-to-bottom
@@ -1139,7 +1147,7 @@ private fun ShelfSpine(
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
+                            .fillMaxHeight()
                             .clipToBounds()
                             .testTag("l2_book_title_rotated_${book.id}"),
                         contentAlignment = Alignment.Center,
@@ -1172,9 +1180,6 @@ private fun ShelfSpine(
                             )
                         }
                     }
-                }
-                if (!rotatedTitle) {
-                    Spacer(Modifier.weight(1f))
                 }
             }
         }

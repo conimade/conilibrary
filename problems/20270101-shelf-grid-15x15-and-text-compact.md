@@ -18,6 +18,11 @@
 - 槽位容量两端同步：`shelf_slot` 范围 0..224（225 格）；导入槽位分配器（Android `BookImporter.kt` / Windows `importer/mod.rs`）按每格 20 本计算格位；Android `LibraryShelfLayout.SHELF_SLOT_CAPACITY = 225` 且单格最多 20 本。
 - 同步更新相关单元测试期望值。
 
+## 补充（2027-01-02）：竖排书脊文字紧凑化 + 允许缩小到 1/4
+- 竖排文字：Windows `l2_shelf.rs` 行高系数 0.72，按 `(spine.height() - font_size * 0.45) / row_height` 计算最多字符数，截断加 `…`，标题在书脊内垂直居中；Android `L2ShelfScreen.kt` 行高 0.74em，按可用高度计算最多字符数并加 `…`，外层 `contentAlignment = Center` 垂直居中，书脊上下 padding 1dp。
+- 缩小范围：Android `MIN_ZOOM = 0.25f`（1/4 大小），Windows `L2_MIN_ZOOM = 0.25`（1/4 大小，最大仍为 8x）。Android 缩放轴心改为书架左上角 `TransformOrigin(0f, 0f)`，`contentCenter = Offset.Zero`，缩小时书架仍停在视图左上角，不会跑出屏幕；缩小状态提示“已缩小 x.xx x”，复位按钮在放大或缩小时都可用。
+- 验证：`cargo test -p vplib-desktop-lib --bin ConiLibrary l2_shelf`、`./gradlew.bat :core-common:testDebugUnitTest :app-library:compileDebugKotlin`。
+
 ## 验证
 - `cargo test -p vplib-scene --lib l2_shelf`：6 passed。
 - `cargo test -p vplib-renderer --lib mesh`：3 passed。

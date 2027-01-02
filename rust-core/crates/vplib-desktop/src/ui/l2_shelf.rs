@@ -26,8 +26,8 @@ const SHELF_GOLD: Color32 = Color32::from_rgb(0xF6, 0xC4, 0x45);
 
 /// Height reserved at the top of the window for the L2 status bar.
 pub const L2_TOP_BAR_HEIGHT: f32 = 62.0;
-/// Smallest L2 shelf zoom factor (wheel zoom-out limit).
-pub const L2_MIN_ZOOM: f32 = 0.5;
+/// Smallest L2 shelf zoom factor (wheel zoom-out limit, 1/4 size).
+pub const L2_MIN_ZOOM: f32 = 0.25;
 /// Largest L2 shelf zoom factor (wheel zoom-in limit).
 pub const L2_MAX_ZOOM: f32 = 8.0;
 /// Per-frame time budget spent streaming missing spine title layouts.
@@ -360,7 +360,7 @@ const SPINE_TITLE_COLOR: Color32 = Color32::from_rgb(255, 250, 238);
 /// Tight vertical advance for stacked CJK spine glyphs. Egui's default row
 /// height includes generous font leading, which spreads spine titles out
 /// across the narrow spine; 0.86em keeps glyphs visually contiguous.
-const SPINE_ROW_HEIGHT_FACTOR: f32 = 0.78;
+const SPINE_ROW_HEIGHT_FACTOR: f32 = 0.72;
 
 /// Subtle negative tracking for rotated English spine titles so the line reads
 /// compactly along the spine instead of looking letter-spaced.
@@ -384,7 +384,7 @@ fn spine_text_key(
         if title.trim().is_empty() {
             return None;
         }
-        let max_length = (spine.height() - font_size * 1.8).max(font_size);
+        let max_length = (spine.height() - font_size * 0.5).max(font_size);
         // Quantize to 4 logical px so continuous zooming reuses cached entries.
         let extent = ((max_length.max(0.0) / 4.0).round() as u32 * 4).max(4);
         Some((
@@ -401,7 +401,8 @@ fn spine_text_key(
         if glyph_count == 0 {
             return None;
         }
-        let max_chars = ((spine.height() * 0.72) / row_height.max(1.0))
+        let available_height = (spine.height() - font_size * 0.45).max(0.0);
+        let max_chars = (available_height / row_height.max(1.0))
             .floor()
             .max(0.0) as usize;
         if max_chars == 0 {
@@ -427,16 +428,25 @@ fn layout_vertical_galley(
     color: Color32,
     max_chars: usize,
 ) -> Arc<Galley> {
+    let chars: Vec<char> = title.chars().filter(|c| !c.is_whitespace()).collect();
+    let truncated = chars.len() > max_chars;
+    let visible = if truncated && max_chars > 1 {
+        max_chars - 1
+    } else {
+        max_chars
+    };
     let mut text = String::new();
-    for ch in title
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .take(max_chars)
-    {
+    let mut push_char = |ch: char| {
         if !text.is_empty() {
             text.push('\n');
         }
         text.push(ch);
+    };
+    for ch in chars.iter().take(visible) {
+        push_char(*ch);
+    }
+    if truncated && max_chars > 0 {
+        push_char('…');
     }
     let line_height = spine_line_height(font_id.size);
     let mut job = LayoutJob::default();
@@ -491,7 +501,9 @@ fn paint_spine_text(painter: &Painter, spine: Rect, key: SpineTextKey, entry: &S
             .add(rotated_text_shape(spine.center(), entry.galley.clone(), SPINE_TITLE_COLOR));
     } else {
         let font_size = key.font_size_px as f32;
-        let start_y = spine.top() + font_size * 0.9 - entry.row_height * 0.5;
+        // Vertically center short titles; tight titles fill the spine.
+        let free = (spine.height() - entry.galley.size().y).max(0.0);
+        let start_y = spine.top() + free * 0.5 + font_size * 0.9 - entry.row_height * 0.5;
         // `LayoutJob::halign = Center` lays the stacked glyph rows out around
         // local x = 0, so the galley's mesh bounds are centered on zero rather
         // than starting at zero. Offset by the mesh centre to keep the glyphs
@@ -713,7 +725,7 @@ fn draw_with_budget(
     painter.text(
         Pos2::new(bar_rect.right() - 14.0, bar_rect.center().y),
         Align2::RIGHT_CENTER,
-        "Esc 返回 L1 · A/D 或 ←/→ 切换书架 · 点击书脊抽书 · 拖动书脊换位 · 滚轮缩放 · 拖动木框或空白移动书架",
+        "Esc 返回 L1 · A/D 或 ←/→ 切换书架 · 点击书脊抽书 · 拖动书脊换位 · 滚轮缩放(0.25x–8x) · 拖动木框或空白移动书架",
         FontId::proportional(12.0),
         crate::ui::INK_WEAK,
     );
