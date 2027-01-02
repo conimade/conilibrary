@@ -38,8 +38,11 @@ pub const DEFAULT_RASTER_WORKERS: usize = 2;
 
 /// Side length of one square spine glyph cell as a fraction of spine width W.
 pub const SPINE_CELL_WIDTH_FACTOR: f32 = 0.72;
-/// Gap between adjacent square cells as a fraction of the cell side length.
-pub const SPINE_CELL_GAP_FACTOR: f32 = 0.05;
+/// Vertical overlap between adjacent square cells as a fraction of the cell
+/// side length. The next cell centre sits `S * (1 - overlap)` below the current
+/// one, so consecutive cells share the junction by `overlap * S` and the visible
+/// gap disappears.
+pub const SPINE_CELL_OVERLAP_FACTOR: f32 = 0.15;
 /// Rasterized glyph font size as a fraction of the square cell side length.
 pub const SPINE_GLYPH_SCALE: f32 = 0.85;
 /// Smallest readable glyph font size before the title is truncated with `…`.
@@ -417,15 +420,16 @@ impl SpineFont {
 /// Plans the vertical "one glyph per square cell" grid for a spine title.
 ///
 /// No font advance or line-height metrics are used: every character gets a
-/// square cell of side `S = texture_width * 0.72`, and adjacent cells are
-/// separated by `G = S * 0.05`. When the stacked cells do not fit the usable
-/// height, `S` shrinks proportionally down to [`SPINE_MIN_FONT_PX`]; only then
-/// are trailing characters replaced by `…` in the last cell. Truncation is
-/// triggered when the shrunk glyph would fall within
-/// [`SPINE_MIN_FONT_MARGIN_PX`] of the minimum readable size.
+/// square cell of side `S = texture_width * 0.72`. Consecutive cells overlap
+/// vertically by `SPINE_CELL_OVERLAP_FACTOR` (15%), so the centre-to-centre
+/// step is `S * 0.85` and the gap between glyphs vanishes. When the stacked
+/// cells do not fit the usable height, `S` shrinks proportionally down to
+/// [`SPINE_MIN_FONT_PX`]; only then are trailing characters replaced by `…` in
+/// the last cell. Truncation is triggered when the shrunk glyph would fall
+/// within [`SPINE_MIN_FONT_MARGIN_PX`] of the minimum readable size.
 struct VerticalCellPlan {
     cell_side: f32,
-    cell_gap: f32,
+    pitch: f32,
     first_center_y: f32,
     chars: Vec<char>,
 }
@@ -444,8 +448,14 @@ fn plan_vertical_cells(
     let pad = (padding as f32).min(height * 0.25);
     let usable = (height - 2.0 * pad).max(1.0);
     let cell_side0 = (width * SPINE_CELL_WIDTH_FACTOR).max(1.0);
+    let overlap = SPINE_CELL_OVERLAP_FACTOR;
+    let pitch_factor = 1.0 - overlap;
     let span_factor = |count: f32| {
-        (count * (1.0 + SPINE_CELL_GAP_FACTOR) - SPINE_CELL_GAP_FACTOR).max(1.0)
+        if count <= 1.0 {
+            1.0
+        } else {
+            1.0 + (count - 1.0) * pitch_factor
+        }
     };
     let count = chars.len() as f32;
     let needed = cell_side0 * span_factor(count);
@@ -457,8 +467,7 @@ fn plan_vertical_cells(
             (shrunk, chars.to_vec())
         } else {
             let min_side = SPINE_MIN_FONT_PX / SPINE_GLYPH_SCALE;
-            let max_cells = ((usable + min_side * SPINE_CELL_GAP_FACTOR)
-                / (min_side * (1.0 + SPINE_CELL_GAP_FACTOR)))
+            let max_cells = (1.0 + (usable / min_side - 1.0) / pitch_factor)
                 .floor()
                 .max(1.0) as usize;
             let max_cells = max_cells.min(chars.len().saturating_sub(1)).max(1);
@@ -471,13 +480,13 @@ fn plan_vertical_cells(
             }
         }
     };
-    let cell_gap = cell_side * SPINE_CELL_GAP_FACTOR;
+    let pitch = cell_side * pitch_factor;
     let total = cell_side * span_factor(visible.len() as f32);
     let top = ((height - total) * 0.5).max(0.0);
     let first_center_y = top + cell_side * 0.5;
     Some(VerticalCellPlan {
         cell_side,
-        cell_gap,
+        pitch,
         first_center_y,
         chars: visible,
     })
@@ -541,7 +550,7 @@ impl SpineRasterizer for FontdueRasterizer {
         let center_x = width as f32 * 0.5;
         for (index, &character) in plan.chars.iter().enumerate() {
             let center_y =
-                plan.first_center_y + index as f32 * (plan.cell_side + plan.cell_gap);
+                plan.first_center_y + index as f32 * plan.pitch;
             let (metrics, bitmap) = self.font.rasterize_char(character, font_px);
             let glyph_w = metrics.width as i32;
             let glyph_h = metrics.height as i32;
@@ -572,7 +581,7 @@ impl SpineRasterizer for FontdueRasterizer {
         if SPINE_DEBUG_CELL_BORDERS {
             for index in 0..plan.chars.len() {
                 let center_y =
-                    plan.first_center_y + index as f32 * (plan.cell_side + plan.cell_gap);
+                    plan.first_center_y + index as f32 * plan.pitch;
                 let left = (center_x - plan.cell_side * 0.5).round() as i32;
                 let right = (center_x + plan.cell_side * 0.5).round() as i32;
                 let top = (center_y - plan.cell_side * 0.5).round() as i32;
@@ -1669,18 +1678,18 @@ mod tests {
         let chars: Vec<char> = "中文书名".chars().collect();
         let plan = plan_vertical_cells(&chars, 40, 256, 2).expect("plan");
         assert!((plan.cell_side - 40.0 * SPINE_CELL_WIDTH_FACTOR).abs() < 1.0e-4);
-        assert!((plan.cell_gap - plan.cell_side * SPINE_CELL_GAP_FACTOR).abs() < 1.0e-4);
+        assert!((plan.pitch - plan.cell_side * (1.0 - SPINE_CELL_OVERLAP_FACTOR)).abs() < 1.0e-4);
         assert_eq!(plan.chars, chars);
-        let pitch = plan.cell_side + plan.cell_gap;
-        assert!((pitch - plan.cell_side * 1.05).abs() < 1.0e-3);
+        let pitch = plan.pitch;
+        assert!((pitch - plan.cell_side * 0.85).abs() < 1.0e-3);
         // Grid is vertically centred inside the 256px texture.
-        let total = plan.cell_side * 4.0 + plan.cell_gap * 3.0;
+        let total = plan.cell_side + 3.0 * pitch;
         let top = plan.first_center_y - plan.cell_side * 0.5;
         assert!(((top + total * 0.5) - 128.0).abs() < 0.01);
 
         // A medium title shrinks the square cells proportionally instead of
         // truncating while the font stays readable.
-        let medium: Vec<char> = "一二三四五六七八九".chars().collect();
+        let medium: Vec<char> = "一二三四五六七八九十十一十二".chars().collect();
         let shrunk = plan_vertical_cells(&medium, 40, 256, 2).expect("shrunk plan");
         assert_eq!(shrunk.chars.len(), medium.len());
         assert!(shrunk.cell_side < 40.0 * SPINE_CELL_WIDTH_FACTOR);
@@ -1688,7 +1697,7 @@ mod tests {
 
         // Only when even the minimum readable font cannot fit are trailing
         // characters replaced by an ellipsis in the last cell.
-        let long: Vec<char> = "超长中文书名避头尾排版测试第一卷第二册第三部第四集第五篇第六卷第七册".chars().collect();
+        let long: Vec<char> = "超长中文书名避头尾排版测试第一卷第二册第三部第四集第五篇第六卷第七册第八".chars().collect();
         let truncated = plan_vertical_cells(&long, 40, 256, 2).expect("truncated plan");
         assert!(truncated.chars.len() < long.len());
         assert_eq!(truncated.chars.last(), Some(&'…'));
@@ -1752,7 +1761,7 @@ mod tests {
         assert!(min_y < plan.first_center_y.round() as u32 + 8);
         assert!(max_y < label.height);
 
-        let long_title = "超长中文书名避头尾排版测试第一卷第二册第三部第四集第五篇第六卷第七册";
+        let long_title = "超长中文书名避头尾排版测试第一卷第二册第三部第四集第五篇第六卷第七册第八";
         let long = rasterizer.rasterize_label(
             &SpineLabelSpec::new(8, long_title, "长作者名测试").with_spine_dimensions(32, 210),
             &style,
