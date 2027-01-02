@@ -124,6 +124,7 @@ class MainActivity : ComponentActivity() {
                     val database = sharedDatabase(applicationContext)
                     val eventBus = sharedEventBus()
                     val contentStore = sharedContentStore(applicationContext)
+                    RendererFontBootstrap.ensureSpineFont(applicationContext)
                     val importer = sharedImporter(applicationContext, database)
                     val runtime = sharedRuntime(applicationContext, eventBus)
                     PreparedDependencies(
