@@ -66,6 +66,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -329,7 +330,7 @@ private fun DrawScope.drawFillerSpines(fillers: List<FillerSpine>) {
             }
             val strokeW = (width * 0.30f).coerceIn(1f * dp, 2.4f * dp)
             val strokeH = (spineH * 0.032f).coerceIn(1.1f * dp, 3f * dp)
-            val stride = (spineH * 0.078f).coerceAtLeast(3.2f * dp)
+            val stride = (strokeH * 1.15f).coerceAtLeast(1.5f * dp)
             var y = top + spineH * 0.13f
             var count = 0
             while (y + strokeH < top + spineH * 0.82f && count < 7) {
@@ -1027,11 +1028,14 @@ private fun ShelfSpine(
     }
     val rotatedTitle = isRotatedSpineTitle(book.title)
     val spineWidthDp = (cellWidthDp * placement.widthFraction).coerceAtLeast(1f)
-    val titleFontSize = (spineWidthDp * 0.62f).coerceAtLeast(2f).sp
-    val titleLineHeight = (titleFontSize.value * 0.74f).sp
-    val titleLetterSpacing = (titleFontSize.value * -0.045f).sp
+    val titleFontSize = (spineWidthDp * 0.4f).coerceAtLeast(2f).sp
+   // val titleLineHeight = (titleFontSize.value * 0.72f).sp
+    val titleLineHeight = (titleFontSize.value * 1.01f).sp
+    //val titleLetterSpacing = (titleFontSize.value * 1f).sp
+    val titleLetterSpacing = 1.sp
     val spineHeightDp = cellHeightDp * placement.heightFraction
-    val availableTitleDp = (spineHeightDp - 2f).coerceAtLeast(titleFontSize.value)
+    val availableTitleDp = (spineHeightDp - titleFontSize.value * 0.45f)
+        .coerceAtLeast(titleFontSize.value)
     val maxTitleChars = kotlin.math.floor(availableTitleDp / titleLineHeight.value)
         .toInt().coerceAtLeast(1)
     val cleanTitle = book.title.filterNot { it.isWhitespace() }
@@ -1040,6 +1044,7 @@ private fun ShelfSpine(
     } else {
         cleanTitle.take(maxTitleChars)
     }
+    val verticalTitleText = titleChars.map { it.toString() }.joinToString("\n")
     val rotatedTitleText = book.title.trim().take(24)
     var dragOffset by remember(book.id) { mutableStateOf(Offset.Zero) }
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -1168,18 +1173,18 @@ private fun ShelfSpine(
                         )
                     }
                 } else {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        for (ch in titleChars) {
-                            Text(
-                                text = ch.toString(),
-                                color = Color(0xFFF6EBDC),
-                                fontSize = titleFontSize,
-                                lineHeight = titleLineHeight,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                            )
-                        }
-                    }
+                    Text(
+                        text = verticalTitleText,
+                        color = Color(0xFFF6EBDC),
+                        fontSize = titleFontSize,
+                        lineHeight = titleLineHeight,
+                        letterSpacing = titleLetterSpacing,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = titleChars.length,
+                        softWrap = false,
+                        textAlign = TextAlign.Center,
+                        overflow = TextOverflow.Clip,
+                    )
                 }
             }
         }

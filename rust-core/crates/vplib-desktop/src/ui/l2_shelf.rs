@@ -343,31 +343,37 @@ pub fn spine_title_rotates(title: &str) -> bool {
         .any(|ch| ch.is_alphabetic() && !is_cjk_char(ch))
 }
 
+/// Square-cell spine layout mirrors `vplib-renderer`: cell side `S = W * 0.72`,
+/// glyph em `W * 0.85`, and a centre-to-centre pitch of `S * 0.85`, so cells
+/// overlap by 15% of `S` and the rendered ink fills the pitch (no leading gap).
+const SPINE_CELL_WIDTH_FACTOR: f32 = 0.72;
+const SPINE_CELL_OVERLAP_FACTOR: f32 = 0.15;
+const SPINE_GLYPH_SCALE: f32 = 0.85;
+
 /// Spine title size scales linearly with the rendered spine width so the
 /// glyphs stay glued to the spine when the shelf is zoomed: at 8x zoom the
-/// spine dimensions grow 8x and so does the title. The result is rounded to a
-/// whole pixel and uses a small floor for readability; egui caches galleys by
-/// this integer point size so panning/redrawing stays cheap.
+/// spine dimensions grow 8x and so does the title. The size is the glyph em
+/// (`W * 0.85`), rounded to a whole pixel and floored for readability; egui
+/// caches galleys by this integer point size so panning/redrawing stays cheap.
 fn spine_font_size(spine_width: f32) -> f32 {
     if !spine_width.is_finite() || spine_width <= 0.0 {
         return 8.0;
     }
-    (spine_width * 0.50).round().clamp(2.0, 160.0)
+    (spine_width * SPINE_GLYPH_SCALE).round().clamp(2.0, 160.0)
 }
 
 const SPINE_TITLE_COLOR: Color32 = Color32::from_rgb(255, 250, 238);
-
-/// Tight vertical advance for stacked CJK spine glyphs. Egui's default row
-/// height includes generous font leading, which spreads spine titles out
-/// across the narrow spine; 0.86em keeps glyphs visually contiguous.
-const SPINE_ROW_HEIGHT_FACTOR: f32 = 0.72;
 
 /// Subtle negative tracking for rotated English spine titles so the line reads
 /// compactly along the spine instead of looking letter-spaced.
 const SPINE_ROTATED_TRACKING_FACTOR: f32 = -0.045;
 
+/// Vertical advance for the stacked grid. With em `W * 0.85` this yields
+/// `S * 0.85` (15% cell overlap); the glyph ink fills the pitch so glyphs touch.
 fn spine_line_height(font_size: f32) -> f32 {
-    (font_size * SPINE_ROW_HEIGHT_FACTOR).max(1.0)
+    let pitch_factor =
+        (SPINE_CELL_WIDTH_FACTOR * (1.0 - SPINE_CELL_OVERLAP_FACTOR)) / SPINE_GLYPH_SCALE;
+    (font_size * pitch_factor).max(1.0)
 }
 
 /// Computes the cache key for a spine title. Returns `None` when the title has

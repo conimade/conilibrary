@@ -492,6 +492,28 @@ fn plan_vertical_cells(
     })
 }
 
+/// Choose a font pixel size whose median glyph ink height equals `pitch`.
+/// fontdue reports the tight ink box rather than the font em, so sizing from
+/// the em alone would leave gaps between glyphs even when cells overlap.
+fn glyph_font_px_for_ink(
+    font: &SpineFont,
+    chars: &[char],
+    base_px: f32,
+    pitch: f32,
+    max_px: f32,
+) -> f32 {
+    let mut heights: Vec<usize> = chars
+        .iter()
+        .map(|&character| font.rasterize_char(character, base_px).0.height)
+        .collect();
+    heights.sort_unstable();
+    let median = heights.get(heights.len() / 2).copied().unwrap_or(0);
+    if median == 0 {
+        return base_px;
+    }
+    base_px * (pitch / median as f32)
+}
+
 /// fontdue-backed rasterizer producing vertical square-cell spine labels.
 ///
 /// The label texture keeps the physical spine aspect ratio `W : H`, so the
@@ -546,11 +568,12 @@ impl SpineRasterizer for FontdueRasterizer {
         };
 
         let mut coverage = vec![0_u8; (width as usize) * (height as usize)];
-        let font_px = (plan.cell_side * SPINE_GLYPH_SCALE).clamp(1.0, 512.0);
+        let base_px = (plan.cell_side * SPINE_GLYPH_SCALE).clamp(1.0, 512.0);
+        let max_px = (plan.cell_side * 1.5).max(base_px);
+        let font_px = glyph_font_px_for_ink(&self.font, &plan.chars, base_px, plan.pitch, max_px);
         let center_x = width as f32 * 0.5;
         for (index, &character) in plan.chars.iter().enumerate() {
-            let center_y =
-                plan.first_center_y + index as f32 * plan.pitch;
+            let center_y = plan.first_center_y + index as f32 * plan.pitch;
             let (metrics, bitmap) = self.font.rasterize_char(character, font_px);
             let glyph_w = metrics.width as i32;
             let glyph_h = metrics.height as i32;
@@ -1703,6 +1726,25 @@ mod tests {
         assert_eq!(truncated.chars.last(), Some(&'…'));
         assert!(
             (truncated.cell_side * SPINE_GLYPH_SCALE - SPINE_MIN_FONT_PX).abs() < 1.0e-3
+        );
+    }
+
+    #[test]
+    fn glyph_font_scales_to_fill_pitch_without_gaps() {
+        let Ok(font) = SpineFont::load_system_chinese_font() else {
+            return;
+        };
+        assert!(font.has_cjk_glyphs());
+        let chars: Vec<char> = "中文测试".chars().collect();
+        let base_px = 32.0_f32;
+        let pitch = 40.0_f32;
+        let px = super::glyph_font_px_for_ink(&font, &chars, base_px, pitch, 100.0);
+        assert!(px > base_px * 1.05, "expected ink-driven bump, got {px}");
+        let (metrics, _) = font.rasterize_char('中', px);
+        assert!(
+            (metrics.height as f32 - pitch).abs() < pitch * 0.15,
+            "ink height {} should approach pitch {pitch}",
+            metrics.height
         );
     }
 
